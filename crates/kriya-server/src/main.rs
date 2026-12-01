@@ -70,10 +70,35 @@ async fn main() {
         .map(|w| w[1].as_str())
         .unwrap_or("llama");
 
-    let checkpoint_dir = checkpoint_dir.unwrap_or_else(|| {
+    let mut checkpoint_dir = checkpoint_dir.unwrap_or_else(|| {
         eprintln!("KriyaRT requires --model <local_checkpoint_dir_or_hf_repo> for serving or benchmarking. Synthetic execution is test-only.");
         std::process::exit(2);
     });
+
+    if checkpoint_dir.is_dir()
+        && (checkpoint_dir.join("model.safetensors").is_file()
+            || checkpoint_dir
+                .join("model.safetensors.index.json")
+                .is_file())
+    {
+        let q4_cache = checkpoint_dir.join(".kriya-q4");
+        match kriya_core::quantizer::auto_convert_hf_dir_to_q4(&checkpoint_dir, &q4_cache) {
+            Ok(resolved) => {
+                if resolved != checkpoint_dir {
+                    println!(
+                        "[KriyaRT AutoQuant] Converted BF16/F16/F32 HF checkpoint -> {}",
+                        resolved.display()
+                    );
+                }
+                checkpoint_dir = resolved;
+            }
+            Err(err) => {
+                eprintln!(
+                    "[KriyaRT AutoQuant] Auto-conversion skipped ({err}); loading raw checkpoint."
+                );
+            }
+        }
+    }
 
     let mut desc = HuggingFaceModelConfig::from_config_file(checkpoint_dir.join("config.json"))
         .ok()
@@ -118,16 +143,55 @@ async fn main() {
         }
     }
 
-    let mut runtime = EngineRuntime::new(
+    let ctx_tokens = args
+        .windows(2)
+        .find(|w| w[0] == "--ctx-size")
+        .and_then(|w| w[1].parse::<u32>().ok())
+        .unwrap_or(8192);
+
+    let mut runtime = EngineRuntime::new_with_ctx(
         desc.clone(),
         &shader_dir,
         &checkpoint_dir,
         draft_weights_path.as_deref(),
+        ctx_tokens,
     )
     .unwrap_or_else(|err| {
         eprintln!("KriyaRT startup failed: {err}");
         std::process::exit(1);
     });
+
+    if args
+        .windows(2)
+        .any(|w| w[0] == "--kv-quant" && w[1].eq_ignore_ascii_case("int8"))
+    {
+        if let Err(err) = runtime.set_kv_quant_int8(true) {
+            eprintln!("KriyaRT: failed to enable INT8 KV cache quantization: {err}");
+            std::process::exit(1);
+        }
+        println!("KriyaRT: INT8 KV-cache quantization ACTIVE (2x KV compression).");
+    }
+
+    if args.iter().any(|arg| arg == "--prompt-lookup") {
+        runtime.prompt_lookup =
+            Some(kriya_speculate::prompt_lookup::PromptLookupDrafter::default());
+    }
+
+    if let Some(draft_model_dir) = args
+        .windows(2)
+        .find(|w| w[0] == "--draft-model")
+        .map(|w| PathBuf::from(&w[1]))
+        && let Ok(draft_desc) =
+            HuggingFaceModelConfig::from_config_file(draft_model_dir.join("config.json"))
+    {
+        if let Err(err) =
+            runtime.enable_draft_model(draft_desc, &shader_dir, &draft_model_dir, ctx_tokens)
+        {
+            eprintln!("KriyaRT: failed to load --draft-model: {err}");
+        } else {
+            println!("KriyaRT: Two-model speculative drafting ACTIVE (--draft-model).");
+        }
+    }
 
     if args.iter().any(|arg| arg == "--no-speculation") {
         runtime.draft_engine = None;
@@ -143,14 +207,39 @@ async fn main() {
 
     let has_prompt = args.iter().any(|arg| arg == "--prompt");
     let has_bench_only = args.iter().any(|arg| arg == "--bench-only");
+    let has_bench = args.iter().any(|arg| arg == "--bench");
 
-    let benchmark_report = if has_bench_only
-        || (!args.iter().any(|arg| arg == "--skip-startup-benchmark") && !has_prompt)
+    let benchmark_report = if (has_bench_only || has_bench)
+        && !args.iter().any(|arg| arg == "--skip-startup-benchmark")
+        && !has_prompt
     {
         Some(runtime.run_hardware_benchmark().await)
     } else {
         None
     };
+
+    if args.iter().any(|arg| arg == "--chat") {
+        use std::io::{BufRead, Write};
+        println!("KriyaRT Interactive Chat REPL (type /exit to quit)");
+        let stdin = std::io::stdin();
+        loop {
+            print!("\nYou> ");
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed == "/exit" || trimmed == "/quit" {
+                break;
+            }
+            runtime.run_direct_generation(trimmed, 256, 0.0, 0.95).await;
+        }
+        return;
+    }
 
     if let Some(prompt_str) = args
         .windows(2)

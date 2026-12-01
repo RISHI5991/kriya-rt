@@ -466,6 +466,32 @@ impl PagedKvCacheManager {
         Ok(())
     }
 
+    /// Returns the number of tokens currently tracked for `seq_id`.
+    pub fn sequence_len(&self, seq_id: u64) -> Option<u32> {
+        self.sequences.get(&seq_id).map(|s| s.total_tokens)
+    }
+
+    /// Rolls back a sequence's tracked length to `target_len`, freeing trailing physical blocks
+    /// beyond `target_len` (used to discard rejected speculative draft tokens).
+    pub fn rollback_sequence(&mut self, seq_id: u64, target_len: u32) -> Result<(), KvCacheError> {
+        let blk_sz = self.gpu_allocator.block_size_tokens();
+        let seq = self
+            .sequences
+            .get_mut(&seq_id)
+            .ok_or(KvCacheError::InvalidSequenceId(seq_id))?;
+        if target_len >= seq.total_tokens {
+            return Ok(());
+        }
+        let keep_blocks = target_len.div_ceil(blk_sz) as usize;
+        while seq.logical_blocks.len() > keep_blocks {
+            if let Some(blk_id) = seq.logical_blocks.pop() {
+                self.gpu_allocator.free_block(blk_id)?;
+            }
+        }
+        seq.total_tokens = target_len;
+        Ok(())
+    }
+
     /// Whether this manager currently owns a page table for the sequence.
     #[inline]
     pub fn contains_sequence(&self, seq_id: u64) -> bool {
@@ -492,22 +518,22 @@ impl PagedKvCacheManager {
         Ok((seq.logical_blocks[blk_idx], slot_in_blk as u32))
     }
 
-    /// Inspector-Executor `plan()` stage: builds the unified BSR page table and partitions
-    /// long sequences into balanced `CtaWorkTile` chunks reusable across all attention layers.
-    pub fn build_schedule_plan(
+    /// Reuses an existing `FlashInferSchedulePlan`'s heap buffers to avoid per-step allocations.
+    pub fn build_schedule_plan_into(
         &self,
         active_seq_ids: &[u64],
         max_blocks_per_cta: u32,
-    ) -> Result<FlashInferSchedulePlan, KvCacheError> {
+        plan: &mut FlashInferSchedulePlan,
+    ) -> Result<(), KvCacheError> {
         let blk_sz = self.gpu_allocator.block_size_tokens();
         let max_blk_cta = max_blocks_per_cta.max(1);
 
-        let mut page_indptr = Vec::with_capacity(active_seq_ids.len() + 1);
-        let mut page_indices = Vec::new();
-        let mut last_page_len = Vec::with_capacity(active_seq_ids.len());
-        let mut cta_work_tiles = Vec::new();
-
-        page_indptr.push(0);
+        plan.bsr_layout.page_indptr.clear();
+        plan.bsr_layout.page_indices.clear();
+        plan.bsr_layout.last_page_len.clear();
+        plan.cta_work_tiles.clear();
+        plan.max_blocks_per_cta = max_blk_cta;
+        plan.bsr_layout.page_indptr.push(0);
 
         for (req_idx, &seq_id) in active_seq_ids.iter().enumerate() {
             let seq = self
@@ -515,15 +541,21 @@ impl PagedKvCacheManager {
                 .get(&seq_id)
                 .ok_or(KvCacheError::InvalidSequenceId(seq_id))?;
 
-            page_indices.extend(seq.logical_blocks.iter().map(|&id| id as i32));
-            page_indptr.push(page_indices.len() as i32);
-            last_page_len.push(seq.last_page_len(blk_sz) as i32);
+            plan.bsr_layout
+                .page_indices
+                .extend(seq.logical_blocks.iter().map(|&id| id as i32));
+            plan.bsr_layout
+                .page_indptr
+                .push(plan.bsr_layout.page_indices.len() as i32);
+            plan.bsr_layout
+                .last_page_len
+                .push(seq.last_page_len(blk_sz) as i32);
 
             let num_blocks = seq.logical_blocks.len() as u32;
             let is_split_k = u32::from(num_blocks > max_blk_cta);
             for start_blk in (0..num_blocks).step_by(max_blk_cta as usize) {
                 let count = (num_blocks - start_blk).min(max_blk_cta);
-                cta_work_tiles.push(CtaWorkTile {
+                plan.cta_work_tiles.push(CtaWorkTile {
                     request_idx: req_idx as u32,
                     kv_block_start: start_blk,
                     kv_block_count: count,
@@ -531,16 +563,19 @@ impl PagedKvCacheManager {
                 });
             }
         }
+        Ok(())
+    }
 
-        Ok(FlashInferSchedulePlan {
-            bsr_layout: BsrKvLayout {
-                page_indptr,
-                page_indices,
-                last_page_len,
-            },
-            cta_work_tiles,
-            max_blocks_per_cta: max_blk_cta,
-        })
+    /// Inspector-Executor `plan()` stage: builds the unified BSR page table and partitions
+    /// long sequences into balanced `CtaWorkTile` chunks reusable across all attention layers.
+    pub fn build_schedule_plan(
+        &self,
+        active_seq_ids: &[u64],
+        max_blocks_per_cta: u32,
+    ) -> Result<FlashInferSchedulePlan, KvCacheError> {
+        let mut plan = FlashInferSchedulePlan::empty();
+        self.build_schedule_plan_into(active_seq_ids, max_blocks_per_cta, &mut plan)?;
+        Ok(plan)
     }
 
     /// Builds a one-sequence schedule limited to an already-reserved token

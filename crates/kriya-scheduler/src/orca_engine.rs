@@ -491,6 +491,15 @@ impl OrcaMachineScheduler {
             Some(RequestPhase::Decode)
         )
     }
+
+    /// Returns the combined prompt + generated token history for a request.
+    pub fn context_tokens(&self, req_id: u64) -> Option<Vec<u32>> {
+        let req = self.requests.get(&req_id)?;
+        let mut ctx = Vec::with_capacity(req.prompt_tokens.len() + req.generated_tokens.len());
+        ctx.extend_from_slice(&req.prompt_tokens);
+        ctx.extend_from_slice(&req.generated_tokens);
+        Some(ctx)
+    }
 }
 
 #[cfg(test)]

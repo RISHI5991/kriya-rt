@@ -204,22 +204,21 @@ fn test_real_qwen_prefill_ttft_benchmark() {
     kv_mgr.allocate_sequence(req_id, &prompt_tokens).unwrap();
 
     let prefill_start = Instant::now();
-    let mut last_tok = prompt_tokens[0];
-    for (i, &tok) in prompt_tokens.iter().enumerate() {
-        let plan = kv_mgr
-            .build_prefix_schedule_plan(req_id, (i + 1) as u32, 128)
+    let plan = kv_mgr
+        .build_parallel_prefill_layout(req_id, 0, prompt_tokens.len() as u32, 128)
+        .unwrap();
+    let positions: Vec<u32> = (0..prompt_tokens.len() as u32).collect();
+    let samp = SamplingConfig {
+        vocab_size: desc.vocab_size,
+        greedy: 1,
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 50,
+        rng_seed: 42,
+    };
+    let last_tok =
+        block_on(exec.forward_prefill_batch(&desc, &prompt_tokens, &positions, &plan, samp))
             .unwrap();
-        let samp = SamplingConfig {
-            vocab_size: desc.vocab_size,
-            greedy: 1,
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 50,
-            rng_seed: 42,
-        };
-        last_tok =
-            block_on(exec.forward_and_sample(&desc, &plan, &[tok], &[i as u32], samp)).unwrap();
-    }
     let ttft_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
     let prefill_tok_per_sec = (prompt_tokens.len() as f64) / (ttft_ms / 1000.0);
 

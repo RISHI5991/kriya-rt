@@ -6,6 +6,7 @@
 //! - `descriptor`: Data-driven architecture descriptors for zero-branch inference
 
 pub mod descriptor;
+pub mod gguf_loader;
 pub mod hardware;
 pub mod quantizer;
 pub mod safetensors_loader;

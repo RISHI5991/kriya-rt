@@ -7,9 +7,6 @@
 //! - Pre-allocates all BSR & MoE buffers once (zero `new_buffer` calls on the decode hot path)
 //! - Wires full GPU-resident MoE routing (`topk_and_histogram` -> `prefix_scan` -> `routed_moe_gemv` -> `moe_combine`)
 
-// Embedded Metal shader sources (injected by build.rs)
-include!(concat!(env!("OUT_DIR"), "/embedded_shaders.rs"));
-
 use bytemuck::{Pod, Zeroable};
 use kriya_core::descriptor::{
     ActivationVariant, ChannelMixerDescriptor, ModelArchDescriptor, NormVariant,
@@ -19,7 +16,6 @@ use kriya_core::safetensors_loader::ShardedCheckpointLoader;
 use kriya_core::tensor::{BlockQ4Group64, DType, TensorError};
 use kriya_kv::bsr_paged::{CtaWorkTile, FlashInferSchedulePlan};
 use metal::*;
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use thiserror::Error;
@@ -233,11 +229,31 @@ pub struct SamplingConfig {
     pub rng_seed: u32,
 }
 
+struct SendCommandBuffer(metal::CommandBuffer);
+// SAFETY: Apple Metal MTLCommandBuffer completion status & waitUntilCompleted are thread-safe.
+unsafe impl Send for SendCommandBuffer {}
+unsafe impl Sync for SendCommandBuffer {}
+
+/// Handle for an in-flight asynchronous Metal decode batch (Depth-2 overlap).
+pub struct PendingDecodeBatch {
+    cmd_buf: SendCommandBuffer,
+    vocab_size: usize,
+    count: usize,
+    samplings: Vec<SamplingConfig>,
+    repetition_penalties: Vec<f32>,
+    history_tokens: Vec<Vec<u32>>,
+}
+
 #[inline]
 fn f32_to_bf16_bits(val: f32) -> u16 {
     let bits = val.to_bits();
     let lsb = (bits >> 16) & 1;
     ((bits.wrapping_add(0x7FFF + lsb)) >> 16) as u16
+}
+
+#[inline]
+fn bf16_bits_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
 }
 
 /// Per-layer GPU weight buffers bound during the forward pass.
@@ -275,6 +291,8 @@ pub struct ModelGpuWeights {
     pub layers: Vec<LayerGpuBuffers>,
     pub final_norm: Buffer,
     pub lm_head: Buffer,
+    pub lm_head_aligned: Option<Buffer>,
+    pub lm_head_scales: Option<Buffer>,
     pub _loader: Option<Arc<ShardedCheckpointLoader>>,
     pub streamer: Option<Arc<std::sync::Mutex<crate::layer_streamer::DoubleBufferedLayerStreamer>>>,
 }
@@ -622,6 +640,49 @@ impl ModelGpuWeights {
         }
     }
 
+    #[inline]
+    fn split_q4_buffer(
+        device: &Device,
+        buf: &Buffer,
+        shared: MTLResourceOptions,
+    ) -> Option<(Buffer, Buffer)> {
+        let len = buf.length() as usize;
+        let block_sz = std::mem::size_of::<BlockQ4Group64>();
+        if len == 0 || len % block_sz != 0 {
+            return None;
+        }
+        let raw_bytes = unsafe { std::slice::from_raw_parts(buf.contents() as *const u8, len) };
+        let blocks: &[BlockQ4Group64] = bytemuck::cast_slice(raw_bytes);
+        let (split_qs, split_sb) = BlockQ4Group64::split_slice(blocks);
+        let qs_bytes: &[u8] = bytemuck::cast_slice(&split_qs);
+        let sb_bytes: &[u8] = bytemuck::cast_slice(&split_sb);
+        Some((
+            device.new_buffer_with_data(
+                qs_bytes.as_ptr() as *const _,
+                qs_bytes.len() as u64,
+                shared,
+            ),
+            device.new_buffer_with_data(
+                sb_bytes.as_ptr() as *const _,
+                sb_bytes.len() as u64,
+                shared,
+            ),
+        ))
+    }
+
+    #[inline]
+    fn split_q4_in_place(
+        device: &Device,
+        buf: Buffer,
+        shared: MTLResourceOptions,
+    ) -> (Buffer, Option<Buffer>) {
+        if let Some((aligned, scales)) = Self::split_q4_buffer(device, &buf, shared) {
+            (aligned, Some(scales))
+        } else {
+            (buf, None)
+        }
+    }
+
     /// Binds weight data into a Metal buffer using zero-copy page mapping when the memory
     /// pointer is 16 KB virtual-memory page-aligned, eliminating unified memory copies.
     /// Gracefully falls back to `new_buffer_with_data` when unaligned.
@@ -685,9 +746,11 @@ impl ModelGpuWeights {
                         )));
                     }
                 }
-                let bytes = bytemuck::cast_slice(&blocks);
-                Ok(Some(Self::bind_buffer_zero_copy_or_copy(
-                    device, bytes, shared,
+                let bytes: &[u8] = bytemuck::cast_slice(&blocks);
+                Ok(Some(device.new_buffer_with_data(
+                    bytes.as_ptr() as *const _,
+                    bytes.len() as u64,
+                    shared,
                 )))
             }
             Err(err) => {
@@ -735,9 +798,9 @@ impl ModelGpuWeights {
             )))
         } else {
             let bf16_bytes = Self::tensor_view_to_bf16_bytes(&view)?;
-            Ok(Some(Self::bind_buffer_zero_copy_or_copy(
-                device,
-                &bf16_bytes,
+            Ok(Some(device.new_buffer_with_data(
+                bf16_bytes.as_ptr() as *const _,
+                bf16_bytes.len() as u64,
                 shared,
             )))
         }
@@ -778,6 +841,11 @@ impl ModelGpuWeights {
         } else {
             bind_q4("lm_head", &[vocab, h])?
         };
+        let (lm_head_aligned, lm_head_scales) =
+            match Self::split_q4_buffer(device, &lm_head, _shared) {
+                Some((a, s)) => (Some(a), Some(s)),
+                None => (None, None),
+            };
 
         let mut layers = Vec::with_capacity(desc.layers.len());
         for idx in 0..desc.layers.len() {
@@ -791,6 +859,8 @@ impl ModelGpuWeights {
             layers,
             final_norm,
             lm_head,
+            lm_head_aligned,
+            lm_head_scales,
             _loader: Some(loader),
             streamer: None,
         })
@@ -828,6 +898,11 @@ impl ModelGpuWeights {
         } else {
             bind_q4("lm_head", &[vocab, h])?
         };
+        let (lm_head_aligned, lm_head_scales) =
+            match Self::split_q4_buffer(device, &lm_head, MTLResourceOptions::StorageModeShared) {
+                Some((a, s)) => (Some(a), Some(s)),
+                None => (None, None),
+            };
 
         let streamer = crate::layer_streamer::DoubleBufferedLayerStreamer::new(
             loader.clone(),
@@ -840,6 +915,8 @@ impl ModelGpuWeights {
             layers: Vec::new(),
             final_norm,
             lm_head,
+            lm_head_aligned,
+            lm_head_scales,
             _loader: Some(loader),
             streamer: Some(Arc::new(std::sync::Mutex::new(streamer))),
         })
@@ -1002,14 +1079,24 @@ impl ModelGpuWeights {
                 let qs_bytes: &[u8] = bytemuck::cast_slice(&split_qs);
                 let sb_bytes: &[u8] = bytemuck::cast_slice(&split_sb);
                 (
-                    Self::bind_buffer_zero_copy_or_copy(device, qs_bytes, shared),
-                    Some(Self::bind_buffer_zero_copy_or_copy(
-                        device, sb_bytes, shared,
+                    device.new_buffer_with_data(
+                        qs_bytes.as_ptr() as *const _,
+                        qs_bytes.len() as u64,
+                        shared,
+                    ),
+                    Some(device.new_buffer_with_data(
+                        sb_bytes.as_ptr() as *const _,
+                        sb_bytes.len() as u64,
+                        shared,
                     )),
                 )
             } else {
                 (
-                    Self::bind_buffer_zero_copy_or_copy(device, &qkv_host_bytes, shared),
+                    device.new_buffer_with_data(
+                        qkv_host_bytes.as_ptr() as *const _,
+                        qkv_host_bytes.len() as u64,
+                        shared,
+                    ),
                     None,
                 )
             };
@@ -1026,10 +1113,19 @@ impl ModelGpuWeights {
             bias_bytes.extend_from_slice(qb_slice);
             bias_bytes.extend_from_slice(kb_slice);
             bias_bytes.extend_from_slice(vb_slice);
-            Self::bind_buffer_zero_copy_or_copy(device, &bias_bytes, shared)
+            device.new_buffer_with_data(
+                bias_bytes.as_ptr() as *const _,
+                bias_bytes.len() as u64,
+                shared,
+            )
         } else {
             device.new_buffer(4, shared)
         };
+
+        let (o_proj, o_proj_scales) = Self::split_q4_in_place(device, o_proj, shared);
+        let (gate_proj, gate_proj_scales) = Self::split_q4_in_place(device, gate_proj, shared);
+        let (up_proj, up_proj_scales) = Self::split_q4_in_place(device, up_proj, shared);
+        let (down_proj, down_proj_scales) = Self::split_q4_in_place(device, down_proj, shared);
 
         Ok(LayerGpuBuffers {
             attn_norm,
@@ -1043,18 +1139,18 @@ impl ModelGpuWeights {
             v_bias,
             qkv_bias: qkv_bias_buf,
             o_proj,
-            o_proj_scales: None,
+            o_proj_scales,
             q_norm,
             k_norm,
             post_attn_norm,
             ffn_norm,
             post_ffn_norm,
             gate_proj,
-            gate_proj_scales: None,
+            gate_proj_scales,
             up_proj,
-            up_proj_scales: None,
+            up_proj_scales,
             down_proj,
-            down_proj_scales: None,
+            down_proj_scales,
             moe_router_gate,
         })
     }
@@ -1395,194 +1491,15 @@ impl ModelGpuWeights {
             layers,
             final_norm,
             lm_head,
+            lm_head_aligned: None,
+            lm_head_scales: None,
             _loader: None,
             streamer: None,
         }
     }
 }
 
-/// Compile-time configuration for Metal Function Constants specialization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PipelineConstantsConfig {
-    pub has_qkv_bias: bool,
-    pub activation_variant: u32,
-    pub head_dim: u32,
-    pub gqa_ratio: u32,
-    pub apply_qk_norm: bool,
-    pub has_logit_softcap: bool,
-    pub zero_centered: bool,
-}
-
-impl PipelineConstantsConfig {
-    pub fn to_constant_values(&self) -> FunctionConstantValues {
-        let cv = FunctionConstantValues::new();
-        cv.set_constant_value_at_index(
-            &self.has_qkv_bias as *const bool as *const _,
-            MTLDataType::Bool,
-            0,
-        );
-        cv.set_constant_value_at_index(
-            &self.activation_variant as *const u32 as *const _,
-            MTLDataType::UInt,
-            1,
-        );
-        cv.set_constant_value_at_index(
-            &self.head_dim as *const u32 as *const _,
-            MTLDataType::UInt,
-            2,
-        );
-        cv.set_constant_value_at_index(
-            &self.gqa_ratio as *const u32 as *const _,
-            MTLDataType::UInt,
-            3,
-        );
-        cv.set_constant_value_at_index(
-            &self.apply_qk_norm as *const bool as *const _,
-            MTLDataType::Bool,
-            4,
-        );
-        cv.set_constant_value_at_index(
-            &self.has_logit_softcap as *const bool as *const _,
-            MTLDataType::Bool,
-            5,
-        );
-        cv.set_constant_value_at_index(
-            &self.zero_centered as *const bool as *const _,
-            MTLDataType::Bool,
-            6,
-        );
-        cv
-    }
-
-    pub fn cache_suffix(&self) -> String {
-        format!(
-            "#b{}#a{}#h{}#g{}#qn{}#sc{}#zc{}",
-            u8::from(self.has_qkv_bias),
-            self.activation_variant,
-            self.head_dim,
-            self.gqa_ratio,
-            u8::from(self.apply_qk_norm),
-            u8::from(self.has_logit_softcap),
-            u8::from(self.zero_centered)
-        )
-    }
-}
-
-/// Pipeline state cache mapping kernel names to compiled `MTLComputePipelineState`.
-pub struct MetalPipelineCache {
-    device: Device,
-    libraries: Vec<Library>,
-    pipelines: HashMap<String, ComputePipelineState>,
-}
-
-impl MetalPipelineCache {
-    pub fn from_shader_dir<P: AsRef<Path>>(
-        device: Device,
-        shader_dir: P,
-    ) -> Result<Self, MetalError> {
-        let dir = shader_dir.as_ref();
-        let options = CompileOptions::new();
-        let mut libraries = Vec::new();
-        let shader_files = [
-            "q4_gemm_and_moe.metal",
-            "paged_gqa_and_deltanet.metal",
-            "transformer_glue.metal",
-        ];
-
-        for file in &shader_files {
-            let mut path = dir.join(file);
-            if !path.exists() {
-                let alt = Path::new("kernels/metal").join(file);
-                if alt.exists() {
-                    path = alt;
-                } else {
-                    let alt2 = Path::new("../../kernels/metal").join(file);
-                    if alt2.exists() {
-                        path = alt2;
-                    }
-                }
-            }
-
-            let src = if path.exists() {
-                std::fs::read_to_string(&path).map_err(|e| {
-                    MetalError::ShaderError(format!(
-                        "Shader file '{}' not found: {}",
-                        path.display(),
-                        e
-                    ))
-                })?
-            } else {
-                // Fall back to embedded shader source (from build.rs)
-                match *file {
-                    "q4_gemm_and_moe.metal" => Q4_GEMM_AND_MOE_METAL,
-                    "paged_gqa_and_deltanet.metal" => PAGED_GQA_AND_DELTANET_METAL,
-                    "transformer_glue.metal" => TRANSFORMER_GLUE_METAL,
-                    _ => {
-                        return Err(MetalError::ShaderError(format!(
-                            "No embedded shader for '{}'",
-                            file
-                        )));
-                    }
-                }
-                .to_string()
-            };
-            let lib = device
-                .new_library_with_source(&src, &options)
-                .map_err(|e| {
-                    MetalError::ShaderError(format!("Compilation failed for '{}': {}", file, e))
-                })?;
-            libraries.push(lib);
-        }
-
-        Ok(Self {
-            device,
-            libraries,
-            pipelines: HashMap::new(),
-        })
-    }
-
-    /// Compiles or fetches a specialized compute pipeline using Metal Function Constants.
-    pub fn get_or_compile_specialized(
-        &mut self,
-        name: &str,
-        constants: Option<&metal::FunctionConstantValuesRef>,
-        cache_key: &str,
-    ) -> Result<ComputePipelineState, MetalError> {
-        if let Some(pso) = self.pipelines.get(cache_key) {
-            return Ok(pso.clone());
-        }
-
-        let mut found_func = None;
-        for lib in &self.libraries {
-            if let Ok(func) = lib.get_function(name, constants.map(|c| c.to_owned())) {
-                found_func = Some(func);
-                break;
-            }
-        }
-
-        let func = found_func.ok_or_else(|| {
-            MetalError::ShaderError(format!(
-                "Kernel '{name}' not found in any loaded Metal library (specialized key '{cache_key}')"
-            ))
-        })?;
-
-        let pso = self
-            .device
-            .new_compute_pipeline_state_with_function(&func)
-            .map_err(|e| MetalError::PipelineError(cache_key.to_string(), e.to_string()))?;
-
-        self.pipelines.insert(cache_key.to_string(), pso.clone());
-        Ok(pso)
-    }
-
-    pub fn get_or_compile(&mut self, name: &str) -> Result<ComputePipelineState, MetalError> {
-        let cv = PipelineConstantsConfig::default().to_constant_values();
-        if let Ok(pso) = self.get_or_compile_specialized(name, Some(&cv), name) {
-            return Ok(pso);
-        }
-        self.get_or_compile_specialized(name, None, name)
-    }
-}
+pub use crate::pipeline_cache::{MetalPipelineCache, PipelineConstantsConfig};
 
 /// Production Metal 4 Executor with Pre-Allocated BSR & MoE Buffers.
 pub struct MetalExecutor {
@@ -1621,6 +1538,12 @@ pub struct MetalExecutor {
     pub kv_cache_v_buf: Buffer,
     /// Blocker 1 Fix: Byte stride between consecutive layers in `kv_cache_k_buf` and `kv_cache_v_buf`.
     pub layer_kv_stride_bytes: u64,
+    pub kv_quant_int8: bool,
+    pub kv_cache_k_scales_buf: Buffer,
+    pub kv_cache_v_scales_buf: Buffer,
+    pub layer_kv_scales_stride_bytes: u64,
+    pub kv_num_layers: usize,
+    pub raw_layer_kv_elems: usize,
     pub partial_attn_out_buf: Buffer,
     pub partial_attn_lse_buf: Buffer,
     pub tile_split_idx_buf: Buffer,
@@ -1632,6 +1555,8 @@ pub struct MetalExecutor {
     /// Sizes [max_tree_nodes, vocab_capped] in BF16.
     pub tree_logits_buf: Buffer,
     pub sampled_token_buf: Buffer,
+    pub sampler_partial_vals_buf: Buffer,
+    pub sampler_partial_idxs_buf: Buffer,
     pub block_size_tokens: u32,
     /// Ping-pong scratch buffers for double-buffered CPU/GPU overlap.
     /// Index 0 and 1 alternate between iterations so the CPU can encode
@@ -1757,6 +1682,33 @@ impl MetalExecutor {
         let use_native_fp16 =
             hardware_profile.gpu_family == kriya_core::hardware::AppleGpuFamily::Apple7;
         let mut pipeline_cache = MetalPipelineCache::from_shader_dir(device.clone(), shader_dir)?;
+        pipeline_cache.set_default_constants(PipelineConstantsConfig::from_descriptor(descriptor));
+        for kernel in [
+            "embedding_lookup_q4_g64",
+            "rms_norm_bf16",
+            "fused_residual_add_rms_norm_bf16",
+            "q4_aligned_decode_qkv_gemv_2row",
+            "q4_aligned_decode_gemv_sub8_4row",
+            "q4_aligned_decode_gemv_sub8_accumulate_4row",
+            "q4_aligned_decode_gate_up_swiglu_gemv_sub8_2chan",
+            "q4_aligned_batched_simdgroup_gemm_m16",
+            "q4_aligned_batched_simdgroup_gemm_m32_n64",
+            "q4_aligned_batched_simdgroup_gemm_m64_n64",
+            "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m16",
+            "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64",
+            "q4_aligned_batched_simdgroup_qkv_gemm_m32_n64",
+            "q4_aligned_batched_simdgroup_qkv_gemm_m64_n64",
+            "q4_g64_batched_simdgroup_qkv_gemm_m16",
+            "fused_qknorm_rope_and_kv_append",
+            "bsr_paged_gqa_decode_stage1",
+            "bsr_paged_gqa_prefill_stage1_bq8",
+            "bsr_paged_gqa_tiled_mma_prefill",
+            "bsr_paged_gqa_tiled_mma_prefill_4warp",
+            "gpu_token_sampler_stage1",
+            "gpu_token_sampler_stage2",
+        ] {
+            let _ = pipeline_cache.get_or_compile(kernel);
+        }
 
         for kernel in [
             "embedding_lookup_q4_g64",
@@ -1829,9 +1781,9 @@ impl MetalExecutor {
         // unified-memory machine.
         let max_batch_toks = (descriptor.phase_policy.prefill_chunk_size as usize).max(1);
         let h = descriptor.hidden_size as usize;
-        let (max_q_dim, max_inter_dim, max_k_experts, _max_kv_heads, _max_head_dim) =
+        let (max_q_dim, max_inter_dim, max_k_experts, max_kv_heads, max_head_dim) =
             descriptor.layers.iter().fold(
-                (h, h, 1usize, 1usize, h),
+                (h, h, 1usize, 1usize, 0usize),
                 |(q_dim, inter_dim, active_experts, kv_heads, head_dim), layer| {
                     let layer_q_dim = match layer.seq_mixer {
                         SequenceMixerDescriptor::GroupedQueryAttention {
@@ -1887,12 +1839,26 @@ impl MetalExecutor {
         let dev = device.clone();
         let alloc = move |bytes: usize| dev.new_buffer(bytes.max(256) as u64, shared);
 
-        // Blocker 1 Fix: Compute exact per-layer KV byte stride (256-byte aligned for Metal buffer offsets)
-        let raw_layer_kv_bytes =
-            (num_kv_blocks as usize) * (block_size_tokens as usize) * max_q_dim * 2;
+        let max_kv_dim = (max_kv_heads * max_head_dim.max(64)).max(1);
+        let max_q_heads = (max_q_dim / max_head_dim.max(1)).max(1);
+        let raw_layer_kv_elems =
+            (num_kv_blocks as usize) * (block_size_tokens as usize) * max_kv_dim;
+        let raw_layer_kv_bytes = raw_layer_kv_elems * 2;
         let layer_kv_stride_bytes = (raw_layer_kv_bytes.div_ceil(256) * 256) as u64;
         let total_kv_bytes = (layer_kv_stride_bytes as usize) * num_layers;
-        let deltanet_state_bytes = num_layers * 32 * 128 * 128 * std::mem::size_of::<f32>();
+        let raw_layer_scales_bytes =
+            (num_kv_blocks as usize) * (block_size_tokens as usize) * max_kv_heads * 2;
+        let layer_kv_scales_stride_bytes = (raw_layer_scales_bytes.div_ceil(256) * 256) as u64;
+        let deltanet_state_bytes = if descriptor.layers.iter().any(|l| {
+            matches!(
+                l.seq_mixer,
+                SequenceMixerDescriptor::GatedDeltaNetRecurrence { .. }
+            )
+        }) {
+            num_layers * 32 * 128 * 128 * std::mem::size_of::<f32>()
+        } else {
+            256
+        };
 
         let ones_f32 = vec![0.9f32; 256];
         let alpha_decay_buf = device.new_buffer_with_data(
@@ -1961,16 +1927,16 @@ impl MetalExecutor {
             weights,
             input_tokens_buf: alloc(max_batch_toks * 4),
             seq_positions_buf: alloc(max_batch_toks * 4),
-            indptr_buf: alloc(1024 * 4),
-            indices_buf: alloc(16384 * 4),
-            last_len_buf: alloc(1024 * 4),
+            indptr_buf: alloc(2048 * 4),
+            indices_buf: alloc(65536 * 4),
+            last_len_buf: alloc(2048 * 4),
             cta_tiles_buf: alloc(4096 * std::mem::size_of::<CtaWorkTile>()),
             tree_mask_buf: alloc(64 * 64),
             residual_buf: alloc(max_batch_toks * h * 2),
             norm_out_buf: alloc(max_batch_toks * h * 2),
             q_buf: alloc(max_batch_toks * max_q_dim * 2),
-            k_buf: alloc(max_batch_toks * max_q_dim * 2),
-            v_buf: alloc(max_batch_toks * max_q_dim * 2),
+            k_buf: alloc(max_batch_toks * max_kv_dim * 2),
+            v_buf: alloc(max_batch_toks * max_kv_dim * 2),
             attn_out_buf: alloc(max_batch_toks * max_q_dim * 2),
             proj_out_buf: alloc(max_batch_toks * max_inter_dim * 2),
             gate_buf: alloc(max_batch_toks * max_k_experts * max_inter_dim * 2),
@@ -1988,10 +1954,18 @@ impl MetalExecutor {
             kv_cache_k_buf: alloc(total_kv_bytes),
             kv_cache_v_buf: alloc(total_kv_bytes),
             layer_kv_stride_bytes,
-            partial_attn_out_buf: alloc(32 * 16 * 128 * 4),
-            partial_attn_lse_buf: alloc(32 * 16 * 4),
+            kv_quant_int8: false,
+            kv_cache_k_scales_buf: alloc(256),
+            kv_cache_v_scales_buf: alloc(256),
+            layer_kv_scales_stride_bytes,
+            kv_num_layers: num_layers,
+            raw_layer_kv_elems,
+            partial_attn_out_buf: alloc(
+                max_batch_toks.clamp(16, 32) * max_q_heads * 16 * max_head_dim.max(128) * 4,
+            ),
+            partial_attn_lse_buf: alloc(max_batch_toks.clamp(16, 32) * max_q_heads * 16 * 4),
             tile_split_idx_buf,
-            split_k_splits_buf: alloc(16 * 4),
+            split_k_splits_buf: alloc(max_batch_toks.max(64) * 4),
             recurrent_state_buf: alloc(deltanet_state_bytes),
             alpha_decay_buf,
             beta_lr_buf,
@@ -1999,11 +1973,13 @@ impl MetalExecutor {
             // Pre-allocated tree logits buffer for EAGLE verification (max 16 tree nodes).
             tree_logits_buf: alloc(16 * vocab_capped * 2),
             sampled_token_buf: alloc((max_batch_toks * 4).max(64)),
+            sampler_partial_vals_buf: alloc(64 * 4),
+            sampler_partial_idxs_buf: alloc(64 * 4),
             block_size_tokens,
             // Tree node K/V commit buffers for speculative decoding
-            // Layout: [num_layers, max_tree_nodes, max_q_dim] in BF16
-            tree_k_buf: alloc(num_layers * 16 * max_q_dim * 2),
-            tree_v_buf: alloc(num_layers * 16 * max_q_dim * 2),
+            // Layout: [num_layers, max_tree_nodes, max_kv_dim] in BF16
+            tree_k_buf: alloc(num_layers * 16 * max_kv_dim * 2),
+            tree_v_buf: alloc(num_layers * 16 * max_kv_dim * 2),
             scratch_ping_pong_idx: 0,
             // Ping-pong scratch buffers (double-buffer for CPU/GPU overlap)
             residual_buf_ping: alloc(max_batch_toks * h * 2),
@@ -2062,48 +2038,156 @@ impl MetalExecutor {
         (layer_idx as u64) * self.layer_kv_stride_bytes
     }
 
+    /// Computes the non-overlapping byte offset into `kv_cache_k_scales_buf` / `kv_cache_v_scales_buf` for layer `layer_idx`.
+    #[inline]
+    pub fn layer_kv_scales_byte_offset(&self, layer_idx: usize) -> u64 {
+        (layer_idx as u64) * self.layer_kv_scales_stride_bytes
+    }
+
+    /// Toggles per-head INT8 KV-cache compression (2x KV memory & bandwidth savings).
+    /// Must be called before issuing requests (or when KV cache is empty).
+    pub fn set_kv_quant_int8(&mut self, enabled: bool) -> Result<(), MetalError> {
+        if self.kv_quant_int8 == enabled {
+            return Ok(());
+        }
+        let shared = MTLResourceOptions::StorageModeShared;
+        let elem_bytes = if enabled { 1 } else { 2 };
+        let layer_bytes = ((self.raw_layer_kv_elems * elem_bytes).div_ceil(256) * 256) as u64;
+        let total_kv_bytes = (layer_bytes * (self.kv_num_layers as u64)).max(256);
+
+        self.kv_cache_k_buf = self.device.new_buffer(total_kv_bytes, shared);
+        self.kv_cache_v_buf = self.device.new_buffer(total_kv_bytes, shared);
+        self.layer_kv_stride_bytes = layer_bytes;
+
+        if enabled {
+            let total_scales_bytes =
+                (self.layer_kv_scales_stride_bytes * (self.kv_num_layers as u64)).max(256);
+            self.kv_cache_k_scales_buf = self.device.new_buffer(total_scales_bytes, shared);
+            self.kv_cache_v_scales_buf = self.device.new_buffer(total_scales_bytes, shared);
+            for k in [
+                "fused_qknorm_rope_and_kv_append_int8",
+                "bsr_paged_gqa_decode_stage1_int8",
+                "bsr_paged_gqa_prefill_stage1_int8",
+            ] {
+                let _ = self.pipeline_cache.get_or_compile(k)?;
+            }
+        } else {
+            self.kv_cache_k_scales_buf = self.device.new_buffer(256, shared);
+            self.kv_cache_v_scales_buf = self.device.new_buffer(256, shared);
+        }
+        self.kv_quant_int8 = enabled;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_rope_kv_append(
+        pipeline_cache: &mut MetalPipelineCache,
+        enc: &ComputeCommandEncoderRef,
+        kv_quant_int8: bool,
+        q_buf: &Buffer,
+        k_buf: &Buffer,
+        v_buf: &Buffer,
+        q_norm: &Buffer,
+        k_norm: &Buffer,
+        kv_cache_k_buf: &Buffer,
+        kv_cache_v_buf: &Buffer,
+        layer_kv_offset: u64,
+        kv_cache_k_scales_buf: &Buffer,
+        kv_cache_v_scales_buf: &Buffer,
+        layer_kv_scales_offset: u64,
+        indptr_buf: &Buffer,
+        indices_buf: &Buffer,
+        last_len_buf: &Buffer,
+        seq_positions_buf: &Buffer,
+        rope_cos_sin_table_buf: &Buffer,
+        rope_params: &RopeKvWriteParams,
+        num_tokens: u32,
+    ) -> Result<(), MetalError> {
+        let kernel = if kv_quant_int8 {
+            "fused_qknorm_rope_and_kv_append_int8"
+        } else {
+            "fused_qknorm_rope_and_kv_append"
+        };
+        let rope_pso = pipeline_cache.get_or_compile(kernel)?;
+        enc.set_compute_pipeline_state(&rope_pso);
+        enc.set_buffer(0, Some(q_buf), 0);
+        enc.set_buffer(1, Some(k_buf), 0);
+        enc.set_buffer(2, Some(v_buf), 0);
+        enc.set_buffer(3, Some(q_norm), 0);
+        enc.set_buffer(4, Some(k_norm), 0);
+        enc.set_buffer(5, Some(kv_cache_k_buf), layer_kv_offset);
+        enc.set_buffer(6, Some(kv_cache_v_buf), layer_kv_offset);
+        if kv_quant_int8 {
+            enc.set_buffer(7, Some(kv_cache_k_scales_buf), layer_kv_scales_offset);
+            enc.set_buffer(8, Some(kv_cache_v_scales_buf), layer_kv_scales_offset);
+            enc.set_buffer(9, Some(indptr_buf), 0);
+            enc.set_buffer(10, Some(indices_buf), 0);
+            enc.set_buffer(11, Some(last_len_buf), 0);
+            enc.set_buffer(12, Some(seq_positions_buf), 0);
+            enc.set_bytes(
+                13,
+                std::mem::size_of::<RopeKvWriteParams>() as u64,
+                rope_params as *const _ as *const _,
+            );
+            enc.set_buffer(14, Some(rope_cos_sin_table_buf), 0);
+        } else {
+            enc.set_buffer(7, Some(indptr_buf), 0);
+            enc.set_buffer(8, Some(indices_buf), 0);
+            enc.set_buffer(9, Some(last_len_buf), 0);
+            enc.set_buffer(10, Some(seq_positions_buf), 0);
+            enc.set_bytes(
+                11,
+                std::mem::size_of::<RopeKvWriteParams>() as u64,
+                rope_params as *const _ as *const _,
+            );
+            enc.set_buffer(12, Some(rope_cos_sin_table_buf), 0);
+        }
+        enc.dispatch_thread_groups(
+            MTLSize::new(
+                (rope_params.num_q_heads + rope_params.num_kv_heads) as u64,
+                num_tokens as u64,
+                1,
+            ),
+            MTLSize::new(32, 1, 1),
+        );
+        Ok(())
+    }
+
     /// Waits for a submitted Metal command buffer to complete asynchronously.
     ///
     /// Uses cooperative hybrid spin-polling and Tokio task yielding without spawning
     /// OS pthreads on every wait, eliminating thread creation latency while
     /// avoiding CPU starvation and thermal throttling.
     pub async fn wait_for_gpu(&self, cmd_buf: &CommandBufferRef) -> Result<(), MetalError> {
-        if cmd_buf.status() == MTLCommandBufferStatus::Completed {
+        let status = cmd_buf.status();
+        if status == MTLCommandBufferStatus::Completed {
             return Ok(());
         }
-        if cmd_buf.status() == MTLCommandBufferStatus::Error {
+        if status == MTLCommandBufferStatus::Error {
             return Err(MetalError::ExecutionError(
                 "Metal command buffer failed".into(),
             ));
         }
 
-        // Fast path: quick hybrid spin for immediate GPU completions (sub-microsecond)
-        for _ in 0..1000 {
-            if cmd_buf.status() == MTLCommandBufferStatus::Completed {
-                return Ok(());
+        // Use Metal's kernel-level event wait when outside Tokio (e.g., sync benchmarks),
+        // or cooperative async yielding inside Tokio without spinning 1000x.
+        if tokio::runtime::Handle::try_current().is_err() {
+            cmd_buf.wait_until_completed();
+        } else {
+            while cmd_buf.status() != MTLCommandBufferStatus::Completed {
+                if cmd_buf.status() == MTLCommandBufferStatus::Error {
+                    return Err(MetalError::ExecutionError(
+                        "Metal command buffer failed".into(),
+                    ));
+                }
+                tokio::task::yield_now().await;
             }
-            std::hint::spin_loop();
         }
 
-        // Async non-blocking polling: yield to Tokio runtime without spawning OS threads
-        let mut yields = 0u32;
-        while cmd_buf.status() != MTLCommandBufferStatus::Completed {
-            if cmd_buf.status() == MTLCommandBufferStatus::Error {
-                return Err(MetalError::ExecutionError(
-                    "Metal command buffer failed".into(),
-                ));
-            }
-            for _ in 0..128 {
-                if cmd_buf.status() == MTLCommandBufferStatus::Completed {
-                    return Ok(());
-                }
-                std::hint::spin_loop();
-            }
-            yields = yields.saturating_add(1);
-            if yields % 16 == 0 {
-                std::thread::yield_now();
-            }
-            tokio::task::yield_now().await;
+        if cmd_buf.status() == MTLCommandBufferStatus::Error {
+            return Err(MetalError::ExecutionError(
+                "Metal command buffer failed".into(),
+            ));
         }
         Ok(())
     }
@@ -2362,6 +2446,7 @@ impl MetalExecutor {
         pipeline_cache: &mut MetalPipelineCache,
         encoder: &ComputeCommandEncoderRef,
         weight_buf: &Buffer,
+        scales_buf: Option<&Buffer>,
         input_buf: &Buffer,
         input_byte_offset: u64,
         output_buf: &Buffer,
@@ -2376,6 +2461,52 @@ impl MetalExecutor {
             num_k_blocks: k.div_ceil(64),
         };
 
+        if let Some(scales) = scales_buf {
+            let (kernel_name, grid, threads) = if m == 1 {
+                let total_tgs = n.div_ceil(16) as u64;
+                let persistent_tgs = total_tgs.clamp(1, 1024);
+                (
+                    "q4_aligned_decode_gemv_sub8_4row",
+                    MTLSize::new(persistent_tgs, 1, 1),
+                    MTLSize::new(128, 1, 1),
+                )
+            } else if m <= 8 {
+                let total_tgs = n.div_ceil(4) as u64;
+                let persistent_tgs = total_tgs.clamp(1, 1024);
+                (
+                    "q4_aligned_decode_skinny_gemm",
+                    MTLSize::new(persistent_tgs, 1, 1),
+                    MTLSize::new(128, 1, 1),
+                )
+            } else if m <= 32 {
+                (
+                    "q4_aligned_batched_simdgroup_gemm_m32_n64",
+                    MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(32) as u64, 1),
+                    MTLSize::new(128, 1, 1),
+                )
+            } else {
+                (
+                    "q4_aligned_batched_simdgroup_gemm_m64_n64",
+                    MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(64) as u64, 1),
+                    MTLSize::new(256, 1, 1),
+                )
+            };
+
+            let pso = pipeline_cache.get_or_compile(kernel_name)?;
+            encoder.set_compute_pipeline_state(&pso);
+            encoder.set_buffer(0, Some(weight_buf), 0);
+            encoder.set_buffer(1, Some(scales), 0);
+            encoder.set_buffer(2, Some(input_buf), input_byte_offset);
+            encoder.set_buffer(3, Some(output_buf), 0);
+            encoder.set_bytes(
+                4,
+                std::mem::size_of::<GemmParams>() as u64,
+                &params as *const _ as *const _,
+            );
+            encoder.dispatch_thread_groups(grid, threads);
+            return Ok(());
+        }
+
         let (kernel_name, grid, threads) = if m == 1 {
             let (name, divisor) = if params.num_k_blocks <= 16 {
                 ("q4_g64_decode_gemv_sub16", 8u32)
@@ -2385,7 +2516,7 @@ impl MetalExecutor {
                 ("q4_g64_decode_gemv_2row", 8u32)
             };
             let total_tgs = n.div_ceil(divisor) as u64;
-            let persistent_tgs = total_tgs.min(128);
+            let persistent_tgs = total_tgs.clamp(1, 512);
             (
                 name,
                 MTLSize::new(persistent_tgs, 1, 1),
@@ -2399,9 +2530,9 @@ impl MetalExecutor {
             )
         } else {
             (
-                "q4_g64_prefill_gemm",
-                MTLSize::new(n.div_ceil(16) as u64, m.div_ceil(16) as u64, 1),
-                MTLSize::new(16, 16, 1),
+                "q4_g64_batched_simdgroup_gemm_m16",
+                MTLSize::new(n.div_ceil(32) as u64, m.div_ceil(16) as u64, 1),
+                MTLSize::new(128, 1, 1),
             )
         };
 
@@ -2498,6 +2629,7 @@ impl MetalExecutor {
         pipeline_cache: &mut MetalPipelineCache,
         encoder: &ComputeCommandEncoderRef,
         proj_weight: &Buffer,
+        proj_scales: Option<&Buffer>,
         input_buf: &Buffer,
         input_byte_offset: u64,
         residual_inout: &Buffer,
@@ -2511,6 +2643,24 @@ impl MetalExecutor {
             k,
             num_k_blocks,
         };
+
+        if let Some(scales) = proj_scales {
+            let pso =
+                pipeline_cache.get_or_compile("q4_aligned_decode_gemv_sub8_accumulate_4row")?;
+            encoder.set_compute_pipeline_state(&pso);
+            encoder.set_buffer(0, Some(proj_weight), 0);
+            encoder.set_buffer(1, Some(scales), 0);
+            encoder.set_buffer(2, Some(input_buf), input_byte_offset);
+            encoder.set_buffer(3, Some(residual_inout), 0);
+            encoder.set_bytes(
+                4,
+                std::mem::size_of::<GemmParams>() as u64,
+                &params as *const _ as *const _,
+            );
+            let tgp_count = (n.div_ceil(16) as u64).clamp(1, 1024);
+            encoder.dispatch_thread_groups(MTLSize::new(tgp_count, 1, 1), MTLSize::new(128, 1, 1));
+            return Ok(());
+        }
 
         let (kernel_name, tgp_divisor) = if num_k_blocks <= 16 {
             ("q4_g64_decode_gemv_accumulate_sub16", 8u32)
@@ -2530,7 +2680,7 @@ impl MetalExecutor {
             std::mem::size_of::<GemmParams>() as u64,
             &params as *const _ as *const _,
         );
-        let tgp_count = (n.div_ceil(tgp_divisor) as u64).min(128);
+        let tgp_count = (n.div_ceil(tgp_divisor) as u64).clamp(1, 512);
         encoder.dispatch_thread_groups(MTLSize::new(tgp_count, 1, 1), MTLSize::new(128, 1, 1));
         Ok(())
     }
@@ -2591,9 +2741,9 @@ impl MetalExecutor {
             )
         } else {
             (
-                "q4_g64_prefill_qkv_gemm",
-                MTLSize::new(total_n.div_ceil(16) as u64, m.div_ceil(16) as u64, 1),
-                MTLSize::new(16, 16, 1),
+                "q4_g64_batched_simdgroup_qkv_gemm_m16",
+                MTLSize::new(total_n.div_ceil(32) as u64, m.div_ceil(16) as u64, 1),
+                MTLSize::new(128, 1, 1),
             )
         };
 
@@ -2642,7 +2792,7 @@ impl MetalExecutor {
         fallback_k_bias: &Buffer,
         fallback_v_bias: &Buffer,
     ) -> Result<(), MetalError> {
-        if let (1, Some(scales)) = (m, qkv_scales) {
+        if let Some(scales) = qkv_scales {
             let total_rows = q_dim + kv_dim + kv_dim;
             let params = QkvGemmParams {
                 m,
@@ -2654,49 +2804,80 @@ impl MetalExecutor {
                 has_bias: u32::from(has_qkv_bias),
                 _pad: 0,
             };
-            let total_tgs = total_rows.div_ceil(8) as u64;
-            let persistent_tgs = total_tgs.min(128);
-            let pso = pipeline_cache.get_or_compile("q4_aligned_decode_qkv_gemv_2row")?;
-            encoder.set_compute_pipeline_state(&pso);
-            encoder.set_buffer(0, Some(qkv_weight), 0);
-            encoder.set_buffer(1, Some(scales), 0);
-            encoder.set_buffer(2, Some(input_buf), input_byte_offset);
-            encoder.set_buffer(3, Some(q_buf), 0);
-            encoder.set_buffer(4, Some(k_buf), 0);
-            encoder.set_buffer(5, Some(v_buf), 0);
-            encoder.set_buffer(6, Some(qkv_bias), 0);
-            encoder.set_bytes(
-                7,
-                std::mem::size_of::<QkvGemmParams>() as u64,
-                &params as *const _ as *const _,
-            );
-            encoder.dispatch_thread_groups(
-                MTLSize::new(persistent_tgs, 1, 1),
-                MTLSize::new(128, 1, 1),
-            );
-            Ok(())
-        } else {
-            Self::encode_fused_qkv(
-                pipeline_cache,
-                encoder,
-                fallback_q_weight,
-                fallback_k_weight,
-                fallback_v_weight,
-                input_buf,
-                input_byte_offset,
-                q_buf,
-                k_buf,
-                v_buf,
-                fallback_q_bias,
-                fallback_k_bias,
-                fallback_v_bias,
-                has_qkv_bias,
-                m,
-                k,
-                q_dim,
-                kv_dim,
-            )
+            if m == 1 {
+                let total_tgs = total_rows.div_ceil(8) as u64;
+                let persistent_tgs = total_tgs.min(128);
+                let pso = pipeline_cache.get_or_compile("q4_aligned_decode_qkv_gemv_2row")?;
+                encoder.set_compute_pipeline_state(&pso);
+                encoder.set_buffer(0, Some(qkv_weight), 0);
+                encoder.set_buffer(1, Some(scales), 0);
+                encoder.set_buffer(2, Some(input_buf), input_byte_offset);
+                encoder.set_buffer(3, Some(q_buf), 0);
+                encoder.set_buffer(4, Some(k_buf), 0);
+                encoder.set_buffer(5, Some(v_buf), 0);
+                encoder.set_buffer(6, Some(qkv_bias), 0);
+                encoder.set_bytes(
+                    7,
+                    std::mem::size_of::<QkvGemmParams>() as u64,
+                    &params as *const _ as *const _,
+                );
+                encoder.dispatch_thread_groups(
+                    MTLSize::new(persistent_tgs, 1, 1),
+                    MTLSize::new(128, 1, 1),
+                );
+                return Ok(());
+            } else {
+                let (kernel_name, grid, threads) = if m <= 32 {
+                    (
+                        "q4_aligned_batched_simdgroup_qkv_gemm_m32_n64",
+                        MTLSize::new(total_rows.div_ceil(64) as u64, m.div_ceil(32) as u64, 1),
+                        MTLSize::new(128, 1, 1),
+                    )
+                } else {
+                    (
+                        "q4_aligned_batched_simdgroup_qkv_gemm_m64_n64",
+                        MTLSize::new(total_rows.div_ceil(64) as u64, m.div_ceil(64) as u64, 1),
+                        MTLSize::new(256, 1, 1),
+                    )
+                };
+                let pso = pipeline_cache.get_or_compile(kernel_name)?;
+                encoder.set_compute_pipeline_state(&pso);
+                encoder.set_buffer(0, Some(qkv_weight), 0);
+                encoder.set_buffer(1, Some(scales), 0);
+                encoder.set_buffer(2, Some(input_buf), input_byte_offset);
+                encoder.set_buffer(3, Some(q_buf), 0);
+                encoder.set_buffer(4, Some(k_buf), 0);
+                encoder.set_buffer(5, Some(v_buf), 0);
+                encoder.set_buffer(6, Some(qkv_bias), 0);
+                encoder.set_bytes(
+                    7,
+                    std::mem::size_of::<QkvGemmParams>() as u64,
+                    &params as *const _ as *const _,
+                );
+                encoder.dispatch_thread_groups(grid, threads);
+                return Ok(());
+            }
         }
+        Self::encode_fused_qkv(
+            pipeline_cache,
+            encoder,
+            fallback_q_weight,
+            fallback_k_weight,
+            fallback_v_weight,
+            input_buf,
+            input_byte_offset,
+            q_buf,
+            k_buf,
+            v_buf,
+            fallback_q_bias,
+            fallback_k_bias,
+            fallback_v_bias,
+            has_qkv_bias,
+            m,
+            k,
+            q_dim,
+            kv_dim,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2704,7 +2885,9 @@ impl MetalExecutor {
         pipeline_cache: &mut MetalPipelineCache,
         encoder: &ComputeCommandEncoderRef,
         gate_weight: &Buffer,
+        gate_scales: Option<&Buffer>,
         up_weight: &Buffer,
+        up_scales: Option<&Buffer>,
         input_buf: &Buffer,
         input_byte_offset: u64,
         gate_buf: &Buffer,
@@ -2721,7 +2904,44 @@ impl MetalExecutor {
             ActivationVariant::ReLU => 2u32,
         };
 
-        if m >= 64 {
+        if m == 1
+            && let (Some(gs), Some(us)) = (gate_scales, up_scales)
+        {
+            let num_k_blocks = k.div_ceil(64);
+            let params = GateUpSwigluGemmParams {
+                m: 1,
+                k,
+                num_k_blocks,
+                intermediate_size,
+                activation_variant: act_var,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let pso = pipeline_cache
+                .get_or_compile("q4_aligned_decode_gate_up_swiglu_gemv_sub8_2chan")?;
+            encoder.set_compute_pipeline_state(&pso);
+            encoder.set_buffer(0, Some(gate_weight), 0);
+            encoder.set_buffer(1, Some(gs), 0);
+            encoder.set_buffer(2, Some(up_weight), 0);
+            encoder.set_buffer(3, Some(us), 0);
+            encoder.set_buffer(4, Some(input_buf), input_byte_offset);
+            encoder.set_buffer(5, Some(mlp_hidden_buf), 0);
+            encoder.set_bytes(
+                6,
+                std::mem::size_of::<GateUpSwigluGemmParams>() as u64,
+                &params as *const _ as *const _,
+            );
+            let total_tgs = intermediate_size.div_ceil(8) as u64;
+            let persistent_tgs = total_tgs.clamp(1, 1024);
+            encoder.dispatch_thread_groups(
+                MTLSize::new(persistent_tgs, 1, 1),
+                MTLSize::new(128, 1, 1),
+            );
+            return Ok(());
+        }
+
+        if m >= 64 && gate_scales.is_none() && up_scales.is_none() {
             let params = GateUpSwigluGemmParams {
                 m,
                 k,
@@ -2782,6 +3002,90 @@ impl MetalExecutor {
             let persistent_tgs = total_tgs.min(128);
             let grid = MTLSize::new(persistent_tgs, 1, 1);
             encoder.dispatch_thread_groups(grid, MTLSize::new(128, 1, 1));
+        } else if m > 1
+            && m <= 32
+            && let (Some(gs), Some(us)) = (gate_scales, up_scales)
+        {
+            let params = GateUpSwigluGemmParams {
+                m,
+                k,
+                num_k_blocks: k.div_ceil(64),
+                intermediate_size,
+                activation_variant: act_var,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let (kernel_name, grid) = if m <= 16 {
+                (
+                    "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m16",
+                    MTLSize::new(intermediate_size.div_ceil(32) as u64, 1, 1),
+                )
+            } else {
+                (
+                    "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64",
+                    MTLSize::new(intermediate_size.div_ceil(64) as u64, 1, 1),
+                )
+            };
+            let pso = pipeline_cache.get_or_compile(kernel_name)?;
+            encoder.set_compute_pipeline_state(&pso);
+            encoder.set_buffer(0, Some(gate_weight), 0);
+            encoder.set_buffer(1, Some(gs), 0);
+            encoder.set_buffer(2, Some(up_weight), 0);
+            encoder.set_buffer(3, Some(us), 0);
+            encoder.set_buffer(4, Some(input_buf), input_byte_offset);
+            encoder.set_buffer(5, Some(mlp_hidden_buf), 0);
+            encoder.set_bytes(
+                6,
+                std::mem::size_of::<GateUpSwigluGemmParams>() as u64,
+                &params as *const _ as *const _,
+            );
+            encoder.dispatch_thread_groups(grid, MTLSize::new(128, 1, 1));
+            return Ok(());
+        } else if m > 1 && (gate_scales.is_some() || up_scales.is_some()) {
+            Self::encode_q4_linear(
+                pipeline_cache,
+                encoder,
+                gate_weight,
+                gate_scales,
+                input_buf,
+                input_byte_offset,
+                gate_buf,
+                m,
+                intermediate_size,
+                k,
+            )?;
+            Self::encode_q4_linear(
+                pipeline_cache,
+                encoder,
+                up_weight,
+                up_scales,
+                input_buf,
+                input_byte_offset,
+                up_buf,
+                m,
+                intermediate_size,
+                k,
+            )?;
+            let num_elements = m * intermediate_size;
+            let act_params = ActivationParams {
+                num_elements,
+                variant: act_var,
+            };
+            let pso_act = pipeline_cache.get_or_compile("fused_gated_activation_bf16")?;
+            encoder.set_compute_pipeline_state(&pso_act);
+            encoder.set_buffer(0, Some(gate_buf), 0);
+            encoder.set_buffer(1, Some(up_buf), 0);
+            encoder.set_buffer(2, Some(mlp_hidden_buf), 0);
+            encoder.set_bytes(
+                3,
+                std::mem::size_of::<ActivationParams>() as u64,
+                &act_params as *const _ as *const _,
+            );
+            encoder.dispatch_thread_groups(
+                MTLSize::new(num_elements.div_ceil(256) as u64, 1, 1),
+                MTLSize::new(256, 1, 1),
+            );
         } else {
             let params = GateUpGemmParams {
                 m,
@@ -2867,7 +3171,9 @@ impl MetalExecutor {
             pipeline_cache,
             encoder,
             &lw.gate_proj,
+            lw.gate_proj_scales.as_ref(),
             &lw.up_proj,
+            lw.up_proj_scales.as_ref(),
             norm_out_buf,
             0,
             gate_buf,
@@ -2884,6 +3190,7 @@ impl MetalExecutor {
                 pipeline_cache,
                 encoder,
                 &lw.down_proj,
+                lw.down_proj_scales.as_ref(),
                 mlp_hidden_buf,
                 0,
                 residual_buf,
@@ -2895,6 +3202,7 @@ impl MetalExecutor {
                 pipeline_cache,
                 encoder,
                 &lw.down_proj,
+                lw.down_proj_scales.as_ref(),
                 mlp_hidden_buf,
                 0,
                 proj_out_buf,
@@ -3003,8 +3311,10 @@ impl MetalExecutor {
             let is_last_layer = l_idx + 1 == num_layers;
             let max_chunk = if self.weights.is_streaming() {
                 1
-            } else {
+            } else if num_tree_nodes > 128 {
                 WATCHDOG_CHUNK_LAYERS
+            } else {
+                num_layers
             };
             if layers_in_chunk >= max_chunk && !is_last_layer {
                 enc.end_encoding();
@@ -3349,15 +3659,15 @@ impl MetalExecutor {
                     // Tree node n is at position base_pos + n in the accepted path.
                     // Buffer layout: [num_layers, 16, max_q_dim] BF16
                     let kv_dim = num_kv_heads * head_dim;
-                    let max_q_dim = descriptor
+                    let max_kv_dim = descriptor
                         .layers
                         .iter()
                         .map(|l| match l.seq_mixer {
                             SequenceMixerDescriptor::GroupedQueryAttention {
-                                num_q_heads,
+                                num_kv_heads,
                                 head_dim,
                                 ..
-                            } => (num_q_heads as usize) * (head_dim as usize),
+                            } => (num_kv_heads as usize) * (head_dim as usize),
                             SequenceMixerDescriptor::GatedDeltaNetRecurrence {
                                 num_heads,
                                 head_key_dim,
@@ -3370,8 +3680,8 @@ impl MetalExecutor {
                         })
                         .max()
                         .unwrap_or(h);
-                    let layer_tree_offset = l_idx * 16 * max_q_dim * 2;
-                    let node_stride = max_q_dim * 2;
+                    let layer_tree_offset = l_idx * 16 * max_kv_dim * 2;
+                    let node_stride = max_kv_dim * 2;
                     for n in 0..num_tree_nodes {
                         let src_k = self.k_buf.contents() as *const u8;
                         let src_v = self.v_buf.contents() as *const u8;
@@ -3397,6 +3707,7 @@ impl MetalExecutor {
                         &mut self.pipeline_cache,
                         enc,
                         &lw.o_proj,
+                        lw.o_proj_scales.as_ref(),
                         &self.attn_out_buf,
                         0,
                         &self.proj_out_buf,
@@ -3540,10 +3851,19 @@ impl MetalExecutor {
         )?;
 
         // 4. LM Head Projection -> logits per tree node (writes to temp buffer)
+        let (lm_w, lm_s) = if let (Some(a), Some(s)) = (
+            self.weights.lm_head_aligned.as_ref(),
+            self.weights.lm_head_scales.as_ref(),
+        ) {
+            (a, Some(s))
+        } else {
+            (&self.weights.lm_head, None)
+        };
         Self::encode_q4_linear(
             &mut self.pipeline_cache,
             enc,
-            &self.weights.lm_head,
+            lm_w,
+            lm_s,
             &self.norm_out_buf,
             0,
             &logits_tmp,
@@ -3595,15 +3915,15 @@ impl MetalExecutor {
     ) -> Result<(), MetalError> {
         let num_layers = descriptor.layers.len();
         let h = descriptor.hidden_size as usize;
-        let max_q_dim = descriptor
+        let max_kv_dim = descriptor
             .layers
             .iter()
             .map(|l| match l.seq_mixer {
                 SequenceMixerDescriptor::GroupedQueryAttention {
-                    num_q_heads,
+                    num_kv_heads,
                     head_dim,
                     ..
-                } => (num_q_heads as usize) * (head_dim as usize),
+                } => (num_kv_heads as usize) * (head_dim as usize),
                 SequenceMixerDescriptor::GatedDeltaNetRecurrence {
                     num_heads,
                     head_key_dim,
@@ -3638,7 +3958,7 @@ impl MetalExecutor {
                     * 2;
 
                 // Offset into tree buffer for this (layer, node)
-                let tree_offset = (l_idx * 16 + node_idx as usize) * max_q_dim * 2;
+                let tree_offset = (l_idx * 16 + node_idx as usize) * max_kv_dim * 2;
                 let node_bytes = kv_dim * 2;
 
                 unsafe {
@@ -3821,11 +4141,17 @@ impl MetalExecutor {
         }
 
         // 5. LM Head Projection: next_feature_bf16 -> eagle_draft_logits_buf (BF16)
-        let lm_head_buf = self.weights.lm_head.clone();
+        let lm_head_buf = self
+            .weights
+            .lm_head_aligned
+            .clone()
+            .unwrap_or_else(|| self.weights.lm_head.clone());
+        let lm_head_scales = self.weights.lm_head_scales.clone();
         Self::encode_q4_linear(
             &mut self.pipeline_cache,
             enc,
             &lm_head_buf,
+            lm_head_scales.as_ref(),
             &self.eagle_next_feat_bf16_buf,
             0,
             &self.eagle_draft_logits_buf,
@@ -4215,9 +4541,7 @@ impl MetalExecutor {
                         } => (theta, rotary_dim),
                         PositionalEncoding::None => (10_000.0, 0),
                     };
-                    let rope_pso = self
-                        .pipeline_cache
-                        .get_or_compile("fused_qknorm_rope_and_kv_append")?;
+                    let layer_kv_scales_offset = self.layer_kv_scales_byte_offset(l_idx);
                     let rope_params = RopeKvWriteParams {
                         num_q_heads,
                         num_kv_heads,
@@ -4232,54 +4556,31 @@ impl MetalExecutor {
                         _pad0: 0,
                         _pad1: 0,
                     };
-                    enc.set_compute_pipeline_state(&rope_pso);
-                    enc.set_buffer(0, Some(&self.q_buf), 0);
-                    enc.set_buffer(1, Some(&self.k_buf), 0);
-                    enc.set_buffer(2, Some(&self.v_buf), 0);
-                    enc.set_buffer(3, Some(&lw.q_norm), 0);
-                    enc.set_buffer(4, Some(&lw.k_norm), 0);
-                    enc.set_buffer(5, Some(&self.kv_cache_k_buf), layer_kv_offset);
-                    enc.set_buffer(6, Some(&self.kv_cache_v_buf), layer_kv_offset);
-                    enc.set_buffer(7, Some(&self.indptr_buf), 0);
-                    enc.set_buffer(8, Some(&self.indices_buf), 0);
-                    enc.set_buffer(9, Some(&self.last_len_buf), 0);
-                    enc.set_buffer(10, Some(&self.seq_positions_buf), 0);
-                    enc.set_bytes(
-                        11,
-                        std::mem::size_of::<RopeKvWriteParams>() as u64,
-                        &rope_params as *const _ as *const _,
-                    );
-                    enc.set_buffer(12, Some(&self.rope_cos_sin_table_buf), 0);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new((num_q_heads + num_kv_heads) as u64, num_tokens as u64, 1),
-                        MTLSize::new(32, 1, 1),
-                    );
+                    Self::encode_rope_kv_append(
+                        &mut self.pipeline_cache,
+                        enc,
+                        self.kv_quant_int8,
+                        &self.q_buf,
+                        &self.k_buf,
+                        &self.v_buf,
+                        &lw.q_norm,
+                        &lw.k_norm,
+                        &self.kv_cache_k_buf,
+                        &self.kv_cache_v_buf,
+                        layer_kv_offset,
+                        &self.kv_cache_k_scales_buf,
+                        &self.kv_cache_v_scales_buf,
+                        layer_kv_scales_offset,
+                        &self.indptr_buf,
+                        &self.indices_buf,
+                        &self.last_len_buf,
+                        &self.seq_positions_buf,
+                        &self.rope_cos_sin_table_buf,
+                        &rope_params,
+                        num_tokens,
+                    )?;
 
-                    // Attention: Tiled Tensor Prefill Attention with `simdgroup_matrix` MMA (Item 4)
-                    // for num_tokens >= 16 and head_dim <= 128 (hardware 8x8 tensor cores).
-                    // Otherwise falls back to vectorized block-query prefill (bq8) for num_tokens >= 8,
-                    // or scalar parallel causal dispatch.
-                    let gqa_ratio = (num_q_heads / num_kv_heads).max(1) as u64;
-                    let (kernel_name, grid, threads) = if num_tokens >= 16 && head_dim <= 128 {
-                        (
-                            "bsr_paged_gqa_tiled_mma_prefill",
-                            MTLSize::new(num_tokens.div_ceil(16) as u64, num_q_heads as u64, 1),
-                            MTLSize::new(32, 1, 1),
-                        )
-                    } else if num_tokens >= 8 {
-                        (
-                            "bsr_paged_gqa_prefill_stage1_bq8",
-                            MTLSize::new(num_tokens.div_ceil(8) as u64, num_kv_heads as u64, 1),
-                            MTLSize::new(32 * gqa_ratio, 1, 1),
-                        )
-                    } else {
-                        (
-                            "bsr_paged_gqa_prefill_stage1",
-                            MTLSize::new(num_tokens.div_ceil(4) as u64, num_kv_heads as u64, 1),
-                            MTLSize::new(32 * gqa_ratio, 1, 1),
-                        )
-                    };
-                    let gqa_pso = self.pipeline_cache.get_or_compile(kernel_name)?;
+                    // Attention: INT8 KV prefill or BF16 Tiled MMA / bq8 / scalar causal prefill.
                     let gqa_params = BsrGqaParams {
                         num_q_heads,
                         num_kv_heads,
@@ -4290,25 +4591,80 @@ impl MetalExecutor {
                         sm_scale: 1.0 / (head_dim as f32).sqrt(),
                         logit_softcap: attn_logit_softcap.unwrap_or(0.0),
                     };
-
-                    enc.set_compute_pipeline_state(&gqa_pso);
-                    enc.set_buffer(0, Some(&self.q_buf), 0);
-                    enc.set_buffer(1, Some(&self.kv_cache_k_buf), layer_kv_offset);
-                    enc.set_buffer(2, Some(&self.kv_cache_v_buf), layer_kv_offset);
-                    enc.set_buffer(3, Some(&self.indptr_buf), 0);
-                    enc.set_buffer(4, Some(&self.indices_buf), 0);
-                    enc.set_buffer(5, Some(&self.last_len_buf), 0);
-                    enc.set_buffer(6, Some(&self.cta_tiles_buf), 0);
-                    enc.set_buffer(7, Some(&self.tile_split_idx_buf), 0);
-                    enc.set_buffer(8, Some(&self.attn_out_buf), 0);
-                    enc.set_buffer(9, Some(&self.partial_attn_out_buf), 0);
-                    enc.set_buffer(10, Some(&self.partial_attn_lse_buf), 0);
-                    enc.set_bytes(
-                        11,
-                        std::mem::size_of::<BsrGqaParams>() as u64,
-                        &gqa_params as *const _ as *const _,
-                    );
-                    enc.dispatch_thread_groups(grid, threads);
+                    if self.kv_quant_int8 {
+                        let gqa_pso = self
+                            .pipeline_cache
+                            .get_or_compile("bsr_paged_gqa_prefill_stage1_int8")?;
+                        enc.set_compute_pipeline_state(&gqa_pso);
+                        enc.set_buffer(0, Some(&self.q_buf), 0);
+                        enc.set_buffer(1, Some(&self.kv_cache_k_buf), layer_kv_offset);
+                        enc.set_buffer(2, Some(&self.kv_cache_v_buf), layer_kv_offset);
+                        enc.set_buffer(
+                            3,
+                            Some(&self.kv_cache_k_scales_buf),
+                            layer_kv_scales_offset,
+                        );
+                        enc.set_buffer(
+                            4,
+                            Some(&self.kv_cache_v_scales_buf),
+                            layer_kv_scales_offset,
+                        );
+                        enc.set_buffer(5, Some(&self.indptr_buf), 0);
+                        enc.set_buffer(6, Some(&self.indices_buf), 0);
+                        enc.set_buffer(7, Some(&self.last_len_buf), 0);
+                        enc.set_buffer(8, Some(&self.attn_out_buf), 0);
+                        enc.set_bytes(
+                            9,
+                            std::mem::size_of::<BsrGqaParams>() as u64,
+                            &gqa_params as *const _ as *const _,
+                        );
+                        enc.dispatch_thread_groups(
+                            MTLSize::new(num_tokens as u64, num_q_heads as u64, 1),
+                            MTLSize::new(32, 1, 1),
+                        );
+                    } else {
+                        let gqa_ratio = (num_q_heads / num_kv_heads).max(1) as u64;
+                        let (kernel_name, grid, threads) = if (8..=512).contains(&num_tokens)
+                            && (head_dim == 64 || head_dim == 128)
+                        {
+                            (
+                                "bsr_paged_gqa_prefill_stage1_bq8",
+                                MTLSize::new(num_tokens.div_ceil(8) as u64, num_kv_heads as u64, 1),
+                                MTLSize::new(32 * gqa_ratio, 1, 1),
+                            )
+                        } else if num_tokens >= 16 && head_dim <= 128 {
+                            (
+                                "bsr_paged_gqa_tiled_mma_prefill_4warp",
+                                MTLSize::new(num_tokens.div_ceil(16) as u64, num_q_heads as u64, 1),
+                                MTLSize::new(128, 1, 1),
+                            )
+                        } else {
+                            (
+                                "bsr_paged_gqa_prefill_stage1",
+                                MTLSize::new(num_tokens.div_ceil(4) as u64, num_kv_heads as u64, 1),
+                                MTLSize::new(32 * gqa_ratio, 1, 1),
+                            )
+                        };
+                        let gqa_pso = self.pipeline_cache.get_or_compile(kernel_name)?;
+                        enc.set_compute_pipeline_state(&gqa_pso);
+                        enc.set_buffer(0, Some(&self.q_buf), 0);
+                        enc.set_buffer(1, Some(&self.kv_cache_k_buf), layer_kv_offset);
+                        enc.set_buffer(2, Some(&self.kv_cache_v_buf), layer_kv_offset);
+                        enc.set_buffer(3, Some(&self.indptr_buf), 0);
+                        enc.set_buffer(4, Some(&self.indices_buf), 0);
+                        enc.set_buffer(5, Some(&self.last_len_buf), 0);
+                        enc.set_buffer(6, Some(&self.cta_tiles_buf), 0);
+                        enc.set_buffer(7, Some(&self.tile_split_idx_buf), 0);
+                        enc.set_buffer(8, Some(&self.attn_out_buf), 0);
+                        enc.set_buffer(9, Some(&self.partial_attn_out_buf), 0);
+                        enc.set_buffer(10, Some(&self.partial_attn_lse_buf), 0);
+                        enc.set_bytes(
+                            11,
+                            std::mem::size_of::<BsrGqaParams>() as u64,
+                            &gqa_params as *const _ as *const _,
+                        );
+                        enc.dispatch_thread_groups(grid, threads);
+                    }
 
                     // Note: Split-K for prefill (contexts > threshold blocks) is not
                     // yet implemented in the parallel prefill kernel. For typical
@@ -4320,6 +4676,7 @@ impl MetalExecutor {
                             &mut self.pipeline_cache,
                             enc,
                             &lw.o_proj,
+                            lw.o_proj_scales.as_ref(),
                             &self.attn_out_buf,
                             0,
                             &self.residual_buf,
@@ -4331,6 +4688,7 @@ impl MetalExecutor {
                             &mut self.pipeline_cache,
                             enc,
                             &lw.o_proj,
+                            lw.o_proj_scales.as_ref(),
                             &self.attn_out_buf,
                             0,
                             &self.proj_out_buf,
@@ -4436,6 +4794,7 @@ impl MetalExecutor {
                         &mut self.pipeline_cache,
                         enc,
                         &lw.moe_router_gate,
+                        None,
                         &self.norm_out_buf,
                         0,
                         &self.moe_router_logits_buf,
@@ -4661,8 +5020,10 @@ impl MetalExecutor {
             let is_last_layer = l_idx + 1 == num_layers;
             let max_chunk = if self.weights.is_streaming() {
                 1
-            } else {
+            } else if num_tokens > 512 {
                 WATCHDOG_CHUNK_LAYERS
+            } else {
+                num_layers
             };
             if layers_in_chunk >= max_chunk && !is_last_layer {
                 enc.end_encoding();
@@ -4689,10 +5050,19 @@ impl MetalExecutor {
         )?;
 
         // 4. LM Head Projection (last token only)
+        let (lm_w, lm_s) = if let (Some(a), Some(s)) = (
+            self.weights.lm_head_aligned.as_ref(),
+            self.weights.lm_head_scales.as_ref(),
+        ) {
+            (a, Some(s))
+        } else {
+            (&self.weights.lm_head, None)
+        };
         Self::encode_q4_linear(
             &mut self.pipeline_cache,
             enc,
-            &self.weights.lm_head,
+            lm_w,
+            lm_s,
             &self.norm_out_buf,
             0,
             &self.logits_buf,
@@ -4701,20 +5071,37 @@ impl MetalExecutor {
             h,
         )?;
 
-        // 5. GPU-Resident Token Sampler (last token only)
+        // 5. Parallel 2-Stage GPU-Resident Token Sampler (last token only)
         {
-            let pso = self.pipeline_cache.get_or_compile("gpu_token_sampler")?;
+            let pso1 = self
+                .pipeline_cache
+                .get_or_compile("gpu_token_sampler_stage1")?;
+            let pso2 = self
+                .pipeline_cache
+                .get_or_compile("gpu_token_sampler_stage2")?;
             let mut samp = sampling;
             samp.vocab_size = vocab_capped;
-            enc.set_compute_pipeline_state(&pso);
+            let num_chunks = 64u32;
+            enc.set_compute_pipeline_state(&pso1);
             enc.set_buffer(0, Some(&self.logits_buf), 0);
-            enc.set_buffer(1, Some(&self.sampled_token_buf), 0);
+            enc.set_buffer(1, Some(&self.sampler_partial_vals_buf), 0);
+            enc.set_buffer(2, Some(&self.sampler_partial_idxs_buf), 0);
             enc.set_bytes(
-                2,
+                3,
                 std::mem::size_of::<SamplingConfig>() as u64,
                 &samp as *const _ as *const _,
             );
-            enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+            enc.dispatch_thread_groups(
+                MTLSize::new(num_chunks as u64, 1, 1),
+                MTLSize::new(256, 1, 1),
+            );
+
+            enc.set_compute_pipeline_state(&pso2);
+            enc.set_buffer(0, Some(&self.sampler_partial_vals_buf), 0);
+            enc.set_buffer(1, Some(&self.sampler_partial_idxs_buf), 0);
+            enc.set_buffer(2, Some(&self.sampled_token_buf), 0);
+            enc.set_bytes(3, 4, &num_chunks as *const u32 as *const _);
+            enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(64, 1, 1));
         }
 
         enc.end_encoding();
@@ -4772,6 +5159,165 @@ impl MetalExecutor {
         .await
     }
 
+    /// Depth-2 Async Submit: validates inputs, encodes all transformer + sampler passes into a Metal
+    /// command buffer, commits it to the GPU queue, and returns a [`PendingDecodeBatch`] immediately
+    /// without blocking so the host can overlap scheduling or I/O while the GPU executes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_forward_and_sample_batch(
+        &mut self,
+        descriptor: &ModelArchDescriptor,
+        input_tokens: &[u32],
+        seq_positions: &[u32],
+        schedule_plan: &FlashInferSchedulePlan,
+        samplings: &[SamplingConfig],
+        repetition_penalties: Vec<f32>,
+        history_tokens: Vec<Vec<u32>>,
+    ) -> Result<PendingDecodeBatch, MetalError> {
+        self.encode_and_commit_forward_sample(
+            descriptor,
+            schedule_plan,
+            input_tokens,
+            seq_positions,
+            samplings,
+            true,
+            repetition_penalties,
+            history_tokens,
+        )
+    }
+
+    /// Depth-2 Async Collect: waits for GPU completion of `pending` and returns sampled tokens,
+    /// applying exact `repetition_penalty` and nucleus `top_p` sampling on unified-memory logits
+    /// when requested (`repetition_penalty != 1.0` or `!greedy && top_p < 1.0`).
+    pub async fn collect_forward_and_sample_batch(
+        &self,
+        pending: PendingDecodeBatch,
+    ) -> Result<Vec<u32>, MetalError> {
+        self.wait_for_gpu(&pending.cmd_buf.0).await?;
+
+        let ptr = self.sampled_token_buf.contents() as *const u32;
+        let logits_ptr = self.logits_buf.contents() as *const u16;
+        let mut tokens = Vec::with_capacity(pending.count);
+
+        for i in 0..pending.count {
+            let cfg = pending
+                .samplings
+                .get(i)
+                .copied()
+                .unwrap_or(pending.samplings[0]);
+            let rep_pen = pending.repetition_penalties.get(i).copied().unwrap_or(1.0);
+            let needs_host_sampling =
+                (rep_pen - 1.0).abs() > 1e-4 || (cfg.greedy == 0 && cfg.top_p < 0.9999);
+
+            if needs_host_sampling {
+                let raw_slice = unsafe {
+                    std::slice::from_raw_parts(
+                        logits_ptr.add(i * pending.vocab_size),
+                        pending.vocab_size,
+                    )
+                };
+                let history = pending
+                    .history_tokens
+                    .get(i)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                tokens.push(Self::sample_logits_host(raw_slice, &cfg, rep_pen, history));
+            } else {
+                tokens.push(unsafe { *ptr.add(i) });
+            }
+        }
+        Ok(tokens)
+    }
+
+    fn sample_logits_host(
+        raw_bf16: &[u16],
+        cfg: &SamplingConfig,
+        repetition_penalty: f32,
+        history: &[u32],
+    ) -> u32 {
+        let mut logits: Vec<f32> = raw_bf16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+        if (repetition_penalty - 1.0).abs() > 1e-4 && !history.is_empty() {
+            let mut seen = history.to_vec();
+            seen.sort_unstable();
+            seen.dedup();
+            for &tok in &seen {
+                if let Some(val) = logits.get_mut(tok as usize) {
+                    if *val > 0.0 {
+                        *val /= repetition_penalty;
+                    } else {
+                        *val *= repetition_penalty;
+                    }
+                }
+            }
+        }
+
+        if cfg.greedy != 0 || cfg.temperature <= 1e-5 {
+            return logits
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(idx, _)| idx as u32)
+                .unwrap_or(0);
+        }
+
+        let inv_temp = 1.0 / cfg.temperature.max(1e-5);
+        let mut candidates: Vec<(u32, f32)> = logits
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i as u32, v * inv_temp))
+            .collect();
+        let top_k = if cfg.top_k > 0 {
+            (cfg.top_k as usize).min(candidates.len())
+        } else {
+            candidates.len()
+        };
+        if top_k < candidates.len() {
+            candidates.select_nth_unstable_by(top_k - 1, |a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            candidates.truncate(top_k);
+        }
+        candidates
+            .sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        let max_logit = candidates.first().map(|c| c.1).unwrap_or(0.0);
+        let mut probs: Vec<(u32, f32)> = Vec::with_capacity(candidates.len());
+        let mut sum_exp = 0.0f32;
+        for (idx, val) in candidates {
+            let p = (val - max_logit).exp();
+            sum_exp += p;
+            probs.push((idx, p));
+        }
+
+        let top_p = cfg.top_p.clamp(1e-4, 1.0);
+        let mut cutoff = probs.len();
+        let mut cum = 0.0f32;
+        let inv_sum = 1.0 / sum_exp.max(1e-12);
+        for (i, (_, p)) in probs.iter_mut().enumerate() {
+            *p *= inv_sum;
+            cum += *p;
+            if cum >= top_p {
+                cutoff = i + 1;
+                break;
+            }
+        }
+        probs.truncate(cutoff.max(1));
+
+        let norm: f32 = probs.iter().map(|(_, p)| *p).sum::<f32>().max(1e-12);
+        let mut state = (cfg.rng_seed as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+        state = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        state = (state ^ (state >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let u = ((state ^ (state >> 31)) >> 40) as f32 / (1u64 << 24) as f32;
+
+        let mut target = u * norm;
+        for (tok, p) in &probs {
+            target -= *p;
+            if target <= 0.0 {
+                return *tok;
+            }
+        }
+        probs[0].0
+    }
+
     async fn forward_and_sample_impl(
         &mut self,
         descriptor: &ModelArchDescriptor,
@@ -4781,6 +5327,31 @@ impl MetalExecutor {
         samplings: &[SamplingConfig],
         sample_all: bool,
     ) -> Result<Vec<u32>, MetalError> {
+        let pending = self.encode_and_commit_forward_sample(
+            descriptor,
+            schedule_plan,
+            input_tokens,
+            seq_positions,
+            samplings,
+            sample_all,
+            Vec::new(),
+            Vec::new(),
+        )?;
+        self.collect_forward_and_sample_batch(pending).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_and_commit_forward_sample(
+        &mut self,
+        descriptor: &ModelArchDescriptor,
+        schedule_plan: &FlashInferSchedulePlan,
+        input_tokens: &[u32],
+        seq_positions: &[u32],
+        samplings: &[SamplingConfig],
+        sample_all: bool,
+        repetition_penalties: Vec<f32>,
+        history_tokens: Vec<Vec<u32>>,
+    ) -> Result<PendingDecodeBatch, MetalError> {
         self.validate_batch_inputs(input_tokens, seq_positions, schedule_plan)?;
         if sample_all && samplings.len() != input_tokens.len() {
             return Err(MetalError::InvalidExecutionInput(format!(
@@ -4941,10 +5512,7 @@ impl MetalExecutor {
                         PositionalEncoding::None => (10_000.0, 0),
                     };
 
-                    // Blocker 1 Fix: Pass `layer_kv_offset` to buffers 5 and 6 so each layer writes to its own KV slice!
-                    let rope_pso = self
-                        .pipeline_cache
-                        .get_or_compile("fused_qknorm_rope_and_kv_append")?;
+                    let layer_kv_scales_offset = self.layer_kv_scales_byte_offset(l_idx);
                     let rope_params = RopeKvWriteParams {
                         num_q_heads,
                         num_kv_heads,
@@ -4959,33 +5527,30 @@ impl MetalExecutor {
                         _pad0: 0,
                         _pad1: 0,
                     };
-                    enc.set_compute_pipeline_state(&rope_pso);
-                    enc.set_buffer(0, Some(&self.q_buf), 0);
-                    enc.set_buffer(1, Some(&self.k_buf), 0);
-                    enc.set_buffer(2, Some(&self.v_buf), 0);
-                    enc.set_buffer(3, Some(&lw.q_norm), 0);
-                    enc.set_buffer(4, Some(&lw.k_norm), 0);
-                    enc.set_buffer(5, Some(&self.kv_cache_k_buf), layer_kv_offset);
-                    enc.set_buffer(6, Some(&self.kv_cache_v_buf), layer_kv_offset);
-                    enc.set_buffer(7, Some(&self.indptr_buf), 0);
-                    enc.set_buffer(8, Some(&self.indices_buf), 0);
-                    enc.set_buffer(9, Some(&self.last_len_buf), 0);
-                    enc.set_buffer(10, Some(&self.seq_positions_buf), 0);
-                    enc.set_bytes(
-                        11,
-                        std::mem::size_of::<RopeKvWriteParams>() as u64,
-                        &rope_params as *const _ as *const _,
-                    );
-                    enc.set_buffer(12, Some(&self.rope_cos_sin_table_buf), 0);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new((num_q_heads + num_kv_heads) as u64, num_tokens as u64, 1),
-                        MTLSize::new(32, 1, 1),
-                    );
+                    Self::encode_rope_kv_append(
+                        &mut self.pipeline_cache,
+                        enc,
+                        self.kv_quant_int8,
+                        &self.q_buf,
+                        &self.k_buf,
+                        &self.v_buf,
+                        &lw.q_norm,
+                        &lw.k_norm,
+                        &self.kv_cache_k_buf,
+                        &self.kv_cache_v_buf,
+                        layer_kv_offset,
+                        &self.kv_cache_k_scales_buf,
+                        &self.kv_cache_v_scales_buf,
+                        layer_kv_scales_offset,
+                        &self.indptr_buf,
+                        &self.indices_buf,
+                        &self.last_len_buf,
+                        &self.seq_positions_buf,
+                        &self.rope_cos_sin_table_buf,
+                        &rope_params,
+                        num_tokens,
+                    )?;
 
-                    // Blocker 1 Fix: Pass `layer_kv_offset` to buffers 1 and 2 during BSR Paged GQA Decode!
-                    let gqa_pso = self
-                        .pipeline_cache
-                        .get_or_compile("bsr_paged_gqa_decode_stage1")?;
                     let gqa_params = BsrGqaParams {
                         num_q_heads,
                         num_kv_heads,
@@ -4996,23 +5561,59 @@ impl MetalExecutor {
                         sm_scale: 1.0 / (head_dim as f32).sqrt(),
                         logit_softcap: attn_logit_softcap.unwrap_or(0.0),
                     };
-                    enc.set_compute_pipeline_state(&gqa_pso);
-                    enc.set_buffer(0, Some(&self.q_buf), 0);
-                    enc.set_buffer(1, Some(&self.kv_cache_k_buf), layer_kv_offset);
-                    enc.set_buffer(2, Some(&self.kv_cache_v_buf), layer_kv_offset);
-                    enc.set_buffer(3, Some(&self.indptr_buf), 0);
-                    enc.set_buffer(4, Some(&self.indices_buf), 0);
-                    enc.set_buffer(5, Some(&self.last_len_buf), 0);
-                    enc.set_buffer(6, Some(&self.cta_tiles_buf), 0);
-                    enc.set_buffer(7, Some(&self.tile_split_idx_buf), 0);
-                    enc.set_buffer(8, Some(&self.attn_out_buf), 0);
-                    enc.set_buffer(9, Some(&self.partial_attn_out_buf), 0);
-                    enc.set_buffer(10, Some(&self.partial_attn_lse_buf), 0);
-                    enc.set_bytes(
-                        11,
-                        std::mem::size_of::<BsrGqaParams>() as u64,
-                        &gqa_params as *const _ as *const _,
-                    );
+                    if self.kv_quant_int8 {
+                        let gqa_pso = self
+                            .pipeline_cache
+                            .get_or_compile("bsr_paged_gqa_decode_stage1_int8")?;
+                        enc.set_compute_pipeline_state(&gqa_pso);
+                        enc.set_buffer(0, Some(&self.q_buf), 0);
+                        enc.set_buffer(1, Some(&self.kv_cache_k_buf), layer_kv_offset);
+                        enc.set_buffer(2, Some(&self.kv_cache_v_buf), layer_kv_offset);
+                        enc.set_buffer(
+                            3,
+                            Some(&self.kv_cache_k_scales_buf),
+                            layer_kv_scales_offset,
+                        );
+                        enc.set_buffer(
+                            4,
+                            Some(&self.kv_cache_v_scales_buf),
+                            layer_kv_scales_offset,
+                        );
+                        enc.set_buffer(5, Some(&self.indptr_buf), 0);
+                        enc.set_buffer(6, Some(&self.indices_buf), 0);
+                        enc.set_buffer(7, Some(&self.last_len_buf), 0);
+                        enc.set_buffer(8, Some(&self.cta_tiles_buf), 0);
+                        enc.set_buffer(9, Some(&self.tile_split_idx_buf), 0);
+                        enc.set_buffer(10, Some(&self.attn_out_buf), 0);
+                        enc.set_buffer(11, Some(&self.partial_attn_out_buf), 0);
+                        enc.set_buffer(12, Some(&self.partial_attn_lse_buf), 0);
+                        enc.set_bytes(
+                            13,
+                            std::mem::size_of::<BsrGqaParams>() as u64,
+                            &gqa_params as *const _ as *const _,
+                        );
+                    } else {
+                        let gqa_pso = self
+                            .pipeline_cache
+                            .get_or_compile("bsr_paged_gqa_decode_stage1")?;
+                        enc.set_compute_pipeline_state(&gqa_pso);
+                        enc.set_buffer(0, Some(&self.q_buf), 0);
+                        enc.set_buffer(1, Some(&self.kv_cache_k_buf), layer_kv_offset);
+                        enc.set_buffer(2, Some(&self.kv_cache_v_buf), layer_kv_offset);
+                        enc.set_buffer(3, Some(&self.indptr_buf), 0);
+                        enc.set_buffer(4, Some(&self.indices_buf), 0);
+                        enc.set_buffer(5, Some(&self.last_len_buf), 0);
+                        enc.set_buffer(6, Some(&self.cta_tiles_buf), 0);
+                        enc.set_buffer(7, Some(&self.tile_split_idx_buf), 0);
+                        enc.set_buffer(8, Some(&self.attn_out_buf), 0);
+                        enc.set_buffer(9, Some(&self.partial_attn_out_buf), 0);
+                        enc.set_buffer(10, Some(&self.partial_attn_lse_buf), 0);
+                        enc.set_bytes(
+                            11,
+                            std::mem::size_of::<BsrGqaParams>() as u64,
+                            &gqa_params as *const _ as *const _,
+                        );
+                    }
                     let num_tiles = schedule_plan.cta_work_tiles.len().max(1) as u64;
                     enc.dispatch_thread_groups(
                         MTLSize::new(num_tiles, num_q_heads as u64, 1),
@@ -5057,6 +5658,7 @@ impl MetalExecutor {
                             &mut self.pipeline_cache,
                             enc,
                             &lw.o_proj,
+                            lw.o_proj_scales.as_ref(),
                             &self.attn_out_buf,
                             0,
                             &self.residual_buf,
@@ -5068,6 +5670,7 @@ impl MetalExecutor {
                             &mut self.pipeline_cache,
                             enc,
                             &lw.o_proj,
+                            lw.o_proj_scales.as_ref(),
                             &self.attn_out_buf,
                             0,
                             &self.proj_out_buf,
@@ -5091,6 +5694,7 @@ impl MetalExecutor {
                         &mut self.pipeline_cache,
                         enc,
                         &lw.q_proj,
+                        None,
                         &self.norm_out_buf,
                         0,
                         &self.q_buf,
@@ -5102,6 +5706,7 @@ impl MetalExecutor {
                         &mut self.pipeline_cache,
                         enc,
                         &lw.k_proj,
+                        None,
                         &self.norm_out_buf,
                         0,
                         &self.k_buf,
@@ -5113,6 +5718,7 @@ impl MetalExecutor {
                         &mut self.pipeline_cache,
                         enc,
                         &lw.v_proj,
+                        None,
                         &self.norm_out_buf,
                         0,
                         &self.v_buf,
@@ -5152,6 +5758,7 @@ impl MetalExecutor {
                         &mut self.pipeline_cache,
                         enc,
                         &lw.o_proj,
+                        lw.o_proj_scales.as_ref(),
                         &self.attn_out_buf,
                         0,
                         &self.proj_out_buf,
@@ -5256,6 +5863,7 @@ impl MetalExecutor {
                         &mut self.pipeline_cache,
                         enc,
                         &lw.moe_router_gate,
+                        None,
                         &self.norm_out_buf,
                         0,
                         &self.moe_router_logits_buf,
@@ -5503,10 +6111,19 @@ impl MetalExecutor {
 
         // 4. LM Head Projection
         let tokens_to_project = if sample_all { num_tokens } else { 1 };
+        let (lm_w, lm_s) = if let (Some(a), Some(s)) = (
+            self.weights.lm_head_aligned.as_ref(),
+            self.weights.lm_head_scales.as_ref(),
+        ) {
+            (a, Some(s))
+        } else {
+            (&self.weights.lm_head, None)
+        };
         Self::encode_q4_linear(
             &mut self.pipeline_cache,
             enc,
-            &self.weights.lm_head,
+            lm_w,
+            lm_s,
             &self.norm_out_buf,
             0,
             &self.logits_buf,
@@ -5517,8 +6134,8 @@ impl MetalExecutor {
 
         // 5. GPU-Resident Token Sampler
         {
-            let pso = self.pipeline_cache.get_or_compile("gpu_token_sampler")?;
-            if sample_all {
+            if sample_all && samplings.len() > 1 {
+                let pso = self.pipeline_cache.get_or_compile("gpu_token_sampler")?;
                 for (i, samp_cfg) in samplings.iter().enumerate() {
                     let mut samp = *samp_cfg;
                     samp.vocab_size = vocab_capped;
@@ -5535,27 +6152,49 @@ impl MetalExecutor {
                     enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
                 }
             } else {
+                let pso1 = self
+                    .pipeline_cache
+                    .get_or_compile("gpu_token_sampler_stage1")?;
+                let pso2 = self
+                    .pipeline_cache
+                    .get_or_compile("gpu_token_sampler_stage2")?;
                 let mut samp = samplings[0];
                 samp.vocab_size = vocab_capped;
-                enc.set_compute_pipeline_state(&pso);
+                let num_chunks = 64u32;
+                enc.set_compute_pipeline_state(&pso1);
                 enc.set_buffer(0, Some(&self.logits_buf), 0);
-                enc.set_buffer(1, Some(&self.sampled_token_buf), 0);
+                enc.set_buffer(1, Some(&self.sampler_partial_vals_buf), 0);
+                enc.set_buffer(2, Some(&self.sampler_partial_idxs_buf), 0);
                 enc.set_bytes(
-                    2,
+                    3,
                     std::mem::size_of::<SamplingConfig>() as u64,
                     &samp as *const _ as *const _,
                 );
-                enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+                enc.dispatch_thread_groups(
+                    MTLSize::new(num_chunks as u64, 1, 1),
+                    MTLSize::new(256, 1, 1),
+                );
+
+                enc.set_compute_pipeline_state(&pso2);
+                enc.set_buffer(0, Some(&self.sampler_partial_vals_buf), 0);
+                enc.set_buffer(1, Some(&self.sampler_partial_idxs_buf), 0);
+                enc.set_buffer(2, Some(&self.sampled_token_buf), 0);
+                enc.set_bytes(3, 4, &num_chunks as *const u32 as *const _);
+                enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(64, 1, 1));
             }
         }
 
         enc.end_encoding();
         cmd_buf.commit();
-        self.wait_for_gpu(cmd_buf).await?;
 
-        let ptr = self.sampled_token_buf.contents() as *const u32;
         let count = if sample_all { num_tokens as usize } else { 1 };
-        let tokens: Vec<u32> = (0..count).map(|i| unsafe { *ptr.add(i) }).collect();
-        Ok(tokens)
+        Ok(PendingDecodeBatch {
+            cmd_buf: SendCommandBuffer(cmd_buf.to_owned()),
+            vocab_size: vocab_capped as usize,
+            count,
+            samplings: samplings.to_vec(),
+            repetition_penalties,
+            history_tokens,
+        })
     }
 }

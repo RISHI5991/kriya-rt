@@ -1,13 +1,13 @@
 class Kriya < Formula
   desc "Ultra-high-throughput native Metal inference engine for frontier LLMs on Apple Silicon"
   homepage "https://github.com/RISHI5991/kriya-rt"
-  version "0.2.0"
+  version "0.3.0"
   license "Apache-2.0"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/RISHI5991/kriya-rt/releases/download/v0.2.0/kriya-rt-v0.2.0-aarch64-apple-darwin.tar.gz"
-      sha256 "d7eb80a495ed63d57ea4867e43c513399c57617bd8bd092db30bd2ecc51fb5c5"
+      url "https://github.com/RISHI5991/kriya-rt/releases/download/v0.3.0/kriya-rt-v0.3.0-aarch64-apple-darwin.tar.gz"
+      sha256 "a0ca4b7276ce3ffb731abe8bf4107a5e3b6106b4ae5ef9f913dbbab5b19e0441"
     end
   end
 

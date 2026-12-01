@@ -875,3 +875,133 @@ kernel void eagle_topk_and_probs_f32(
         }
     }
 }
+
+// ============================================================================
+// 7. Multi-Threadgroup Parallel Token Sampler (2-Stage across all GPU cores)
+// ============================================================================
+
+kernel void gpu_token_sampler_stage1(
+    device const ushort*    logits_bf16  [[buffer(0)]],
+    device float*           partial_vals [[buffer(1)]],
+    device uint*            partial_idxs [[buffer(2)]],
+    constant SamplerParams& params       [[buffer(3)]],
+    uint                    tgp_id       [[threadgroup_position_in_grid]],
+    uint                    grid_dim     [[threadgroups_per_grid]],
+    uint                    tid          [[thread_index_in_threadgroup]],
+    uint                    simd_id      [[simdgroup_index_in_threadgroup]],
+    uint                    simd_lane    [[thread_index_in_simdgroup]]
+) {
+    const uint chunk_size = (params.vocab_size + grid_dim - 1u) / grid_dim;
+    const uint v_start = tgp_id * chunk_size;
+    const uint v_end   = min(v_start + chunk_size, params.vocab_size);
+
+    threadgroup float shared_best_val[8];
+    threadgroup uint  shared_best_idx[8];
+
+    float best_val = -INFINITY;
+    uint  best_idx = 0u;
+
+    const bool is_greedy = (params.greedy != 0u || params.temperature <= 1e-5f);
+    const float inv_temp = is_greedy ? 1.0f : (1.0f / params.temperature);
+
+    if (is_greedy) {
+        for (uint v = v_start + tid; v < v_end; v += 256u) {
+            float l = bf16_to_f32(logits_bf16[v]);
+            if (!isnan(l) && !isinf(l) && l > best_val) {
+                best_val = l;
+                best_idx = v;
+            }
+        }
+    } else {
+        for (uint v = v_start + tid; v < v_end; v += 256u) {
+            float raw_logit = bf16_to_f32(logits_bf16[v]);
+            if (isnan(raw_logit) || isinf(raw_logit)) {
+                continue;
+            }
+            if (params.top_k > 0u && params.top_k < params.vocab_size && raw_logit < -20.0f) {
+                continue;
+            }
+            uint hash = v ^ params.rng_seed;
+            hash = (hash ^ 61u) ^ (hash >> 16u);
+            hash *= 9u;
+            hash = hash ^ (hash >> 4u);
+            hash *= 0x27d4eb2du;
+            hash = hash ^ (hash >> 15u);
+            float u = clamp(float(hash & 0x00FFFFFFu) / 16777216.0f, 1e-6f, 0.999999f);
+            float gumbel = -log(-log(u));
+            float score = raw_logit * inv_temp + gumbel;
+            if (score > best_val) {
+                best_val = score;
+                best_idx = v;
+            }
+        }
+    }
+
+    for (ushort offset = 16u; offset > 0u; offset >>= 1u) {
+        float other_val = simd_shuffle_down(best_val, offset);
+        uint  other_idx = simd_shuffle_down(best_idx, offset);
+        if (other_val > best_val || (other_val == best_val && other_idx < best_idx)) {
+            best_val = other_val;
+            best_idx = other_idx;
+        }
+    }
+
+    if (simd_lane == 0u) {
+        shared_best_val[simd_id] = best_val;
+        shared_best_idx[simd_id] = best_idx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float final_val = shared_best_val[0];
+        uint  final_idx = shared_best_idx[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            if (shared_best_val[s] > final_val || (shared_best_val[s] == final_val && shared_best_idx[s] < final_idx)) {
+                final_val = shared_best_val[s];
+                final_idx = shared_best_idx[s];
+            }
+        }
+        partial_vals[tgp_id] = final_val;
+        partial_idxs[tgp_id] = final_idx;
+    }
+}
+
+kernel void gpu_token_sampler_stage2(
+    device const float* partial_vals      [[buffer(0)]],
+    device const uint*  partial_idxs      [[buffer(1)]],
+    device uint*        sampled_token_out [[buffer(2)]],
+    constant uint&      num_chunks        [[buffer(3)]],
+    uint                tid               [[thread_index_in_threadgroup]],
+    uint                simd_id           [[simdgroup_index_in_threadgroup]],
+    uint                simd_lane         [[thread_index_in_simdgroup]]
+) {
+    threadgroup float shared_val[2];
+    threadgroup uint  shared_idx[2];
+
+    float val = (tid < num_chunks) ? partial_vals[tid] : -INFINITY;
+    uint  idx = (tid < num_chunks) ? partial_idxs[tid] : 0u;
+
+    for (ushort offset = 16u; offset > 0u; offset >>= 1u) {
+        float o_val = simd_shuffle_down(val, offset);
+        uint  o_idx = simd_shuffle_down(idx, offset);
+        if (o_val > val || (o_val == val && o_idx < idx)) {
+            val = o_val;
+            idx = o_idx;
+        }
+    }
+
+    if (simd_lane == 0u) {
+        shared_val[simd_id] = val;
+        shared_idx[simd_id] = idx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float final_val = shared_val[0];
+        uint  final_idx = shared_idx[0];
+        if (shared_val[1] > final_val || (shared_val[1] == final_val && shared_idx[1] < final_idx)) {
+            final_idx = shared_idx[1];
+        }
+        sampled_token_out[0] = final_idx;
+    }
+}
