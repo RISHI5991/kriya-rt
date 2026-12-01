@@ -1878,6 +1878,53 @@ fn test_tiled_mma_prefill_attention_matches_cpu_reference() {
             idx % head_dim
         );
     }
+
+    // Also verify 4-warp MMA prefill kernel matches CPU reference identically
+    let final_out_4w = device.new_buffer((expected_out.len() * 2) as u64, shared);
+    let cmd2 = queue.new_command_buffer();
+    let enc2 = cmd2.new_compute_command_encoder();
+    enc2.set_compute_pipeline_state(
+        &pipelines
+            .get_or_compile("bsr_paged_gqa_tiled_mma_prefill_4warp")
+            .unwrap(),
+    );
+    enc2.set_buffer(0, Some(&q_buf), 0);
+    enc2.set_buffer(1, Some(&k_buf), 0);
+    enc2.set_buffer(2, Some(&v_buf), 0);
+    enc2.set_buffer(3, Some(&indptr_buf), 0);
+    enc2.set_buffer(4, Some(&indices_buf), 0);
+    enc2.set_buffer(5, Some(&last_len_buf), 0);
+    enc2.set_buffer(6, Some(&dummy_cta), 0);
+    enc2.set_buffer(7, Some(&dummy_split), 0);
+    enc2.set_buffer(8, Some(&final_out_4w), 0);
+    enc2.set_buffer(9, Some(&dummy_partial), 0);
+    enc2.set_buffer(10, Some(&dummy_lse), 0);
+    enc2.set_bytes(
+        11,
+        std::mem::size_of_val(&params) as u64,
+        &params as *const _ as *const _,
+    );
+    enc2.dispatch_thread_groups(
+        MTLSize::new(num_tokens.div_ceil(16) as u64, num_q_heads as u64, 1),
+        MTLSize::new(128, 1, 1),
+    );
+    enc2.end_encoding();
+    cmd2.commit();
+    cmd2.wait_until_completed();
+
+    let out_4w = unsafe {
+        std::slice::from_raw_parts(final_out_4w.contents() as *const u16, expected_out.len())
+    };
+    for (idx, (gpu_bits, &cpu)) in out_4w.iter().zip(&expected_out).enumerate() {
+        let gpu = kriya_core::quantizer::bf16_bits_to_f32(*gpu_bits);
+        assert!(
+            (gpu - cpu).abs() < 0.05,
+            "4-warp mismatch at token {}, head {}, dim {}: GPU={gpu}, CPU={cpu}",
+            idx / (num_q_heads * head_dim),
+            (idx / head_dim) % num_q_heads,
+            idx % head_dim
+        );
+    }
 }
 
 #[test]
@@ -3282,5 +3329,1051 @@ fn test_consolidated_qkv_matches_separate_projections() {
             (dot - gpu_val).abs() < 0.05,
             "Mismatch at Q row {row}: cpu={dot}, gpu={gpu_val}"
         );
+    }
+}
+
+#[test]
+fn test_q4_k_decode_gemv_matches_cpu_reference() {
+    let Some(device) = require_metal_device() else {
+        return;
+    };
+    let mut cache = kriya_backend_metal::encoder::MetalPipelineCache::from_shader_dir(
+        device.clone(),
+        workspace_kernels_dir(),
+    )
+    .unwrap();
+    let pso = cache.get_or_compile("q4_k_decode_gemv").unwrap();
+    let queue = device.new_command_queue();
+    let shared = MTLResourceOptions::StorageModeShared;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct BlockQ4K {
+        d: u16,
+        dmin: u16,
+        scales: [u8; 12],
+        qs: [u8; 128],
+    }
+
+    let n = 2u32;
+    let k = 256u32;
+    let d_f16: u16 = 0x3400; // f16 = 0.25
+    let dmin_f16: u16 = 0x2E00; // f16 = 0.0625
+    let d = 0.25f32;
+    let dmin = 0.0625f32;
+
+    let mut blocks = Vec::new();
+    let mut cpu_rows = Vec::new();
+    for row in 0..n as usize {
+        let mut scales = [0u8; 12];
+        for (i, s) in scales.iter_mut().enumerate() {
+            *s = (((i + row * 3) % 5) + 1) as u8;
+        }
+        let mut qs = [0u8; 128];
+        for (i, q) in qs.iter_mut().enumerate() {
+            let lo = ((i + row) % 16) as u8;
+            let hi = (((i * 3) + row) % 16) as u8;
+            *q = lo | (hi << 4);
+        }
+        blocks.push(BlockQ4K {
+            d: d_f16,
+            dmin: dmin_f16,
+            scales,
+            qs,
+        });
+
+        let get_sc_min = |j: usize| -> (u8, u8) {
+            if j < 4 {
+                (scales[j] & 63, scales[j + 4] & 63)
+            } else {
+                (
+                    (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4),
+                    (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
+                )
+            }
+        };
+        let mut weights = vec![0.0f32; 256];
+        for chunk in 0..4 {
+            let (sc0, m0) = get_sc_min(chunk * 2);
+            let (sc1, m1) = get_sc_min(chunk * 2 + 1);
+            for l in 0..32 {
+                let b = qs[chunk * 32 + l];
+                weights[chunk * 64 + l] =
+                    d * (sc0 as f32) * ((b & 0x0F) as f32) - dmin * (m0 as f32);
+                weights[chunk * 64 + 32 + l] =
+                    d * (sc1 as f32) * ((b >> 4) as f32) - dmin * (m1 as f32);
+            }
+        }
+        cpu_rows.push(weights);
+    }
+
+    let x_f32: Vec<f32> = (0..k as usize)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.1)
+        .collect();
+    let x_bf16: Vec<u16> = x_f32
+        .iter()
+        .map(|&v| kriya_core::quantizer::f32_to_bf16_bits(v))
+        .collect();
+    let w_buf = device.new_buffer_with_data(
+        blocks.as_ptr() as *const _,
+        std::mem::size_of_val(blocks.as_slice()) as u64,
+        shared,
+    );
+    let x_buf = device.new_buffer_with_data(
+        x_bf16.as_ptr() as *const _,
+        (x_bf16.len() * 2) as u64,
+        shared,
+    );
+    let y_buf = device.new_buffer((n * 2) as u64, shared);
+
+    let params = kriya_backend_metal::encoder::GemmParams {
+        m: 1,
+        n,
+        k,
+        num_k_blocks: 1,
+    };
+    let cmd = queue.new_command_buffer();
+    let enc = cmd.new_compute_command_encoder();
+    enc.set_compute_pipeline_state(&pso);
+    enc.set_buffer(0, Some(&w_buf), 0);
+    enc.set_buffer(1, Some(&x_buf), 0);
+    enc.set_buffer(2, Some(&y_buf), 0);
+    enc.set_bytes(
+        3,
+        std::mem::size_of::<kriya_backend_metal::encoder::GemmParams>() as u64,
+        &params as *const _ as *const _,
+    );
+    enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(128, 1, 1));
+    enc.end_encoding();
+    cmd.commit();
+    cmd.wait_until_completed();
+
+    let out_y = unsafe { std::slice::from_raw_parts(y_buf.contents() as *const u16, n as usize) };
+    for row in 0..n as usize {
+        let cpu: f32 = cpu_rows[row]
+            .iter()
+            .zip(&x_bf16)
+            .map(|(a, &b)| a * kriya_core::quantizer::bf16_bits_to_f32(b))
+            .sum();
+        let gpu = kriya_core::quantizer::bf16_bits_to_f32(out_y[row]);
+        let tol = (cpu.abs() * 0.01).max(0.02);
+        assert!(
+            (cpu - gpu).abs() <= tol,
+            "Q4_K row {row} mismatch: cpu={cpu}, gpu={gpu}, tol={tol}"
+        );
+    }
+}
+
+#[test]
+fn test_int8_kv_executor_end_to_end_forward_smoke() {
+    let Some(device) = require_metal_device() else {
+        return;
+    };
+    let mut desc = kriya_core::descriptor::ModelArchDescriptor::llama_3_2_3b();
+    desc.layers.truncate(2);
+    let mut exec = kriya_backend_metal::encoder::MetalExecutor::allocate_for_descriptor(
+        &device,
+        &desc,
+        workspace_kernels_dir(),
+    )
+    .unwrap();
+
+    let bf16_stride = exec.layer_kv_stride_bytes;
+    exec.set_kv_quant_int8(true).unwrap();
+    assert!(exec.kv_quant_int8);
+    assert!(exec.layer_kv_stride_bytes < bf16_stride);
+
+    let mut kv = kriya_kv::bsr_paged::PagedKvCacheManager::new(16, 16, 16);
+    kv.allocate_sequence(1, &[10, 11, 12, 13]).unwrap();
+    let prefill_plan = kv.build_parallel_prefill_layout(1, 0, 4, 16).unwrap();
+    let samp = kriya_backend_metal::encoder::SamplingConfig {
+        vocab_size: desc.vocab_size,
+        greedy: 1,
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 0,
+        rng_seed: 1,
+    };
+
+    let tok0 = block_on(exec.forward_prefill_batch(
+        &desc,
+        &[10, 11, 12, 13],
+        &[0, 1, 2, 3],
+        &prefill_plan,
+        samp,
+    ))
+    .unwrap();
+
+    kv.append_token_slot(1).unwrap();
+    let dec_plan = kv.build_schedule_plan(&[1], 16).unwrap();
+    let next_toks =
+        block_on(exec.forward_and_sample_batch(&desc, &[tok0], &[4], &dec_plan, &[samp])).unwrap();
+    assert_eq!(next_toks.len(), 1);
+}
+
+#[test]
+fn test_p1_p2_kernels_and_parallel_sampler_match_cpu() {
+    let Some(device) = require_metal_device() else {
+        return;
+    };
+    let mut cache = kriya_backend_metal::encoder::MetalPipelineCache::from_shader_dir(
+        device.clone(),
+        workspace_kernels_dir(),
+    )
+    .unwrap();
+    let queue = device.new_command_queue();
+    let shared = MTLResourceOptions::StorageModeShared;
+
+    // 1. Test q4_aligned_decode_gemv_sub8_4row at n=128, k=256
+    let m = 9u32;
+    let n = 128u32;
+    let k = 256u32;
+    let w_f32: Vec<f32> = (0..(n * k) as usize)
+        .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.03)
+        .collect();
+    let blocks = kriya_core::quantizer::quantize_f32_to_q4_group64(&w_f32).unwrap();
+    let (split_qs, split_sb) = kriya_core::tensor::BlockQ4Group64::split_slice(&blocks);
+    let w_deq = kriya_core::quantizer::dequantize_q4_group64_to_f32(&blocks);
+
+    let x_f32: Vec<f32> = (0..(m * k) as usize)
+        .map(|i| (((i * 11 + 5) % 23) as f32 - 11.0) * 0.04)
+        .collect();
+    let x_bf16: Vec<u16> = x_f32
+        .iter()
+        .map(|&v| kriya_core::quantizer::f32_to_bf16_bits(v))
+        .collect();
+
+    let qs_buf = device.new_buffer_with_data(
+        split_qs.as_ptr() as *const _,
+        std::mem::size_of_val(split_qs.as_slice()) as u64,
+        shared,
+    );
+    let sb_buf = device.new_buffer_with_data(
+        split_sb.as_ptr() as *const _,
+        std::mem::size_of_val(split_sb.as_slice()) as u64,
+        shared,
+    );
+    let x_buf = device.new_buffer_with_data(
+        x_bf16.as_ptr() as *const _,
+        (x_bf16.len() * 2) as u64,
+        shared,
+    );
+    let y1_buf = device.new_buffer((n * 2) as u64, shared);
+    let ym_buf = device.new_buffer((m * n * 2) as u64, shared);
+
+    {
+        let pso = cache
+            .get_or_compile("q4_aligned_decode_gemv_sub8_4row")
+            .unwrap();
+        let params = kriya_backend_metal::encoder::GemmParams {
+            m: 1,
+            n,
+            k,
+            num_k_blocks: k / 64,
+        };
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(&qs_buf), 0);
+        enc.set_buffer(1, Some(&sb_buf), 0);
+        enc.set_buffer(2, Some(&x_buf), 0);
+        enc.set_buffer(3, Some(&y1_buf), 0);
+        enc.set_bytes(
+            4,
+            std::mem::size_of::<kriya_backend_metal::encoder::GemmParams>() as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(n.div_ceil(16) as u64, 1, 1),
+            MTLSize::new(128, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let out =
+            unsafe { std::slice::from_raw_parts(y1_buf.contents() as *const u16, n as usize) };
+        for row in 0..n as usize {
+            let cpu: f32 = (0..k as usize)
+                .map(|c| {
+                    w_deq[row * k as usize + c] * kriya_core::quantizer::bf16_bits_to_f32(x_bf16[c])
+                })
+                .sum();
+            let gpu = kriya_core::quantizer::bf16_bits_to_f32(out[row]);
+            assert!(
+                (cpu - gpu).abs() < 0.08,
+                "sub8_4row row {row}: cpu={cpu}, gpu={gpu}"
+            );
+        }
+    }
+
+    // 2. Test q4_aligned_batched_simdgroup_gemm_m16 at m=9
+    {
+        let pso = cache
+            .get_or_compile("q4_aligned_batched_simdgroup_gemm_m16")
+            .unwrap();
+        let params = kriya_backend_metal::encoder::GemmParams {
+            m,
+            n,
+            k,
+            num_k_blocks: k / 64,
+        };
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(&qs_buf), 0);
+        enc.set_buffer(1, Some(&sb_buf), 0);
+        enc.set_buffer(2, Some(&x_buf), 0);
+        enc.set_buffer(3, Some(&ym_buf), 0);
+        enc.set_bytes(
+            4,
+            std::mem::size_of::<kriya_backend_metal::encoder::GemmParams>() as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(n.div_ceil(32) as u64, m.div_ceil(16) as u64, 1),
+            MTLSize::new(128, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let out = unsafe {
+            std::slice::from_raw_parts(ym_buf.contents() as *const u16, (m * n) as usize)
+        };
+        for mi in 0..m as usize {
+            for row in 0..n as usize {
+                let cpu: f32 = (0..k as usize)
+                    .map(|c| {
+                        w_deq[row * k as usize + c]
+                            * kriya_core::quantizer::bf16_bits_to_f32(x_bf16[mi * k as usize + c])
+                    })
+                    .sum();
+                let gpu = kriya_core::quantizer::bf16_bits_to_f32(out[mi * n as usize + row]);
+                assert!(
+                    (cpu - gpu).abs() < 0.08,
+                    "gemm_m16 m={mi}, n={row}: cpu={cpu}, gpu={gpu}"
+                );
+            }
+        }
+    }
+
+    // 3. Test q4_g64_batched_simdgroup_qkv_gemm_m16 at m=9
+    {
+        let pso = cache
+            .get_or_compile("q4_g64_batched_simdgroup_qkv_gemm_m16")
+            .unwrap();
+        let blk_buf = device.new_buffer_with_data(
+            blocks.as_ptr() as *const _,
+            std::mem::size_of_val(blocks.as_slice()) as u64,
+            shared,
+        );
+        let q_out = device.new_buffer((m * n * 2) as u64, shared);
+        let k_out = device.new_buffer((m * n * 2) as u64, shared);
+        let v_out = device.new_buffer((m * n * 2) as u64, shared);
+        let bias = device.new_buffer((n * 2) as u64, shared);
+        let params = kriya_backend_metal::encoder::QkvGemmParams {
+            m,
+            k,
+            num_k_blocks: k / 64,
+            q_dim: n,
+            k_dim: n,
+            v_dim: n,
+            has_bias: 0,
+            _pad: 0,
+        };
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(&blk_buf), 0);
+        enc.set_buffer(1, Some(&blk_buf), 0);
+        enc.set_buffer(2, Some(&blk_buf), 0);
+        enc.set_buffer(3, Some(&x_buf), 0);
+        enc.set_buffer(4, Some(&q_out), 0);
+        enc.set_buffer(5, Some(&k_out), 0);
+        enc.set_buffer(6, Some(&v_out), 0);
+        enc.set_buffer(7, Some(&bias), 0);
+        enc.set_buffer(8, Some(&bias), 0);
+        enc.set_buffer(9, Some(&bias), 0);
+        enc.set_bytes(
+            10,
+            std::mem::size_of::<kriya_backend_metal::encoder::QkvGemmParams>() as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new((3 * n).div_ceil(32) as u64, m.div_ceil(16) as u64, 1),
+            MTLSize::new(128, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let out_v =
+            unsafe { std::slice::from_raw_parts(v_out.contents() as *const u16, (m * n) as usize) };
+        for mi in 0..m as usize {
+            for row in 0..n as usize {
+                let cpu: f32 = (0..k as usize)
+                    .map(|c| {
+                        w_deq[row * k as usize + c]
+                            * kriya_core::quantizer::bf16_bits_to_f32(x_bf16[mi * k as usize + c])
+                    })
+                    .sum();
+                let gpu = kriya_core::quantizer::bf16_bits_to_f32(out_v[mi * n as usize + row]);
+                assert!(
+                    (cpu - gpu).abs() < 0.08,
+                    "qkv_gemm_m16 m={mi}, n={row}: cpu={cpu}, gpu={gpu}"
+                );
+            }
+        }
+    }
+
+    // 4. Test gpu_token_sampler_stage1 + gpu_token_sampler_stage2 across vocab=151936
+    {
+        let vocab = 151_936usize;
+        let mut logits_bf16 = vec![kriya_core::quantizer::f32_to_bf16_bits(-5.0); vocab];
+        let target_idx = 123_456usize;
+        logits_bf16[target_idx] = kriya_core::quantizer::f32_to_bf16_bits(12.5);
+        let l_buf = device.new_buffer_with_data(
+            logits_bf16.as_ptr() as *const _,
+            (vocab * 2) as u64,
+            shared,
+        );
+        let pvals = device.new_buffer(64 * 4, shared);
+        let pidxs = device.new_buffer(64 * 4, shared);
+        let out_tok = device.new_buffer(16, shared);
+        let pso1 = cache.get_or_compile("gpu_token_sampler_stage1").unwrap();
+        let pso2 = cache.get_or_compile("gpu_token_sampler_stage2").unwrap();
+        let samp = kriya_backend_metal::encoder::SamplingConfig {
+            vocab_size: vocab as u32,
+            greedy: 1,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 50,
+            rng_seed: 42,
+        };
+        let num_chunks = 64u32;
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&pso1);
+        enc.set_buffer(0, Some(&l_buf), 0);
+        enc.set_buffer(1, Some(&pvals), 0);
+        enc.set_buffer(2, Some(&pidxs), 0);
+        enc.set_bytes(
+            3,
+            std::mem::size_of::<kriya_backend_metal::encoder::SamplingConfig>() as u64,
+            &samp as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(num_chunks as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+        enc.set_compute_pipeline_state(&pso2);
+        enc.set_buffer(0, Some(&pvals), 0);
+        enc.set_buffer(1, Some(&pidxs), 0);
+        enc.set_buffer(2, Some(&out_tok), 0);
+        enc.set_bytes(3, 4, &num_chunks as *const u32 as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(64, 1, 1));
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+        let got = unsafe { *(out_tok.contents() as *const u32) };
+        assert_eq!(
+            got as usize, target_idx,
+            "parallel sampler mismatch: got {got}"
+        );
+    }
+
+    // 5. Test q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m16 at m=13
+    {
+        let m_gu = 13u32;
+        let k_gu = 128u32;
+        let inter = 64u32;
+        let g_f32: Vec<f32> = (0..(inter * k_gu) as usize)
+            .map(|i| (((i * 5 + 1) % 17) as f32 - 8.0) * 0.03)
+            .collect();
+        let u_f32: Vec<f32> = (0..(inter * k_gu) as usize)
+            .map(|i| (((i * 9 + 2) % 19) as f32 - 9.0) * 0.03)
+            .collect();
+        let g_blks = kriya_core::quantizer::quantize_f32_to_q4_group64(&g_f32).unwrap();
+        let u_blks = kriya_core::quantizer::quantize_f32_to_q4_group64(&u_f32).unwrap();
+        let (g_qs, g_sb) = kriya_core::tensor::BlockQ4Group64::split_slice(&g_blks);
+        let (u_qs, u_sb) = kriya_core::tensor::BlockQ4Group64::split_slice(&u_blks);
+        let g_deq = kriya_core::quantizer::dequantize_q4_group64_to_f32(&g_blks);
+        let u_deq = kriya_core::quantizer::dequantize_q4_group64_to_f32(&u_blks);
+
+        let x_gu_f32: Vec<f32> = (0..(m_gu * k_gu) as usize)
+            .map(|i| (((i * 7 + 3) % 15) as f32 - 7.0) * 0.05)
+            .collect();
+        let x_gu_bf16: Vec<u16> = x_gu_f32
+            .iter()
+            .map(|&v| kriya_core::quantizer::f32_to_bf16_bits(v))
+            .collect();
+
+        let g_qs_buf = device.new_buffer_with_data(
+            g_qs.as_ptr() as *const _,
+            std::mem::size_of_val(g_qs.as_slice()) as u64,
+            shared,
+        );
+        let g_sb_buf = device.new_buffer_with_data(
+            g_sb.as_ptr() as *const _,
+            std::mem::size_of_val(g_sb.as_slice()) as u64,
+            shared,
+        );
+        let u_qs_buf = device.new_buffer_with_data(
+            u_qs.as_ptr() as *const _,
+            std::mem::size_of_val(u_qs.as_slice()) as u64,
+            shared,
+        );
+        let u_sb_buf = device.new_buffer_with_data(
+            u_sb.as_ptr() as *const _,
+            std::mem::size_of_val(u_sb.as_slice()) as u64,
+            shared,
+        );
+        let xg_buf = device.new_buffer_with_data(
+            x_gu_bf16.as_ptr() as *const _,
+            (x_gu_bf16.len() * 2) as u64,
+            shared,
+        );
+        let out_gu_buf = device.new_buffer((m_gu * inter * 2) as u64, shared);
+
+        let pso = cache
+            .get_or_compile("q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m16")
+            .unwrap();
+        let params = kriya_backend_metal::encoder::GateUpSwigluGemmParams {
+            m: m_gu,
+            k: k_gu,
+            num_k_blocks: k_gu / 64,
+            intermediate_size: inter,
+            activation_variant: 0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(&g_qs_buf), 0);
+        enc.set_buffer(1, Some(&g_sb_buf), 0);
+        enc.set_buffer(2, Some(&u_qs_buf), 0);
+        enc.set_buffer(3, Some(&u_sb_buf), 0);
+        enc.set_buffer(4, Some(&xg_buf), 0);
+        enc.set_buffer(5, Some(&out_gu_buf), 0);
+        enc.set_bytes(
+            6,
+            std::mem::size_of::<kriya_backend_metal::encoder::GateUpSwigluGemmParams>() as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(inter.div_ceil(32) as u64, m_gu.div_ceil(16) as u64, 1),
+            MTLSize::new(128, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let out = unsafe {
+            std::slice::from_raw_parts(out_gu_buf.contents() as *const u16, (m_gu * inter) as usize)
+        };
+        for mi in 0..m_gu as usize {
+            for col in 0..inter as usize {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                for c in 0..k_gu as usize {
+                    let xv =
+                        kriya_core::quantizer::bf16_bits_to_f32(x_gu_bf16[mi * k_gu as usize + c]);
+                    g += g_deq[col * k_gu as usize + c] * xv;
+                    u += u_deq[col * k_gu as usize + c] * xv;
+                }
+                let cpu = (g / (1.0 + (-g).exp())) * u;
+                let gpu = kriya_core::quantizer::bf16_bits_to_f32(out[mi * inter as usize + col]);
+                assert!(
+                    (cpu - gpu).abs() < 0.08,
+                    "gate_up_m16 m={mi}, col={col}: cpu={cpu}, gpu={gpu}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_tiled_mma_4warp_multiblock_d128_matches_cpu() {
+    let Some(device) = require_metal_device() else {
+        return;
+    };
+
+    let num_tokens = 20usize;
+    let num_q_heads = 2usize;
+    let num_kv_heads = 1usize;
+    let head_dim = 128usize;
+    let block_size_tokens = 16usize;
+    let num_blocks = 2usize;
+
+    let q_bf16: Vec<u16> = (0..num_tokens * num_q_heads * head_dim)
+        .map(|i| kriya_core::quantizer::f32_to_bf16_bits((((i % 19) as f32) - 9.0) * 0.04))
+        .collect();
+    let k_bf16: Vec<u16> = (0..num_blocks * block_size_tokens * num_kv_heads * head_dim)
+        .map(|i| kriya_core::quantizer::f32_to_bf16_bits((((i % 17) as f32) - 8.0) * 0.05))
+        .collect();
+    let v_bf16: Vec<u16> = (0..num_blocks * block_size_tokens * num_kv_heads * head_dim)
+        .map(|i| kriya_core::quantizer::f32_to_bf16_bits((((i % 13) as f32) - 6.0) * 0.06))
+        .collect();
+
+    let mut page_indptr = Vec::with_capacity(num_tokens + 1);
+    let mut page_indices = Vec::new();
+    let mut last_page_len = Vec::with_capacity(num_tokens);
+    let mut offset = 0i32;
+    page_indptr.push(0);
+    for t in 0..num_tokens {
+        let blks = t / block_size_tokens + 1;
+        for b in 0..blks {
+            page_indices.push(b as i32);
+        }
+        offset += blks as i32;
+        page_indptr.push(offset);
+        last_page_len.push(((t % block_size_tokens) + 1) as i32);
+    }
+
+    let sm_scale = 1.0f32 / (head_dim as f32).sqrt();
+    let mut expected_out = vec![0.0f32; num_tokens * num_q_heads * head_dim];
+    for t in 0..num_tokens {
+        for qh in 0..num_q_heads {
+            let kh = qh / (num_q_heads / num_kv_heads);
+            let mut scores = Vec::with_capacity(t + 1);
+            let mut max_s = f32::NEG_INFINITY;
+            for j in 0..=t {
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    let qv = kriya_core::quantizer::bf16_bits_to_f32(
+                        q_bf16[(t * num_q_heads + qh) * head_dim + d],
+                    );
+                    let kv = kriya_core::quantizer::bf16_bits_to_f32(
+                        k_bf16[(j * num_kv_heads + kh) * head_dim + d],
+                    );
+                    dot += qv * kv;
+                }
+                let s = dot * sm_scale;
+                max_s = max_s.max(s);
+                scores.push(s);
+            }
+            let mut denom = 0.0f32;
+            let probs: Vec<f32> = scores
+                .into_iter()
+                .map(|s| {
+                    let p = (s - max_s).exp();
+                    denom += p;
+                    p
+                })
+                .collect();
+            for d in 0..head_dim {
+                let mut acc = 0.0f32;
+                for (j, &p) in probs.iter().enumerate() {
+                    let vv = kriya_core::quantizer::bf16_bits_to_f32(
+                        v_bf16[(j * num_kv_heads + kh) * head_dim + d],
+                    );
+                    acc += (p / denom) * vv;
+                }
+                expected_out[(t * num_q_heads + qh) * head_dim + d] = acc;
+            }
+        }
+    }
+
+    let shared = MTLResourceOptions::StorageModeShared;
+    let q_buf = device.new_buffer_with_data(
+        q_bf16.as_ptr() as *const _,
+        (q_bf16.len() * 2) as u64,
+        shared,
+    );
+    let k_buf = device.new_buffer_with_data(
+        k_bf16.as_ptr() as *const _,
+        (k_bf16.len() * 2) as u64,
+        shared,
+    );
+    let v_buf = device.new_buffer_with_data(
+        v_bf16.as_ptr() as *const _,
+        (v_bf16.len() * 2) as u64,
+        shared,
+    );
+    let indptr_buf = device.new_buffer_with_data(
+        page_indptr.as_ptr() as *const _,
+        (page_indptr.len() * 4) as u64,
+        shared,
+    );
+    let indices_buf = device.new_buffer_with_data(
+        page_indices.as_ptr() as *const _,
+        (page_indices.len() * 4) as u64,
+        shared,
+    );
+    let last_len_buf = device.new_buffer_with_data(
+        last_page_len.as_ptr() as *const _,
+        (last_page_len.len() * 4) as u64,
+        shared,
+    );
+    let dummy_cta = device.new_buffer(16, shared);
+    let dummy_split = device.new_buffer(4, shared);
+    let final_out_4w = device.new_buffer((expected_out.len() * 2) as u64, shared);
+    let dummy_partial = device.new_buffer(4, shared);
+    let dummy_lse = device.new_buffer(4, shared);
+    let params = kriya_backend_metal::encoder::BsrGqaParams {
+        num_q_heads: num_q_heads as u32,
+        num_kv_heads: num_kv_heads as u32,
+        head_dim: head_dim as u32,
+        block_size_tokens: block_size_tokens as u32,
+        max_split_k_tiles: 16,
+        max_query_tokens: num_tokens as u32,
+        sm_scale,
+        logit_softcap: 0.0,
+    };
+
+    let mut pipelines = kriya_backend_metal::encoder::MetalPipelineCache::from_shader_dir(
+        device.clone(),
+        workspace_kernels_dir(),
+    )
+    .unwrap();
+    let queue = device.new_command_queue();
+    let cmd = queue.new_command_buffer();
+    let enc = cmd.new_compute_command_encoder();
+    enc.set_compute_pipeline_state(
+        &pipelines
+            .get_or_compile("bsr_paged_gqa_tiled_mma_prefill_4warp")
+            .unwrap(),
+    );
+    enc.set_buffer(0, Some(&q_buf), 0);
+    enc.set_buffer(1, Some(&k_buf), 0);
+    enc.set_buffer(2, Some(&v_buf), 0);
+    enc.set_buffer(3, Some(&indptr_buf), 0);
+    enc.set_buffer(4, Some(&indices_buf), 0);
+    enc.set_buffer(5, Some(&last_len_buf), 0);
+    enc.set_buffer(6, Some(&dummy_cta), 0);
+    enc.set_buffer(7, Some(&dummy_split), 0);
+    enc.set_buffer(8, Some(&final_out_4w), 0);
+    enc.set_buffer(9, Some(&dummy_partial), 0);
+    enc.set_buffer(10, Some(&dummy_lse), 0);
+    enc.set_bytes(
+        11,
+        std::mem::size_of_val(&params) as u64,
+        &params as *const _ as *const _,
+    );
+    enc.dispatch_thread_groups(
+        MTLSize::new(num_tokens.div_ceil(16) as u64, num_q_heads as u64, 1),
+        MTLSize::new(128, 1, 1),
+    );
+    enc.end_encoding();
+    cmd.commit();
+    cmd.wait_until_completed();
+
+    let out_4w = unsafe {
+        std::slice::from_raw_parts(final_out_4w.contents() as *const u16, expected_out.len())
+    };
+    for (idx, (gpu_bits, &cpu)) in out_4w.iter().zip(&expected_out).enumerate() {
+        let gpu = kriya_core::quantizer::bf16_bits_to_f32(*gpu_bits);
+        assert!(
+            (gpu - cpu).abs() < 0.05,
+            "4-warp D=128 multiblock mismatch at token {}, head {}, dim {}: GPU={gpu}, CPU={cpu}",
+            idx / (num_q_heads * head_dim),
+            (idx / head_dim) % num_q_heads,
+            idx % head_dim
+        );
+    }
+}
+
+#[test]
+fn test_aligned_n64_prefill_kernels_match_cpu() {
+    let Some(device) = require_metal_device() else {
+        return;
+    };
+    let mut pipelines = kriya_backend_metal::encoder::MetalPipelineCache::from_shader_dir(
+        device.clone(),
+        workspace_kernels_dir(),
+    )
+    .unwrap();
+    let queue = device.new_command_queue();
+    let shared = MTLResourceOptions::StorageModeShared;
+
+    let make_q4_split = |rows: usize, k: usize, seed: usize| -> (Vec<u8>, Vec<u16>, Vec<f32>) {
+        let num_k_blocks = k / 64;
+        let mut blocks = Vec::with_capacity(rows * num_k_blocks);
+        let mut deq = vec![0.0f32; rows * k];
+        for r in 0..rows {
+            for b in 0..num_k_blocks {
+                let scale = (((r + b + seed) % 7) as f32 + 1.0) * 0.015;
+                let bias = -((((r * 3 + b + seed) % 9) as f32) * 0.04);
+                let sb = kriya_core::quantizer::f32_to_bf16_bits(scale);
+                let bb = kriya_core::quantizer::f32_to_bf16_bits(bias);
+                let sf = kriya_core::quantizer::bf16_bits_to_f32(sb);
+                let bf = kriya_core::quantizer::bf16_bits_to_f32(bb);
+                let mut qs = [0u8; 32];
+                for i in 0..32 {
+                    let q0 = ((r * 5 + b * 7 + i * 3 + seed) % 16) as u8;
+                    let q1 = ((r * 11 + b * 13 + i * 5 + seed + 1) % 16) as u8;
+                    qs[i] = (q1 << 4) | q0;
+                    deq[r * k + b * 64 + i * 2] = (q0 as f32) * sf + bf;
+                    deq[r * k + b * 64 + i * 2 + 1] = (q1 as f32) * sf + bf;
+                }
+                blocks.push(kriya_core::tensor::BlockQ4Group64 {
+                    scale_bf16: sb,
+                    bias_bf16: bb,
+                    qs,
+                });
+            }
+        }
+        let (split_qs, split_sb) = kriya_core::tensor::BlockQ4Group64::split_slice(&blocks);
+        let qs_bytes = bytemuck::cast_slice(&split_qs).to_vec();
+        let sb_u16 = bytemuck::cast_slice(&split_sb).to_vec();
+        (qs_bytes, sb_u16, deq)
+    };
+
+    // 1. Test m64_n64 (M=69, N=70, K=128) and m32_n64 (M=21, N=70, K=128)
+    for &(m, kernel_name, tgp_m, threads) in &[
+        (
+            69usize,
+            "q4_aligned_batched_simdgroup_gemm_m64_n64",
+            64usize,
+            256u64,
+        ),
+        (
+            21usize,
+            "q4_aligned_batched_simdgroup_gemm_m32_n64",
+            32usize,
+            128u64,
+        ),
+    ] {
+        let n = 70usize;
+        let k = 128usize;
+        let x_bf16: Vec<u16> = (0..m * k)
+            .map(|i| kriya_core::quantizer::f32_to_bf16_bits((((i % 13) as f32) - 6.0) * 0.05))
+            .collect();
+        let (qs, sb, deq) = make_q4_split(n, k, 1);
+
+        let w_buf = device.new_buffer_with_data(qs.as_ptr() as *const _, qs.len() as u64, shared);
+        let s_buf =
+            device.new_buffer_with_data(sb.as_ptr() as *const _, (sb.len() * 2) as u64, shared);
+        let x_buf = device.new_buffer_with_data(
+            x_bf16.as_ptr() as *const _,
+            (x_bf16.len() * 2) as u64,
+            shared,
+        );
+        let y_buf = device.new_buffer((m * n * 2) as u64, shared);
+        let params = kriya_backend_metal::encoder::GemmParams {
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+            num_k_blocks: (k / 64) as u32,
+        };
+        let pso = pipelines.get_or_compile(kernel_name).unwrap();
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(&w_buf), 0);
+        enc.set_buffer(1, Some(&s_buf), 0);
+        enc.set_buffer(2, Some(&x_buf), 0);
+        enc.set_buffer(3, Some(&y_buf), 0);
+        enc.set_bytes(
+            4,
+            std::mem::size_of_val(&params) as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(tgp_m) as u64, 1),
+            MTLSize::new(threads, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let out = unsafe { std::slice::from_raw_parts(y_buf.contents() as *const u16, m * n) };
+        for mi in 0..m {
+            for col in 0..n {
+                let mut cpu = 0.0f32;
+                for c in 0..k {
+                    cpu += deq[col * k + c]
+                        * kriya_core::quantizer::bf16_bits_to_f32(x_bf16[mi * k + c]);
+                }
+                let gpu = kriya_core::quantizer::bf16_bits_to_f32(out[mi * n + col]);
+                assert!(
+                    (cpu - gpu).abs() < 0.05,
+                    "{kernel_name} m={mi}, col={col}: cpu={cpu}, gpu={gpu}"
+                );
+            }
+        }
+    }
+
+    // 2. Test fused gate_up_swiglu m32_n64 (M=21, inter=70, K=128)
+    {
+        let m = 21usize;
+        let inter = 70usize;
+        let k = 128usize;
+        let x_bf16: Vec<u16> = (0..m * k)
+            .map(|i| kriya_core::quantizer::f32_to_bf16_bits((((i % 11) as f32) - 5.0) * 0.06))
+            .collect();
+        let (gq, gs, g_deq) = make_q4_split(inter, k, 2);
+        let (uq, us, u_deq) = make_q4_split(inter, k, 5);
+        let gw_buf = device.new_buffer_with_data(gq.as_ptr() as *const _, gq.len() as u64, shared);
+        let gs_buf =
+            device.new_buffer_with_data(gs.as_ptr() as *const _, (gs.len() * 2) as u64, shared);
+        let uw_buf = device.new_buffer_with_data(uq.as_ptr() as *const _, uq.len() as u64, shared);
+        let us_buf =
+            device.new_buffer_with_data(us.as_ptr() as *const _, (us.len() * 2) as u64, shared);
+        let x_buf = device.new_buffer_with_data(
+            x_bf16.as_ptr() as *const _,
+            (x_bf16.len() * 2) as u64,
+            shared,
+        );
+        let out_buf = device.new_buffer((m * inter * 2) as u64, shared);
+        let params = kriya_backend_metal::encoder::GateUpSwigluGemmParams {
+            m: m as u32,
+            k: k as u32,
+            num_k_blocks: (k / 64) as u32,
+            intermediate_size: inter as u32,
+            activation_variant: 0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let pso = pipelines
+            .get_or_compile("q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64")
+            .unwrap();
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(&gw_buf), 0);
+        enc.set_buffer(1, Some(&gs_buf), 0);
+        enc.set_buffer(2, Some(&uw_buf), 0);
+        enc.set_buffer(3, Some(&us_buf), 0);
+        enc.set_buffer(4, Some(&x_buf), 0);
+        enc.set_buffer(5, Some(&out_buf), 0);
+        enc.set_bytes(
+            6,
+            std::mem::size_of_val(&params) as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(inter.div_ceil(64) as u64, m.div_ceil(32) as u64, 1),
+            MTLSize::new(128, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let out =
+            unsafe { std::slice::from_raw_parts(out_buf.contents() as *const u16, m * inter) };
+        for mi in 0..m {
+            for col in 0..inter {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                for c in 0..k {
+                    let xv = kriya_core::quantizer::bf16_bits_to_f32(x_bf16[mi * k + c]);
+                    g += g_deq[col * k + c] * xv;
+                    u += u_deq[col * k + c] * xv;
+                }
+                let cpu = (g / (1.0 + (-g).exp())) * u;
+                let gpu = kriya_core::quantizer::bf16_bits_to_f32(out[mi * inter + col]);
+                assert!(
+                    (cpu - gpu).abs() < 0.06,
+                    "gate_up_m32_n64 m={mi}, col={col}: cpu={cpu}, gpu={gpu}"
+                );
+            }
+        }
+    }
+
+    // 3. Test consolidated aligned QKV m64_n64 (M=69) and m32_n64 (M=21) with bias
+    for &(m, kernel_name, tgp_m, threads) in &[
+        (
+            69usize,
+            "q4_aligned_batched_simdgroup_qkv_gemm_m64_n64",
+            64usize,
+            256u64,
+        ),
+        (
+            21usize,
+            "q4_aligned_batched_simdgroup_qkv_gemm_m32_n64",
+            32usize,
+            128u64,
+        ),
+    ] {
+        let q_dim = 64usize;
+        let kv_dim = 32usize;
+        let total_n = q_dim + kv_dim + kv_dim;
+        let k = 128usize;
+        let x_bf16: Vec<u16> = (0..m * k)
+            .map(|i| kriya_core::quantizer::f32_to_bf16_bits((((i % 9) as f32) - 4.0) * 0.05))
+            .collect();
+        let (qs, sb, deq) = make_q4_split(total_n, k, 7);
+        let bias_bf16: Vec<u16> = (0..total_n)
+            .map(|i| kriya_core::quantizer::f32_to_bf16_bits(((i % 7) as f32 - 3.0) * 0.1))
+            .collect();
+
+        let w_buf = device.new_buffer_with_data(qs.as_ptr() as *const _, qs.len() as u64, shared);
+        let s_buf =
+            device.new_buffer_with_data(sb.as_ptr() as *const _, (sb.len() * 2) as u64, shared);
+        let x_buf = device.new_buffer_with_data(
+            x_bf16.as_ptr() as *const _,
+            (x_bf16.len() * 2) as u64,
+            shared,
+        );
+        let q_out = device.new_buffer((m * q_dim * 2) as u64, shared);
+        let k_out = device.new_buffer((m * kv_dim * 2) as u64, shared);
+        let v_out = device.new_buffer((m * kv_dim * 2) as u64, shared);
+        let b_buf = device.new_buffer_with_data(
+            bias_bf16.as_ptr() as *const _,
+            (bias_bf16.len() * 2) as u64,
+            shared,
+        );
+        let params = kriya_backend_metal::encoder::QkvGemmParams {
+            m: m as u32,
+            k: k as u32,
+            num_k_blocks: (k / 64) as u32,
+            q_dim: q_dim as u32,
+            k_dim: kv_dim as u32,
+            v_dim: kv_dim as u32,
+            has_bias: 1,
+            _pad: 0,
+        };
+        let pso = pipelines.get_or_compile(kernel_name).unwrap();
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(&w_buf), 0);
+        enc.set_buffer(1, Some(&s_buf), 0);
+        enc.set_buffer(2, Some(&x_buf), 0);
+        enc.set_buffer(3, Some(&q_out), 0);
+        enc.set_buffer(4, Some(&k_out), 0);
+        enc.set_buffer(5, Some(&v_out), 0);
+        enc.set_buffer(6, Some(&b_buf), 0);
+        enc.set_bytes(
+            7,
+            std::mem::size_of_val(&params) as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(total_n.div_ceil(64) as u64, m.div_ceil(tgp_m) as u64, 1),
+            MTLSize::new(threads, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let qo = unsafe { std::slice::from_raw_parts(q_out.contents() as *const u16, m * q_dim) };
+        let ko = unsafe { std::slice::from_raw_parts(k_out.contents() as *const u16, m * kv_dim) };
+        let vo = unsafe { std::slice::from_raw_parts(v_out.contents() as *const u16, m * kv_dim) };
+        for mi in 0..m {
+            for gn in 0..total_n {
+                let mut cpu = kriya_core::quantizer::bf16_bits_to_f32(bias_bf16[gn]);
+                for c in 0..k {
+                    cpu += deq[gn * k + c]
+                        * kriya_core::quantizer::bf16_bits_to_f32(x_bf16[mi * k + c]);
+                }
+                let gpu = if gn < q_dim {
+                    kriya_core::quantizer::bf16_bits_to_f32(qo[mi * q_dim + gn])
+                } else if gn < q_dim + kv_dim {
+                    kriya_core::quantizer::bf16_bits_to_f32(ko[mi * kv_dim + (gn - q_dim)])
+                } else {
+                    kriya_core::quantizer::bf16_bits_to_f32(vo[mi * kv_dim + (gn - q_dim - kv_dim)])
+                };
+                assert!(
+                    (cpu - gpu).abs() < 0.05,
+                    "{kernel_name} m={mi}, gn={gn}: cpu={cpu}, gpu={gpu}"
+                );
+            }
+        }
     }
 }

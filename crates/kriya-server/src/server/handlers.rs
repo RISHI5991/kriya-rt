@@ -23,6 +23,25 @@ pub struct ChatCompletionRequest {
     pub max_tokens: Option<usize>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub seed: Option<u32>,
+    pub stop: Option<Vec<String>>,
+    pub repetition_penalty: Option<f32>,
+    pub response_format: Option<serde_json::Value>,
+    pub stream: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompletionRequest {
+    pub model: String,
+    pub prompt: String,
+    pub max_tokens: Option<usize>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub seed: Option<u32>,
+    pub stop: Option<Vec<String>>,
+    pub repetition_penalty: Option<f32>,
     pub stream: Option<bool>,
 }
 
@@ -58,6 +77,18 @@ pub struct UsageStats {
 
 pub async fn health_handler() -> impl IntoResponse {
     Json(serde_json::json!({ "engine": "KriyaRT", "status": "ok" }))
+}
+
+pub async fn models_handler(State(handle): State<ServerHandle>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "object": "list",
+        "data": [{
+            "id": handle.model_name,
+            "object": "model",
+            "created": current_timestamp_us() / 1_000_000,
+            "owned_by": "kriya-rt"
+        }]
+    }))
 }
 
 pub async fn metrics_handler(State(handle): State<ServerHandle>) -> impl IntoResponse {
@@ -302,13 +333,37 @@ pub async fn chat_completions_handler(
 
     let temperature = payload.temperature.unwrap_or(0.0);
     let top_p = payload.top_p.unwrap_or(0.95);
+    let top_k = payload.top_k.unwrap_or(50);
+    let seed = payload.seed;
+    let repetition_penalty = payload.repetition_penalty.unwrap_or(1.0).clamp(0.5, 2.0);
+    let json_object_mode = payload
+        .response_format
+        .as_ref()
+        .and_then(|v| v.get("type"))
+        .and_then(|t| t.as_str())
+        == Some("json_object");
+    let stop_sequences: Vec<String> = payload
+        .stop
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
     let req_id: u64 = rand::random();
 
-    let pairs: Vec<(String, String)> = payload
+    let mut pairs: Vec<(String, String)> = payload
         .messages
         .into_iter()
         .map(|m| (m.role, m.content))
         .collect();
+    if json_object_mode {
+        const JSON_HINT: &str = "You must respond strictly with a valid JSON object without markdown fences or extra commentary.";
+        if let Some((_, sys)) = pairs.iter_mut().find(|(r, _)| r == "system") {
+            sys.push('\n');
+            sys.push_str(JSON_HINT);
+        } else {
+            pairs.insert(0, ("system".to_string(), JSON_HINT.to_string()));
+        }
+    }
     let prompt_tokens = match handle.tokenizer.encode_chat_messages(&pairs, true) {
         Ok(t) if !t.is_empty() => t,
         _ => match handle
@@ -360,6 +415,9 @@ pub async fn chat_completions_handler(
             max_new_tokens: max_new,
             temperature,
             top_p,
+            top_k,
+            seed,
+            repetition_penalty,
             token_tx,
         })
         .is_err()
@@ -377,6 +435,7 @@ pub async fn chat_completions_handler(
     let metrics_clone = handle.metrics.clone();
     if payload.stream.unwrap_or(false) {
         let detok = StreamingDetokenizer::new(6);
+        let max_stop_len = stop_sequences.iter().map(|s| s.len()).max().unwrap_or(0);
         let sse_stream = stream::unfold(
             (
                 token_rx,
@@ -385,10 +444,25 @@ pub async fn chat_completions_handler(
                 metrics_clone,
                 _guard,
                 detok,
+                stop_sequences,
+                max_stop_len,
+                String::new(),
                 false,
                 false,
             ),
-            |(mut rx, tokenizer_opt, id, metrics, guard, mut detok, mut flushed, finished)| async move {
+            |(
+                mut rx,
+                tokenizer_opt,
+                id,
+                metrics,
+                guard,
+                mut detok,
+                stops,
+                max_stop,
+                mut pending_buf,
+                mut flushed,
+                finished,
+            )| async move {
                 if finished {
                     return None;
                 }
@@ -396,37 +470,148 @@ pub async fn chat_completions_handler(
                     Some(tok_id) => {
                         metrics.total_tokens_emitted.fetch_add(1, Ordering::Relaxed);
                         let new_piece = detok.step(tok_id, &*tokenizer_opt);
+                        if max_stop == 0 {
+                            let chunk_json = format!(
+                                r#"{{"id":"chatcmpl-{}","object":"chat.completion.chunk","choices":[{{"index":0,"delta":{{"content":{:?}}},"finish_reason":null}}]}}"#,
+                                id, new_piece
+                            );
+                            return Some((
+                                Ok::<Event, std::convert::Infallible>(
+                                    Event::default().data(chunk_json),
+                                ),
+                                (
+                                    rx,
+                                    tokenizer_opt,
+                                    id,
+                                    metrics,
+                                    guard,
+                                    detok,
+                                    stops,
+                                    max_stop,
+                                    pending_buf,
+                                    flushed,
+                                    false,
+                                ),
+                            ));
+                        }
+
+                        pending_buf.push_str(&new_piece);
+                        if let Some(cut_idx) =
+                            stops.iter().filter_map(|s| pending_buf.find(s)).min()
+                        {
+                            let emit = pending_buf[..cut_idx].to_string();
+                            let chunk_json = format!(
+                                r#"{{"id":"chatcmpl-{}","object":"chat.completion.chunk","choices":[{{"index":0,"delta":{{"content":{:?}}},"finish_reason":"stop"}}]}}"#,
+                                id, emit
+                            );
+                            return Some((
+                                Ok::<Event, std::convert::Infallible>(
+                                    Event::default().data(chunk_json),
+                                ),
+                                (
+                                    rx,
+                                    tokenizer_opt,
+                                    id,
+                                    metrics,
+                                    guard,
+                                    detok,
+                                    stops,
+                                    max_stop,
+                                    String::new(),
+                                    true,
+                                    true,
+                                ),
+                            ));
+                        }
+
+                        let safe_keep = max_stop.saturating_sub(1);
+                        let emit = if pending_buf.len() > safe_keep {
+                            let mut split = pending_buf.len() - safe_keep;
+                            while split > 0 && !pending_buf.is_char_boundary(split) {
+                                split -= 1;
+                            }
+                            let out = pending_buf[..split].to_string();
+                            pending_buf.drain(..split);
+                            out
+                        } else {
+                            String::new()
+                        };
                         let chunk_json = format!(
                             r#"{{"id":"chatcmpl-{}","object":"chat.completion.chunk","choices":[{{"index":0,"delta":{{"content":{:?}}},"finish_reason":null}}]}}"#,
-                            id, new_piece
+                            id, emit
                         );
                         Some((
                             Ok::<Event, std::convert::Infallible>(
                                 Event::default().data(chunk_json),
                             ),
-                            (rx, tokenizer_opt, id, metrics, guard, detok, flushed, false),
+                            (
+                                rx,
+                                tokenizer_opt,
+                                id,
+                                metrics,
+                                guard,
+                                detok,
+                                stops,
+                                max_stop,
+                                pending_buf,
+                                flushed,
+                                false,
+                            ),
                         ))
                     }
                     None => {
                         if !flushed {
                             flushed = true;
-                            let piece = detok.flush(&*tokenizer_opt);
-                            if !piece.is_empty() {
-                                let chunk_json = format!(
-                                    r#"{{"id":"chatcmpl-{}","object":"chat.completion.chunk","choices":[{{"index":0,"delta":{{"content":{:?}}},"finish_reason":null}}]}}"#,
-                                    id, piece
-                                );
-                                return Some((
-                                    Ok::<Event, std::convert::Infallible>(
-                                        Event::default().data(chunk_json),
-                                    ),
-                                    (rx, tokenizer_opt, id, metrics, guard, detok, flushed, false),
-                                ));
+                            let tail = detok.flush(&*tokenizer_opt);
+                            pending_buf.push_str(&tail);
+                            if !pending_buf.is_empty() {
+                                if let Some(cut_idx) =
+                                    stops.iter().filter_map(|s| pending_buf.find(s)).min()
+                                {
+                                    pending_buf.truncate(cut_idx);
+                                }
+                                let emit = std::mem::take(&mut pending_buf);
+                                if !emit.is_empty() {
+                                    let chunk_json = format!(
+                                        r#"{{"id":"chatcmpl-{}","object":"chat.completion.chunk","choices":[{{"index":0,"delta":{{"content":{:?}}},"finish_reason":null}}]}}"#,
+                                        id, emit
+                                    );
+                                    return Some((
+                                        Ok::<Event, std::convert::Infallible>(
+                                            Event::default().data(chunk_json),
+                                        ),
+                                        (
+                                            rx,
+                                            tokenizer_opt,
+                                            id,
+                                            metrics,
+                                            guard,
+                                            detok,
+                                            stops,
+                                            max_stop,
+                                            pending_buf,
+                                            flushed,
+                                            false,
+                                        ),
+                                    ));
+                                }
                             }
                         }
                         Some((
                             Ok::<Event, std::convert::Infallible>(Event::default().data("[DONE]")),
-                            (rx, tokenizer_opt, id, metrics, guard, detok, flushed, true),
+                            (
+                                rx,
+                                tokenizer_opt,
+                                id,
+                                metrics,
+                                guard,
+                                detok,
+                                stops,
+                                max_stop,
+                                pending_buf,
+                                flushed,
+                                true,
+                            ),
                         ))
                     }
                 }
@@ -442,7 +627,14 @@ pub async fn chat_completions_handler(
                 .fetch_add(1, Ordering::Relaxed);
             generated_ids.push(tok_id);
         }
-        let decoded_text = tok_clone.decode(&generated_ids, true).unwrap_or_default();
+        let mut decoded_text = tok_clone.decode(&generated_ids, true).unwrap_or_default();
+        if let Some(cut_idx) = stop_sequences
+            .iter()
+            .filter_map(|s| decoded_text.find(s))
+            .min()
+        {
+            decoded_text.truncate(cut_idx);
+        }
         let response = ChatCompletionResponse {
             id: format!("chatcmpl-{req_id}"),
             object: "chat.completion".to_string(),
@@ -464,4 +656,36 @@ pub async fn chat_completions_handler(
         };
         Json(response).into_response()
     }
+}
+
+pub async fn completions_handler(
+    State(handle): State<ServerHandle>,
+    Json(payload): Json<CompletionRequest>,
+) -> Response {
+    if payload.prompt.is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "Missing required field: 'prompt' must not be empty",
+            "invalid_request_error",
+            Some("missing_required_field"),
+            Some("prompt"),
+        );
+    }
+    let chat_req = ChatCompletionRequest {
+        model: payload.model,
+        messages: vec![ChatMessage {
+            role: "user".to_string(),
+            content: payload.prompt,
+        }],
+        max_tokens: payload.max_tokens,
+        temperature: payload.temperature,
+        top_p: payload.top_p,
+        top_k: payload.top_k,
+        seed: payload.seed,
+        stop: payload.stop,
+        repetition_penalty: payload.repetition_penalty,
+        response_format: None,
+        stream: payload.stream,
+    };
+    chat_completions_handler(State(handle), Json(chat_req)).await
 }

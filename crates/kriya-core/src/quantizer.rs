@@ -14,7 +14,7 @@ use crate::tensor::{
 use serde::Deserialize;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[inline]
 pub fn f32_to_bf16_bits(val: f32) -> u16 {
@@ -672,6 +672,114 @@ pub fn write_mixed_safetensors<P: AsRef<Path>>(
     Ok(())
 }
 
+fn decode_raw_floats_to_f32(bytes: &[u8], dtype: DType) -> Option<Vec<f32>> {
+    match dtype {
+        DType::F32 => Some(
+            bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+        ),
+        DType::BF16 => Some(
+            bytes
+                .chunks_exact(2)
+                .map(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect(),
+        ),
+        DType::F16 => Some(
+            bytes
+                .chunks_exact(2)
+                .map(|c| f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// Automatically detects whether a Hugging Face safetensors directory contains unquantized
+/// (`BF16`/`F16`/`F32`) weights and converts them on the fly into page-aligned `Q4_G64` in
+/// `dst_dir`. If the checkpoint is already quantized (native `Q4_G64` or MLX affine `.scales`),
+/// returns `src_dir` unchanged. If `dst_dir` already contains converted `model.safetensors`
+/// and `config.json`, returns `dst_dir` immediately.
+pub fn auto_convert_hf_dir_to_q4(src_dir: &Path, dst_dir: &Path) -> Result<PathBuf, TensorError> {
+    let loader = crate::safetensors_loader::ShardedCheckpointLoader::open(src_dir)?;
+
+    let has_mlx_scales = loader
+        .tensor_to_shard
+        .keys()
+        .any(|k| k.ends_with(".scales"));
+    if has_mlx_scales {
+        return Ok(src_dir.to_path_buf());
+    }
+
+    let probe_names = [
+        "model.embed_tokens.weight",
+        "model.layers.0.self_attn.q_proj.weight",
+        "model.layers.0.mlp.gate_proj.weight",
+    ];
+    let already_q4 = probe_names.iter().any(|name| {
+        loader
+            .get_tensor(name)
+            .map(|v| matches!(v.descriptor.dtype, DType::Q4Group64 | DType::U32))
+            .unwrap_or(false)
+    });
+    if already_q4 {
+        return Ok(src_dir.to_path_buf());
+    }
+
+    if dst_dir.join("model.safetensors").is_file() && dst_dir.join("config.json").is_file() {
+        return Ok(dst_dir.to_path_buf());
+    }
+
+    std::fs::create_dir_all(dst_dir)?;
+    let mut sorted_names: Vec<String> = loader.tensor_to_shard.keys().cloned().collect();
+    sorted_names.sort();
+
+    let mut output_tensors = Vec::with_capacity(sorted_names.len());
+    for name in sorted_names {
+        let view = loader.get_tensor(&name)?;
+        if view.descriptor.dtype == DType::Q4Group64 {
+            let blocks = bytemuck::cast_slice::<u8, BlockQ4Group64>(view.data).to_vec();
+            output_tensors.push((
+                name,
+                view.descriptor.shape.clone(),
+                SavedTensorPayload::Q4Group64(blocks),
+            ));
+            continue;
+        }
+        let Some(mut f32_vals) = decode_raw_floats_to_f32(view.data, view.descriptor.dtype) else {
+            continue;
+        };
+        if should_preserve_in_bf16(&name, &view.descriptor.shape) {
+            let bf16_vals: Vec<u16> = f32_vals.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+            output_tensors.push((
+                name,
+                view.descriptor.shape.clone(),
+                SavedTensorPayload::Bf16(bf16_vals),
+            ));
+        } else {
+            if f32_vals.len() % 64 != 0 {
+                f32_vals.resize(f32_vals.len().div_ceil(64) * 64, 0.0);
+            }
+            let blocks = quantize_f32_to_q4_group64(&f32_vals)?;
+            output_tensors.push((
+                name,
+                view.descriptor.shape.clone(),
+                SavedTensorPayload::Q4Group64(blocks),
+            ));
+        }
+    }
+
+    write_mixed_safetensors(dst_dir.join("model.safetensors"), &output_tensors)?;
+    for meta_file in ["config.json", "tokenizer.json", "tokenizer_config.json"] {
+        let src_meta = src_dir.join(meta_file);
+        if src_meta.is_file() {
+            let _ = std::fs::copy(&src_meta, dst_dir.join(meta_file));
+        }
+    }
+    Ok(dst_dir.to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -845,5 +953,64 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn test_auto_convert_hf_dir_to_q4_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("hf_bf16");
+        let dst = dir.path().join("hf_q4");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("config.json"),
+            r#"{"model_type":"qwen2","vocab_size":64,"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":1,"intermediate_size":64}"#,
+        )
+        .unwrap();
+
+        let norm = vec![f32_to_bf16_bits(1.0); 64];
+        let proj = vec![f32_to_bf16_bits(0.125); 64 * 64];
+        write_mixed_safetensors(
+            src.join("model.safetensors"),
+            &[
+                (
+                    "model.norm.weight".to_string(),
+                    vec![64],
+                    SavedTensorPayload::Bf16(norm),
+                ),
+                (
+                    "model.layers.0.self_attn.q_proj.weight".to_string(),
+                    vec![64, 64],
+                    SavedTensorPayload::Bf16(proj),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let out = auto_convert_hf_dir_to_q4(&src, &dst).unwrap();
+        assert_eq!(out, dst);
+        assert!(dst.join("config.json").is_file());
+
+        let archive =
+            crate::safetensors_loader::open_safetensors_file(dst.join("model.safetensors"))
+                .unwrap();
+        assert_eq!(
+            archive
+                .get_tensor("model.norm.weight")
+                .unwrap()
+                .descriptor
+                .dtype,
+            DType::BF16
+        );
+        assert_eq!(
+            archive
+                .get_tensor("model.layers.0.self_attn.q_proj.weight")
+                .unwrap()
+                .descriptor
+                .dtype,
+            DType::Q4Group64
+        );
+
+        let idempotent = auto_convert_hf_dir_to_q4(&dst, &dir.path().join("unused")).unwrap();
+        assert_eq!(idempotent, dst);
     }
 }

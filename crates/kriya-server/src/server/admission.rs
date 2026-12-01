@@ -12,6 +12,9 @@ pub struct ActiveStreamState {
     pub tx: mpsc::UnboundedSender<u32>,
     pub temperature: f32,
     pub top_p: f32,
+    pub top_k: u32,
+    pub seed: Option<u32>,
+    pub repetition_penalty: f32,
     pub start_pos: usize,
 }
 
@@ -22,6 +25,9 @@ pub struct EnqueueRequestCmd {
     pub max_new_tokens: usize,
     pub temperature: f32,
     pub top_p: f32,
+    pub top_k: u32,
+    pub seed: Option<u32>,
+    pub repetition_penalty: f32,
     pub token_tx: mpsc::UnboundedSender<u32>,
 }
 
