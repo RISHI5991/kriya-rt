@@ -33,10 +33,16 @@ impl KriyaTokenizer {
         let inner =
             Tokenizer::from_file(path).map_err(|e| TokenizerError::LoadError(e.to_string()))?;
 
-        let eos_token_id = ["<|im_end|>", "<|eot_id|>", "<|endoftext|>", "</s>"]
-            .into_iter()
-            .find_map(|t| inner.token_to_id(t))
-            .unwrap_or(151_645);
+        let eos_token_id = [
+            "<｜end▁of▁sentence｜>",
+            "<|im_end|>",
+            "<|eot_id|>",
+            "<|endoftext|>",
+            "</s>",
+        ]
+        .into_iter()
+        .find_map(|t| inner.token_to_id(t))
+        .unwrap_or(151_645);
 
         Ok(Self {
             inner,
@@ -53,9 +59,45 @@ impl KriyaTokenizer {
         let is_qwen = self.inner.token_to_id("<|im_start|>").is_some();
         let is_gemma = self.inner.token_to_id("<start_of_turn>").is_some();
         let is_mistral = self.inner.token_to_id("[INST]").is_some();
+        let is_spark = self.inner.token_to_id("<｜start▁of▁sentence｜>").is_some()
+            && self.inner.token_to_id("<|Bot|>").is_some();
 
         let mut formatted = String::new();
-        if is_llama3 {
+        if is_spark {
+            let initial_system = messages
+                .first()
+                .filter(|(role, _)| role == "system")
+                .map(|(_, content)| content.as_str());
+            formatted.push_str("<｜start▁of▁sentence｜><|System|>\nyou are a helpful assistant.");
+            if let Some(sys) = initial_system
+                && !sys.is_empty()
+            {
+                formatted.push_str("\n\n");
+                formatted.push_str(sys);
+            }
+            formatted.push_str("<｜end▁of▁sentence｜>");
+
+            for (idx, (role, content)) in messages.iter().enumerate() {
+                if role == "system" {
+                    if idx > 0 {
+                        formatted.push_str(&format!(
+                            "<｜start▁of▁sentence｜><|System|>\n{content}<｜end▁of▁sentence｜>"
+                        ));
+                    }
+                } else if role == "user" {
+                    formatted.push_str(&format!(
+                        "<｜start▁of▁sentence｜><|User|>{content}<｜end▁of▁sentence｜>"
+                    ));
+                } else if role == "assistant" {
+                    formatted.push_str(&format!(
+                        "<｜start▁of▁sentence｜><|Bot|></think>{content}<｜end▁of▁sentence｜>"
+                    ));
+                }
+            }
+            if add_generation_prompt {
+                formatted.push_str("<｜start▁of▁sentence｜><|Bot|><think>");
+            }
+        } else if is_llama3 {
             if self.inner.token_to_id("<|begin_of_text|>").is_some() {
                 formatted.push_str("<|begin_of_text|>");
             }
@@ -256,5 +298,26 @@ mod tests {
         let formatted = tok.format_chat_prompt(&messages, false);
         assert_eq!(formatted, "<s>[INST] Hello [/INST]");
         assert!(!formatted.contains("elson"));
+    }
+
+    #[test]
+    fn test_spark_prompt_and_eos() {
+        let tok = create_test_tokenizer(&[
+            "<｜start▁of▁sentence｜>",
+            "<｜end▁of▁sentence｜>",
+            "<|System|>",
+            "<|User|>",
+            "<|Bot|>",
+        ]);
+        assert_eq!(
+            Some(tok.eos_token_id),
+            tok.inner.token_to_id("<｜end▁of▁sentence｜>")
+        );
+        let messages = vec![("user".to_string(), "Hello".to_string())];
+        let formatted = tok.format_chat_prompt(&messages, true);
+        assert_eq!(
+            formatted,
+            "<｜start▁of▁sentence｜><|System|>\nyou are a helpful assistant.<｜end▁of▁sentence｜><｜start▁of▁sentence｜><|User|>Hello<｜end▁of▁sentence｜><｜start▁of▁sentence｜><|Bot|><think>"
+        );
     }
 }

@@ -55,6 +55,11 @@ struct alignas(16) ScaledAlignedQ4Block {
     uint4 packed_nibbles[2]; // 32 bytes, 16-byte aligned
 };
 
+/// 16-byte aligned 64-byte Q8 block containing 64 unsigned 8-bit weights packed into four 128-bit uint4 vectors.
+struct alignas(16) ScaledAlignedQ8Block {
+    uint4 packed_bytes[4]; // 64 bytes, 16-byte aligned
+};
+
 /// Matches `BlockQ4Group64` in `crates/kriya-core/src/tensor.rs` (36 bytes packed).
 struct BlockQ4Group64 {
     ushort scale_bf16;
@@ -5366,6 +5371,1138 @@ kernel void q4_aligned_batched_simdgroup_qkv_gemm_m32_n64(
             } else {
                 v_out[gm_out * params.v_dim + (gn_out - params.q_dim - params.k_dim)] = f32_to_bf16(val);
             }
+        }
+    }
+}
+
+// ============================================================================
+// 11. Aligned Split Q8_G64 Kernels (Lossless 8-Bit OptiQ Weights)
+// ============================================================================
+
+inline void q8_sub8_dot_1row(
+    uint2        w_pair,
+    uint4        x_vec,
+    thread float& sum_qx,
+    thread float& sum_x
+) {
+    float x0 = as_type<float>((x_vec.x & 0xFFFFu) << 16u);
+    float x1 = as_type<float>(x_vec.x & 0xFFFF0000u);
+    float x2 = as_type<float>((x_vec.y & 0xFFFFu) << 16u);
+    float x3 = as_type<float>(x_vec.y & 0xFFFF0000u);
+    float x4 = as_type<float>((x_vec.z & 0xFFFFu) << 16u);
+    float x5 = as_type<float>(x_vec.z & 0xFFFF0000u);
+    float x6 = as_type<float>((x_vec.w & 0xFFFFu) << 16u);
+    float x7 = as_type<float>(x_vec.w & 0xFFFF0000u);
+    sum_x = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+    float a = fma(float(w_pair.x & 0xFFu), x0,
+              fma(float((w_pair.x >> 8u) & 0xFFu), x1,
+              fma(float((w_pair.x >> 16u) & 0xFFu), x2,
+                  float((w_pair.x >> 24u) & 0xFFu) * x3)));
+    float b = fma(float(w_pair.y & 0xFFu), x4,
+              fma(float((w_pair.y >> 8u) & 0xFFu), x5,
+              fma(float((w_pair.y >> 16u) & 0xFFu), x6,
+                  float((w_pair.y >> 24u) & 0xFFu) * x7)));
+    sum_qx = a + b;
+}
+
+kernel void q8_aligned_decode_gemv_sub8_4row(
+    device const ScaledAlignedQ8Block* weights           [[buffer(0)]],
+    device const ushort2*              scales_and_biases [[buffer(1)]],
+    device const ushort*               input_x           [[buffer(2)]],
+    device ushort*                     output_y          [[buffer(3)]],
+    constant GemmParams&               params            [[buffer(4)]],
+    uint3                              tgp_pos           [[threadgroup_position_in_grid]],
+    uint3                              grid_dim          [[threadgroups_per_grid]],
+    uint                               simd_id           [[simdgroup_index_in_threadgroup]],
+    uint                               simd_lane         [[thread_index_in_simdgroup]]
+) {
+    const uint total_tiles = (params.N + 15u) / 16u;
+    const uint num_blocks  = params.num_k_blocks;
+    const uint blk_in_step = simd_lane >> 3u;
+    const uint sub_lane    = simd_lane & 7u;
+
+    for (uint tile_x = tgp_pos.x; tile_x < total_tiles; tile_x += grid_dim.x) {
+        const uint base_row = tile_x * 16u + simd_id * 4u;
+        const uint row0 = base_row;
+        const uint row1 = base_row + 1u;
+        const uint row2 = base_row + 2u;
+        const uint row3 = base_row + 3u;
+        if (row0 >= params.N) {
+            continue;
+        }
+
+        const bool has_r1 = (row1 < params.N);
+        const bool has_r2 = (row2 < params.N);
+        const bool has_r3 = (row3 < params.N);
+
+        device const ScaledAlignedQ8Block* r0_w  = weights + (row0 * num_blocks);
+        device const ushort2*              r0_sb = scales_and_biases + (row0 * num_blocks);
+        device const ScaledAlignedQ8Block* r1_w  = has_r1 ? (weights + (row1 * num_blocks)) : r0_w;
+        device const ushort2*              r1_sb = has_r1 ? (scales_and_biases + (row1 * num_blocks)) : r0_sb;
+        device const ScaledAlignedQ8Block* r2_w  = has_r2 ? (weights + (row2 * num_blocks)) : r0_w;
+        device const ushort2*              r2_sb = has_r2 ? (scales_and_biases + (row2 * num_blocks)) : r0_sb;
+        device const ScaledAlignedQ8Block* r3_w  = has_r3 ? (weights + (row3 * num_blocks)) : r0_w;
+        device const ushort2*              r3_sb = has_r3 ? (scales_and_biases + (row3 * num_blocks)) : r0_sb;
+
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+        if (has_r3) {
+            for (uint blk_idx = blk_in_step; blk_idx < num_blocks; blk_idx += 4u) {
+                uint4 x_vec = *reinterpret_cast<device const uint4*>(input_x + (blk_idx * 64u + sub_lane * 8u));
+                float sum_qx, sum_x;
+
+                uint2 w0 = reinterpret_cast<device const uint2*>(r0_w + blk_idx)[sub_lane];
+                q8_sub8_dot_1row(w0, x_vec, sum_qx, sum_x);
+                ushort2 sb0 = r0_sb[blk_idx];
+                acc0 += fma(sum_qx, bf16_to_f32(sb0.x), sum_x * bf16_to_f32(sb0.y));
+
+                uint2 w1 = reinterpret_cast<device const uint2*>(r1_w + blk_idx)[sub_lane];
+                q8_sub8_dot_1row(w1, x_vec, sum_qx, sum_x);
+                ushort2 sb1 = r1_sb[blk_idx];
+                acc1 += fma(sum_qx, bf16_to_f32(sb1.x), sum_x * bf16_to_f32(sb1.y));
+
+                uint2 w2 = reinterpret_cast<device const uint2*>(r2_w + blk_idx)[sub_lane];
+                q8_sub8_dot_1row(w2, x_vec, sum_qx, sum_x);
+                ushort2 sb2 = r2_sb[blk_idx];
+                acc2 += fma(sum_qx, bf16_to_f32(sb2.x), sum_x * bf16_to_f32(sb2.y));
+
+                uint2 w3 = reinterpret_cast<device const uint2*>(r3_w + blk_idx)[sub_lane];
+                q8_sub8_dot_1row(w3, x_vec, sum_qx, sum_x);
+                ushort2 sb3 = r3_sb[blk_idx];
+                acc3 += fma(sum_qx, bf16_to_f32(sb3.x), sum_x * bf16_to_f32(sb3.y));
+            }
+        } else {
+            for (uint blk_idx = blk_in_step; blk_idx < num_blocks; blk_idx += 4u) {
+                uint4 x_vec = *reinterpret_cast<device const uint4*>(input_x + (blk_idx * 64u + sub_lane * 8u));
+                float sum_qx, sum_x;
+                uint2 w0 = reinterpret_cast<device const uint2*>(r0_w + blk_idx)[sub_lane];
+                q8_sub8_dot_1row(w0, x_vec, sum_qx, sum_x);
+                ushort2 sb0 = r0_sb[blk_idx];
+                acc0 += fma(sum_qx, bf16_to_f32(sb0.x), sum_x * bf16_to_f32(sb0.y));
+                if (has_r1) {
+                    uint2 w1 = reinterpret_cast<device const uint2*>(r1_w + blk_idx)[sub_lane];
+                    q8_sub8_dot_1row(w1, x_vec, sum_qx, sum_x);
+                    ushort2 sb1 = r1_sb[blk_idx];
+                    acc1 += fma(sum_qx, bf16_to_f32(sb1.x), sum_x * bf16_to_f32(sb1.y));
+                }
+                if (has_r2) {
+                    uint2 w2 = reinterpret_cast<device const uint2*>(r2_w + blk_idx)[sub_lane];
+                    q8_sub8_dot_1row(w2, x_vec, sum_qx, sum_x);
+                    ushort2 sb2 = r2_sb[blk_idx];
+                    acc2 += fma(sum_qx, bf16_to_f32(sb2.x), sum_x * bf16_to_f32(sb2.y));
+                }
+            }
+        }
+
+        float res0 = simd_sum(acc0);
+        float res1 = has_r1 ? simd_sum(acc1) : 0.0f;
+        float res2 = has_r2 ? simd_sum(acc2) : 0.0f;
+        float res3 = has_r3 ? simd_sum(acc3) : 0.0f;
+
+        if (simd_lane == 0u) {
+            output_y[row0] = f32_to_bf16(res0);
+            if (has_r1) output_y[row1] = f32_to_bf16(res1);
+            if (has_r2) output_y[row2] = f32_to_bf16(res2);
+            if (has_r3) output_y[row3] = f32_to_bf16(res3);
+        }
+    }
+}
+
+kernel void q8_aligned_decode_gemv_sub8_accumulate_4row(
+    device const ScaledAlignedQ8Block* weights           [[buffer(0)]],
+    device const ushort2*              scales_and_biases [[buffer(1)]],
+    device const ushort*               input_x           [[buffer(2)]],
+    device ushort*                     residual_inout    [[buffer(3)]],
+    constant GemmParams&               params            [[buffer(4)]],
+    uint3                              tgp_pos           [[threadgroup_position_in_grid]],
+    uint3                              grid_dim          [[threadgroups_per_grid]],
+    uint                               simd_id           [[simdgroup_index_in_threadgroup]],
+    uint                               simd_lane         [[thread_index_in_simdgroup]]
+) {
+    const uint total_tiles = (params.N + 15u) / 16u;
+    const uint num_blocks  = params.num_k_blocks;
+    const uint blk_in_step = simd_lane >> 3u;
+    const uint sub_lane    = simd_lane & 7u;
+
+    for (uint tile_x = tgp_pos.x; tile_x < total_tiles; tile_x += grid_dim.x) {
+        const uint base_row = tile_x * 16u + simd_id * 4u;
+        const uint row0 = base_row;
+        const uint row1 = base_row + 1u;
+        const uint row2 = base_row + 2u;
+        const uint row3 = base_row + 3u;
+        if (row0 >= params.N) {
+            continue;
+        }
+
+        const bool has_r1 = (row1 < params.N);
+        const bool has_r2 = (row2 < params.N);
+        const bool has_r3 = (row3 < params.N);
+
+        device const ScaledAlignedQ8Block* r0_w  = weights + (row0 * num_blocks);
+        device const ushort2*              r0_sb = scales_and_biases + (row0 * num_blocks);
+        device const ScaledAlignedQ8Block* r1_w  = has_r1 ? (weights + (row1 * num_blocks)) : r0_w;
+        device const ushort2*              r1_sb = has_r1 ? (scales_and_biases + (row1 * num_blocks)) : r0_sb;
+        device const ScaledAlignedQ8Block* r2_w  = has_r2 ? (weights + (row2 * num_blocks)) : r0_w;
+        device const ushort2*              r2_sb = has_r2 ? (scales_and_biases + (row2 * num_blocks)) : r0_sb;
+        device const ScaledAlignedQ8Block* r3_w  = has_r3 ? (weights + (row3 * num_blocks)) : r0_w;
+        device const ushort2*              r3_sb = has_r3 ? (scales_and_biases + (row3 * num_blocks)) : r0_sb;
+
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+        if (has_r3) {
+            for (uint blk_idx = blk_in_step; blk_idx < num_blocks; blk_idx += 4u) {
+                uint4 x_vec = *reinterpret_cast<device const uint4*>(input_x + (blk_idx * 64u + sub_lane * 8u));
+                float sum_qx, sum_x;
+
+                uint2 w0 = reinterpret_cast<device const uint2*>(r0_w + blk_idx)[sub_lane];
+                q8_sub8_dot_1row(w0, x_vec, sum_qx, sum_x);
+                ushort2 sb0 = r0_sb[blk_idx];
+                acc0 += fma(sum_qx, bf16_to_f32(sb0.x), sum_x * bf16_to_f32(sb0.y));
+
+                uint2 w1 = reinterpret_cast<device const uint2*>(r1_w + blk_idx)[sub_lane];
+                q8_sub8_dot_1row(w1, x_vec, sum_qx, sum_x);
+                ushort2 sb1 = r1_sb[blk_idx];
+                acc1 += fma(sum_qx, bf16_to_f32(sb1.x), sum_x * bf16_to_f32(sb1.y));
+
+                uint2 w2 = reinterpret_cast<device const uint2*>(r2_w + blk_idx)[sub_lane];
+                q8_sub8_dot_1row(w2, x_vec, sum_qx, sum_x);
+                ushort2 sb2 = r2_sb[blk_idx];
+                acc2 += fma(sum_qx, bf16_to_f32(sb2.x), sum_x * bf16_to_f32(sb2.y));
+
+                uint2 w3 = reinterpret_cast<device const uint2*>(r3_w + blk_idx)[sub_lane];
+                q8_sub8_dot_1row(w3, x_vec, sum_qx, sum_x);
+                ushort2 sb3 = r3_sb[blk_idx];
+                acc3 += fma(sum_qx, bf16_to_f32(sb3.x), sum_x * bf16_to_f32(sb3.y));
+            }
+        } else {
+            for (uint blk_idx = blk_in_step; blk_idx < num_blocks; blk_idx += 4u) {
+                uint4 x_vec = *reinterpret_cast<device const uint4*>(input_x + (blk_idx * 64u + sub_lane * 8u));
+                float sum_qx, sum_x;
+                uint2 w0 = reinterpret_cast<device const uint2*>(r0_w + blk_idx)[sub_lane];
+                q8_sub8_dot_1row(w0, x_vec, sum_qx, sum_x);
+                ushort2 sb0 = r0_sb[blk_idx];
+                acc0 += fma(sum_qx, bf16_to_f32(sb0.x), sum_x * bf16_to_f32(sb0.y));
+                if (has_r1) {
+                    uint2 w1 = reinterpret_cast<device const uint2*>(r1_w + blk_idx)[sub_lane];
+                    q8_sub8_dot_1row(w1, x_vec, sum_qx, sum_x);
+                    ushort2 sb1 = r1_sb[blk_idx];
+                    acc1 += fma(sum_qx, bf16_to_f32(sb1.x), sum_x * bf16_to_f32(sb1.y));
+                }
+                if (has_r2) {
+                    uint2 w2 = reinterpret_cast<device const uint2*>(r2_w + blk_idx)[sub_lane];
+                    q8_sub8_dot_1row(w2, x_vec, sum_qx, sum_x);
+                    ushort2 sb2 = r2_sb[blk_idx];
+                    acc2 += fma(sum_qx, bf16_to_f32(sb2.x), sum_x * bf16_to_f32(sb2.y));
+                }
+            }
+        }
+
+        float res0 = simd_sum(acc0);
+        float res1 = has_r1 ? simd_sum(acc1) : 0.0f;
+        float res2 = has_r2 ? simd_sum(acc2) : 0.0f;
+        float res3 = has_r3 ? simd_sum(acc3) : 0.0f;
+
+        if (simd_lane == 0u) {
+            residual_inout[row0] = f32_to_bf16(res0 + bf16_to_f32(residual_inout[row0]));
+            if (has_r1) residual_inout[row1] = f32_to_bf16(res1 + bf16_to_f32(residual_inout[row1]));
+            if (has_r2) residual_inout[row2] = f32_to_bf16(res2 + bf16_to_f32(residual_inout[row2]));
+            if (has_r3) residual_inout[row3] = f32_to_bf16(res3 + bf16_to_f32(residual_inout[row3]));
+        }
+    }
+}
+
+kernel void q8_aligned_decode_qkv_gemv_2row(
+    device const ScaledAlignedQ8Block* weights           [[buffer(0)]],
+    device const ushort2*              scales_and_biases [[buffer(1)]],
+    device const ushort*               input_x           [[buffer(2)]],
+    device ushort*                     q_out             [[buffer(3)]],
+    device ushort*                     k_out             [[buffer(4)]],
+    device ushort*                     v_out             [[buffer(5)]],
+    device const ushort*               qkv_bias          [[buffer(6)]],
+    constant QkvGemmParams&            params            [[buffer(7)]],
+    uint3                              tgp_pos           [[threadgroup_position_in_grid]],
+    uint3                              grid_dim          [[threadgroups_per_grid]],
+    uint                               simd_id           [[simdgroup_index_in_threadgroup]],
+    uint                               simd_lane         [[thread_index_in_simdgroup]]
+) {
+    const uint total_rows  = params.q_dim + params.k_dim + params.v_dim;
+    const uint total_tiles = (total_rows + 7u) / 8u;
+    const uint num_blocks  = params.num_k_blocks;
+    const bool has_bias    = get_fc_has_qkv_bias() || (params.has_bias != 0u);
+    const uint blk_in_step = simd_lane >> 3u;
+    const uint sub_lane    = simd_lane & 7u;
+
+    for (uint tile_x = tgp_pos.x; tile_x < total_tiles; tile_x += grid_dim.x) {
+        const uint row0 = tile_x * 8u + simd_id * 2u;
+        const uint row1 = row0 + 1u;
+        if (row0 >= total_rows) {
+            continue;
+        }
+
+        const bool has_row1 = (row1 < total_rows);
+        device const ScaledAlignedQ8Block* row0_w  = weights + (row0 * num_blocks);
+        device const ushort2*              row0_sb = scales_and_biases + (row0 * num_blocks);
+        device const ScaledAlignedQ8Block* row1_w  = has_row1 ? (weights + (row1 * num_blocks)) : row0_w;
+        device const ushort2*              row1_sb = has_row1 ? (scales_and_biases + (row1 * num_blocks)) : row0_sb;
+
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+
+        for (uint blk_idx = blk_in_step; blk_idx < num_blocks; blk_idx += 4u) {
+            uint4 x_vec = *reinterpret_cast<device const uint4*>(input_x + (blk_idx * 64u + sub_lane * 8u));
+            float sum_qx, sum_x;
+
+            uint2 w0 = reinterpret_cast<device const uint2*>(row0_w + blk_idx)[sub_lane];
+            q8_sub8_dot_1row(w0, x_vec, sum_qx, sum_x);
+            ushort2 sb0 = row0_sb[blk_idx];
+            acc0 += fma(sum_qx, bf16_to_f32(sb0.x), sum_x * bf16_to_f32(sb0.y));
+
+            if (has_row1) {
+                uint2 w1 = reinterpret_cast<device const uint2*>(row1_w + blk_idx)[sub_lane];
+                q8_sub8_dot_1row(w1, x_vec, sum_qx, sum_x);
+                ushort2 sb1 = row1_sb[blk_idx];
+                acc1 += fma(sum_qx, bf16_to_f32(sb1.x), sum_x * bf16_to_f32(sb1.y));
+            }
+        }
+
+        float res0 = simd_sum(acc0);
+        float res1 = has_row1 ? simd_sum(acc1) : 0.0f;
+
+        if (simd_lane == 0u) {
+            if (has_bias && qkv_bias != nullptr) {
+                res0 += bf16_to_f32(qkv_bias[row0]);
+            }
+            if (row0 < params.q_dim) {
+                q_out[row0] = f32_to_bf16(res0);
+            } else if (row0 < params.q_dim + params.k_dim) {
+                k_out[row0 - params.q_dim] = f32_to_bf16(res0);
+            } else {
+                v_out[row0 - (params.q_dim + params.k_dim)] = f32_to_bf16(res0);
+            }
+
+            if (has_row1) {
+                if (has_bias && qkv_bias != nullptr) {
+                    res1 += bf16_to_f32(qkv_bias[row1]);
+                }
+                if (row1 < params.q_dim) {
+                    q_out[row1] = f32_to_bf16(res1);
+                } else if (row1 < params.q_dim + params.k_dim) {
+                    k_out[row1 - params.q_dim] = f32_to_bf16(res1);
+                } else {
+                    v_out[row1 - (params.q_dim + params.k_dim)] = f32_to_bf16(res1);
+                }
+            }
+        }
+    }
+}
+
+kernel void q8_aligned_decode_gate_up_swiglu_gemv_sub8_2chan(
+    device const ScaledAlignedQ8Block* gate_weights      [[buffer(0)]],
+    device const ushort2*              gate_scales_bias  [[buffer(1)]],
+    device const ScaledAlignedQ8Block* up_weights        [[buffer(2)]],
+    device const ushort2*              up_scales_bias    [[buffer(3)]],
+    device const ushort*               input_x           [[buffer(4)]],
+    device ushort*                     mlp_out           [[buffer(5)]],
+    constant GateUpSwigluGemmParams&   params            [[buffer(6)]],
+    uint3                              tgp_pos           [[threadgroup_position_in_grid]],
+    uint3                              grid_dim          [[threadgroups_per_grid]],
+    uint                               simd_id           [[simdgroup_index_in_threadgroup]],
+    uint                               simd_lane         [[thread_index_in_simdgroup]]
+) {
+    const uint total_tiles = (params.intermediate_size + 7u) / 8u;
+    const uint num_blocks  = params.num_k_blocks;
+    const uint act_var     = (get_fc_activation_variant() != 0u) ? get_fc_activation_variant() : params.activation_variant;
+    const uint blk_in_step = simd_lane >> 3u;
+    const uint sub_lane    = simd_lane & 7u;
+
+    for (uint tile_x = tgp_pos.x; tile_x < total_tiles; tile_x += grid_dim.x) {
+        const uint chan0 = tile_x * 8u + simd_id * 2u;
+        const uint chan1 = chan0 + 1u;
+        if (chan0 >= params.intermediate_size) {
+            continue;
+        }
+        const bool has_chan1 = (chan1 < params.intermediate_size);
+
+        device const ScaledAlignedQ8Block* g0_w  = gate_weights + (chan0 * num_blocks);
+        device const ushort2*              g0_sb = gate_scales_bias + (chan0 * num_blocks);
+        device const ScaledAlignedQ8Block* u0_w  = up_weights + (chan0 * num_blocks);
+        device const ushort2*              u0_sb = up_scales_bias + (chan0 * num_blocks);
+
+        device const ScaledAlignedQ8Block* g1_w  = has_chan1 ? (gate_weights + (chan1 * num_blocks)) : g0_w;
+        device const ushort2*              g1_sb = has_chan1 ? (gate_scales_bias + (chan1 * num_blocks)) : g0_sb;
+        device const ScaledAlignedQ8Block* u1_w  = has_chan1 ? (up_weights + (chan1 * num_blocks)) : u0_w;
+        device const ushort2*              u1_sb = has_chan1 ? (up_scales_bias + (chan1 * num_blocks)) : u0_sb;
+
+        float acc_g0 = 0.0f, acc_u0 = 0.0f;
+        float acc_g1 = 0.0f, acc_u1 = 0.0f;
+
+        for (uint blk_idx = blk_in_step; blk_idx < num_blocks; blk_idx += 4u) {
+            uint4 x_vec = *reinterpret_cast<device const uint4*>(input_x + (blk_idx * 64u + sub_lane * 8u));
+            float sum_qx, sum_x;
+
+            uint2 wg0 = reinterpret_cast<device const uint2*>(g0_w + blk_idx)[sub_lane];
+            q8_sub8_dot_1row(wg0, x_vec, sum_qx, sum_x);
+            ushort2 sbg0 = g0_sb[blk_idx];
+            acc_g0 += fma(sum_qx, bf16_to_f32(sbg0.x), sum_x * bf16_to_f32(sbg0.y));
+
+            uint2 wu0 = reinterpret_cast<device const uint2*>(u0_w + blk_idx)[sub_lane];
+            q8_sub8_dot_1row(wu0, x_vec, sum_qx, sum_x);
+            ushort2 sbu0 = u0_sb[blk_idx];
+            acc_u0 += fma(sum_qx, bf16_to_f32(sbu0.x), sum_x * bf16_to_f32(sbu0.y));
+
+            if (has_chan1) {
+                uint2 wg1 = reinterpret_cast<device const uint2*>(g1_w + blk_idx)[sub_lane];
+                q8_sub8_dot_1row(wg1, x_vec, sum_qx, sum_x);
+                ushort2 sbg1 = g1_sb[blk_idx];
+                acc_g1 += fma(sum_qx, bf16_to_f32(sbg1.x), sum_x * bf16_to_f32(sbg1.y));
+
+                uint2 wu1 = reinterpret_cast<device const uint2*>(u1_w + blk_idx)[sub_lane];
+                q8_sub8_dot_1row(wu1, x_vec, sum_qx, sum_x);
+                ushort2 sbu1 = u1_sb[blk_idx];
+                acc_u1 += fma(sum_qx, bf16_to_f32(sbu1.x), sum_x * bf16_to_f32(sbu1.y));
+            }
+        }
+
+        float g0 = simd_sum(acc_g0);
+        float u0 = simd_sum(acc_u0);
+        float g1 = has_chan1 ? simd_sum(acc_g1) : 0.0f;
+        float u1 = has_chan1 ? simd_sum(acc_u1) : 0.0f;
+
+        if (simd_lane == 0u) {
+            float act_g0 = 0.0f;
+            if (act_var == 0u) {
+                act_g0 = g0 / (1.0f + exp(-g0));
+            } else if (act_var == 1u) {
+                constexpr float SQRT_2_OVER_PI = 0.7978845608f;
+                float cubic = fma(0.044715f * g0, g0 * g0, g0);
+                act_g0 = 0.5f * g0 * (1.0f + tanh(SQRT_2_OVER_PI * cubic));
+            } else {
+                act_g0 = max(g0, 0.0f);
+            }
+            mlp_out[chan0] = f32_to_bf16(act_g0 * u0);
+
+            if (has_chan1) {
+                float act_g1 = 0.0f;
+                if (act_var == 0u) {
+                    act_g1 = g1 / (1.0f + exp(-g1));
+                } else if (act_var == 1u) {
+                    constexpr float SQRT_2_OVER_PI = 0.7978845608f;
+                    float cubic = fma(0.044715f * g1, g1 * g1, g1);
+                    act_g1 = 0.5f * g1 * (1.0f + tanh(SQRT_2_OVER_PI * cubic));
+                } else {
+                    act_g1 = max(g1, 0.0f);
+                }
+                mlp_out[chan1] = f32_to_bf16(act_g1 * u1);
+            }
+        }
+    }
+}
+
+kernel void q8_aligned_decode_skinny_gemm(
+    device const ScaledAlignedQ8Block* weights           [[buffer(0)]],
+    device const ushort2*              scales_and_biases [[buffer(1)]],
+    device const ushort*               input_x           [[buffer(2)]],
+    device ushort*                     output_y          [[buffer(3)]],
+    constant GemmParams&               params            [[buffer(4)]],
+    uint3                              tgp_pos           [[threadgroup_position_in_grid]],
+    uint3                              grid_dim          [[threadgroups_per_grid]],
+    uint                               simd_id           [[simdgroup_index_in_threadgroup]],
+    uint                               simd_lane         [[thread_index_in_simdgroup]]
+) {
+    const uint num_blocks  = params.num_k_blocks;
+    const uint blk_in_step = simd_lane >> 3u;
+    const uint sub_lane    = simd_lane & 7u;
+    const uint M           = min(params.M, 8u);
+
+    for (uint tile_x = tgp_pos.x; tile_x < (params.N + 3u) / 4u; tile_x += grid_dim.x) {
+        const uint row_idx = tile_x * 4u + simd_id;
+        if (row_idx >= params.N) {
+            continue;
+        }
+
+        device const ScaledAlignedQ8Block* r_w  = weights + (row_idx * num_blocks);
+        device const ushort2*              r_sb = scales_and_biases + (row_idx * num_blocks);
+
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (uint blk_idx = blk_in_step; blk_idx < num_blocks; blk_idx += 4u) {
+            uint2 w_pair = reinterpret_cast<device const uint2*>(r_w + blk_idx)[sub_lane];
+            ushort2 sb   = r_sb[blk_idx];
+            float scale  = bf16_to_f32(sb.x);
+            float bias   = bf16_to_f32(sb.y);
+
+            uint k_off = blk_idx * 64u + sub_lane * 8u;
+            for (uint m = 0u; m < M; ++m) {
+                uint4 x_vec = *reinterpret_cast<device const uint4*>(input_x + m * params.K + k_off);
+                float sum_qx, sum_x;
+                q8_sub8_dot_1row(w_pair, x_vec, sum_qx, sum_x);
+                acc[m] += fma(sum_qx, scale, sum_x * bias);
+            }
+        }
+
+        for (uint m = 0u; m < M; ++m) {
+            float res = simd_sum(acc[m]);
+            if (simd_lane == 0u) {
+                output_y[m * params.N + row_idx] = f32_to_bf16(res);
+            }
+        }
+    }
+}
+
+kernel void q8_aligned_batched_simdgroup_gemm_m32_n64(
+    device const ScaledAlignedQ8Block* weights           [[buffer(0)]],
+    device const ushort2*              scales_and_biases [[buffer(1)]],
+    device const ushort*               input_x           [[buffer(2)]],
+    device ushort*                     output_y          [[buffer(3)]],
+    constant GemmParams&               params            [[buffer(4)]],
+    uint2                              tgp_id            [[threadgroup_position_in_grid]],
+    uint                               simd_id           [[simdgroup_index_in_threadgroup]],
+    uint                               simd_lane         [[thread_index_in_simdgroup]]
+) {
+    constexpr uint TGP_M    = 32u;
+    constexpr uint TGP_N    = 64u;
+    constexpr uint TILE_K   = 64u;
+    constexpr uint STRIDE_K = 68u;
+    constexpr uint STRIDE_N = 68u;
+
+    union SharedQ8Tile32 {
+        struct {
+            half x[TGP_M][STRIDE_K];
+            half w[TILE_K][STRIDE_N];
+        } kw;
+        float out[TGP_M][TGP_N];
+    };
+    threadgroup SharedQ8Tile32 smem;
+
+    const uint global_m_base = tgp_id.y * TGP_M;
+    const uint global_n_base = tgp_id.x * TGP_N;
+    const uint linear_tid    = simd_id * 32u + simd_lane;
+
+    const uint m_sub = (simd_id >> 1u) * 16u;
+    const uint n_sub = (simd_id & 1u) * 32u;
+
+    simdgroup_matrix<float, 8, 8> acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint tm_base = linear_tid >> 2u;
+    const uint tk_base = (linear_tid & 3u) * 16u;
+    const uint gm      = global_m_base + tm_base;
+
+    const uint col_n   = linear_tid >> 1u;
+    const uint sub_h   = linear_tid & 1u;
+    const uint gn      = global_n_base + col_n;
+
+    for (uint blk_idx = 0u; blk_idx < params.num_k_blocks; ++blk_idx) {
+        const uint k_base  = blk_idx * TILE_K;
+        const uint gk_base = k_base + tk_base;
+
+        if (gm < params.M && gk_base + 15u < params.K) {
+            uint4 x_raw0 = *reinterpret_cast<device const uint4*>(input_x + gm * params.K + gk_base);
+            uint4 x_raw1 = *reinterpret_cast<device const uint4*>(input_x + gm * params.K + gk_base + 8u);
+            #pragma unroll
+            for (uint w = 0u; w < 4u; ++w) {
+                uint pair0 = (w == 0u) ? x_raw0.x : ((w == 1u) ? x_raw0.y : ((w == 2u) ? x_raw0.z : x_raw0.w));
+                uint pair1 = (w == 0u) ? x_raw1.x : ((w == 1u) ? x_raw1.y : ((w == 2u) ? x_raw1.z : x_raw1.w));
+                smem.kw.x[tm_base][tk_base + w * 2u]          = half(as_type<float>((pair0 & 0xFFFFu) << 16u));
+                smem.kw.x[tm_base][tk_base + w * 2u + 1u]     = half(as_type<float>(pair0 & 0xFFFF0000u));
+                smem.kw.x[tm_base][tk_base + 8u + w * 2u]     = half(as_type<float>((pair1 & 0xFFFFu) << 16u));
+                smem.kw.x[tm_base][tk_base + 8u + w * 2u + 1u] = half(as_type<float>(pair1 & 0xFFFF0000u));
+            }
+        } else {
+            #pragma unroll
+            for (uint i = 0u; i < 16u; ++i) {
+                uint gk = gk_base + i;
+                smem.kw.x[tm_base][tk_base + i] = (gm < params.M && gk < params.K)
+                    ? half(bf16_to_f32(input_x[gm * params.K + gk]))
+                    : 0.0h;
+            }
+        }
+
+        if (gn < params.N) {
+            const uint idx = gn * params.num_k_blocks + blk_idx;
+            device const uint4* w_u4 = reinterpret_cast<device const uint4*>(weights + idx);
+            uint4 q_vec0 = w_u4[sub_h * 2u];
+            uint4 q_vec1 = w_u4[sub_h * 2u + 1u];
+            ushort2 sb  = scales_and_biases[idx];
+            float scale = bf16_to_f32(sb.x);
+            float bias  = bf16_to_f32(sb.y);
+            uint k_base_w = sub_h * 32u;
+            #pragma unroll
+            for (uint w = 0u; w < 4u; ++w) {
+                uint q0 = (w == 0u) ? q_vec0.x : ((w == 1u) ? q_vec0.y : ((w == 2u) ? q_vec0.z : q_vec0.w));
+                uint q1 = (w == 0u) ? q_vec1.x : ((w == 1u) ? q_vec1.y : ((w == 2u) ? q_vec1.z : q_vec1.w));
+                #pragma unroll
+                for (uint b = 0u; b < 4u; ++b) {
+                    smem.kw.w[k_base_w + w * 4u + b][col_n]       = half(fma(float((q0 >> (b * 8u)) & 0xFFu), scale, bias));
+                    smem.kw.w[k_base_w + 16u + w * 4u + b][col_n] = half(fma(float((q1 >> (b * 8u)) & 0xFFu), scale, bias));
+                }
+            }
+        } else {
+            uint k0 = sub_h * 32u;
+            #pragma unroll
+            for (uint i = 0u; i < 32u; ++i) {
+                smem.kw.w[k0 + i][col_n] = 0.0h;
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint k_step = 0u; k_step < 8u; ++k_step) {
+            simdgroup_matrix<half, 8, 8> a0, a1, b0, b1, b2, b3;
+            simdgroup_load(a0, &smem.kw.x[m_sub][k_step * 8u], STRIDE_K);
+            simdgroup_load(a1, &smem.kw.x[m_sub + 8u][k_step * 8u], STRIDE_K);
+            simdgroup_load(b0, &smem.kw.w[k_step * 8u][n_sub], STRIDE_N);
+            simdgroup_load(b1, &smem.kw.w[k_step * 8u][n_sub + 8u], STRIDE_N);
+            simdgroup_load(b2, &smem.kw.w[k_step * 8u][n_sub + 16u], STRIDE_N);
+            simdgroup_load(b3, &smem.kw.w[k_step * 8u][n_sub + 24u], STRIDE_N);
+
+            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+            simdgroup_multiply_accumulate(acc02, a0, b2, acc02);
+            simdgroup_multiply_accumulate(acc03, a0, b3, acc03);
+            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+            simdgroup_multiply_accumulate(acc12, a1, b2, acc12);
+            simdgroup_multiply_accumulate(acc13, a1, b3, acc13);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc00, &smem.out[m_sub][n_sub], TGP_N);
+    simdgroup_store(acc01, &smem.out[m_sub][n_sub + 8u], TGP_N);
+    simdgroup_store(acc02, &smem.out[m_sub][n_sub + 16u], TGP_N);
+    simdgroup_store(acc03, &smem.out[m_sub][n_sub + 24u], TGP_N);
+    simdgroup_store(acc10, &smem.out[m_sub + 8u][n_sub], TGP_N);
+    simdgroup_store(acc11, &smem.out[m_sub + 8u][n_sub + 8u], TGP_N);
+    simdgroup_store(acc12, &smem.out[m_sub + 8u][n_sub + 16u], TGP_N);
+    simdgroup_store(acc13, &smem.out[m_sub + 8u][n_sub + 24u], TGP_N);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (uint step = 0u; step < 16u; ++step) {
+        uint elem = step * 128u + linear_tid;
+        uint tm = elem >> 6u;
+        uint tn = elem & 63u;
+        uint gm_out = global_m_base + tm;
+        uint gn_out = global_n_base + tn;
+        if (gm_out < params.M && gn_out < params.N) {
+            output_y[gm_out * params.N + gn_out] = f32_to_bf16(smem.out[tm][tn]);
+        }
+    }
+}
+
+kernel void q8_aligned_batched_simdgroup_gemm_m64_n64(
+    device const ScaledAlignedQ8Block* weights           [[buffer(0)]],
+    device const ushort2*              scales_and_biases [[buffer(1)]],
+    device const ushort*               input_x           [[buffer(2)]],
+    device ushort*                     output_y          [[buffer(3)]],
+    constant GemmParams&               params            [[buffer(4)]],
+    uint2                              tgp_id            [[threadgroup_position_in_grid]],
+    uint                               simd_id           [[simdgroup_index_in_threadgroup]],
+    uint                               simd_lane         [[thread_index_in_simdgroup]]
+) {
+    constexpr uint TGP_M    = 64u;
+    constexpr uint TGP_N    = 64u;
+    constexpr uint TILE_K   = 32u;
+    constexpr uint STRIDE_K = 36u;
+    constexpr uint STRIDE_N = 68u;
+
+    union SharedQ8Tile64 {
+        struct {
+            half x[TGP_M][STRIDE_K];
+            half w[TILE_K][STRIDE_N];
+        } kw;
+        float out[32][TGP_N];
+    };
+    threadgroup SharedQ8Tile64 smem;
+
+    const uint global_m_base = tgp_id.y * TGP_M;
+    const uint global_n_base = tgp_id.x * TGP_N;
+    const uint linear_tid    = simd_id * 32u + simd_lane;
+
+    const uint m_sub = (simd_id >> 1u) * 16u;
+    const uint n_sub = (simd_id & 1u) * 32u;
+
+    simdgroup_matrix<float, 8, 8> acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint tm_base = linear_tid >> 2u;
+    const uint tk_base = (linear_tid & 3u) * 8u;
+    const uint gm      = global_m_base + tm_base;
+
+    const uint col_n = linear_tid >> 2u;
+    const uint sub_k = linear_tid & 3u;
+    const uint gn    = global_n_base + col_n;
+
+    for (uint blk_idx = 0u; blk_idx < params.num_k_blocks; ++blk_idx) {
+        const uint k_blk_base = blk_idx * 64u;
+        float scale = 0.0f;
+        float bias  = 0.0f;
+        device const uint2* w_u2 = nullptr;
+        if (gn < params.N) {
+            const uint idx = gn * params.num_k_blocks + blk_idx;
+            w_u2 = reinterpret_cast<device const uint2*>(weights + idx);
+            ushort2 sb = scales_and_biases[idx];
+            scale = bf16_to_f32(sb.x);
+            bias  = bf16_to_f32(sb.y);
+        }
+
+        #pragma unroll
+        for (uint k_half = 0u; k_half < 2u; ++k_half) {
+            const uint gk_base = k_blk_base + k_half * 32u + tk_base;
+            if (gm < params.M && gk_base + 7u < params.K) {
+                uint4 x_raw = *reinterpret_cast<device const uint4*>(input_x + gm * params.K + gk_base);
+                #pragma unroll
+                for (uint w = 0u; w < 4u; ++w) {
+                    uint pair = (w == 0u) ? x_raw.x : ((w == 1u) ? x_raw.y : ((w == 2u) ? x_raw.z : x_raw.w));
+                    smem.kw.x[tm_base][tk_base + w * 2u]      = half(as_type<float>((pair & 0xFFFFu) << 16u));
+                    smem.kw.x[tm_base][tk_base + w * 2u + 1u] = half(as_type<float>(pair & 0xFFFF0000u));
+                }
+            } else {
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) {
+                    uint gk = gk_base + i;
+                    smem.kw.x[tm_base][tk_base + i] = (gm < params.M && gk < params.K)
+                        ? half(bf16_to_f32(input_x[gm * params.K + gk]))
+                        : 0.0h;
+                }
+            }
+
+            if (gn < params.N) {
+                uint2 q_pair = w_u2[k_half * 4u + sub_k];
+                uint k0 = sub_k * 8u;
+                #pragma unroll
+                for (uint b = 0u; b < 4u; ++b) {
+                    smem.kw.w[k0 + b][col_n]      = half(fma(float((q_pair.x >> (b * 8u)) & 0xFFu), scale, bias));
+                    smem.kw.w[k0 + 4u + b][col_n] = half(fma(float((q_pair.y >> (b * 8u)) & 0xFFu), scale, bias));
+                }
+            } else {
+                uint k0 = sub_k * 8u;
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) {
+                    smem.kw.w[k0 + i][col_n] = 0.0h;
+                }
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint k_step = 0u; k_step < 4u; ++k_step) {
+                simdgroup_matrix<half, 8, 8> a0, a1, b0, b1, b2, b3;
+                simdgroup_load(a0, &smem.kw.x[m_sub][k_step * 8u], STRIDE_K);
+                simdgroup_load(a1, &smem.kw.x[m_sub + 8u][k_step * 8u], STRIDE_K);
+                simdgroup_load(b0, &smem.kw.w[k_step * 8u][n_sub], STRIDE_N);
+                simdgroup_load(b1, &smem.kw.w[k_step * 8u][n_sub + 8u], STRIDE_N);
+                simdgroup_load(b2, &smem.kw.w[k_step * 8u][n_sub + 16u], STRIDE_N);
+                simdgroup_load(b3, &smem.kw.w[k_step * 8u][n_sub + 24u], STRIDE_N);
+
+                simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+                simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+                simdgroup_multiply_accumulate(acc02, a0, b2, acc02);
+                simdgroup_multiply_accumulate(acc03, a0, b3, acc03);
+                simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+                simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+                simdgroup_multiply_accumulate(acc12, a1, b2, acc12);
+                simdgroup_multiply_accumulate(acc13, a1, b3, acc13);
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (simd_id < 4u) {
+        simdgroup_store(acc00, &smem.out[m_sub][n_sub], TGP_N);
+        simdgroup_store(acc01, &smem.out[m_sub][n_sub + 8u], TGP_N);
+        simdgroup_store(acc02, &smem.out[m_sub][n_sub + 16u], TGP_N);
+        simdgroup_store(acc03, &smem.out[m_sub][n_sub + 24u], TGP_N);
+        simdgroup_store(acc10, &smem.out[m_sub + 8u][n_sub], TGP_N);
+        simdgroup_store(acc11, &smem.out[m_sub + 8u][n_sub + 8u], TGP_N);
+        simdgroup_store(acc12, &smem.out[m_sub + 8u][n_sub + 16u], TGP_N);
+        simdgroup_store(acc13, &smem.out[m_sub + 8u][n_sub + 24u], TGP_N);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (uint step = 0u; step < 8u; ++step) {
+        uint elem = linear_tid * 8u + step;
+        uint tm = elem >> 6u;
+        uint tn = elem & 63u;
+        uint gm_out = global_m_base + tm;
+        uint gn_out = global_n_base + tn;
+        if (gm_out < params.M && gn_out < params.N) {
+            output_y[gm_out * params.N + gn_out] = f32_to_bf16(smem.out[tm][tn]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id >= 4u) {
+        uint m_local = m_sub - 32u;
+        simdgroup_store(acc00, &smem.out[m_local][n_sub], TGP_N);
+        simdgroup_store(acc01, &smem.out[m_local][n_sub + 8u], TGP_N);
+        simdgroup_store(acc02, &smem.out[m_local][n_sub + 16u], TGP_N);
+        simdgroup_store(acc03, &smem.out[m_local][n_sub + 24u], TGP_N);
+        simdgroup_store(acc10, &smem.out[m_local + 8u][n_sub], TGP_N);
+        simdgroup_store(acc11, &smem.out[m_local + 8u][n_sub + 8u], TGP_N);
+        simdgroup_store(acc12, &smem.out[m_local + 8u][n_sub + 16u], TGP_N);
+        simdgroup_store(acc13, &smem.out[m_local + 8u][n_sub + 24u], TGP_N);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (uint step = 0u; step < 8u; ++step) {
+        uint elem = linear_tid * 8u + step;
+        uint tm = elem >> 6u;
+        uint tn = elem & 63u;
+        uint gm_out = global_m_base + 32u + tm;
+        uint gn_out = global_n_base + tn;
+        if (gm_out < params.M && gn_out < params.N) {
+            output_y[gm_out * params.N + gn_out] = f32_to_bf16(smem.out[tm][tn]);
+        }
+    }
+}
+
+kernel void q8_aligned_batched_simdgroup_qkv_gemm_m32_n64(
+    device const ScaledAlignedQ8Block* qkv_weights       [[buffer(0)]],
+    device const ushort2*              qkv_scales_biases [[buffer(1)]],
+    device const ushort*               input_x           [[buffer(2)]],
+    device ushort*                     q_out             [[buffer(3)]],
+    device ushort*                     k_out             [[buffer(4)]],
+    device ushort*                     v_out             [[buffer(5)]],
+    device const ushort*               qkv_bias          [[buffer(6)]],
+    constant QkvGemmParams&            params            [[buffer(7)]],
+    uint2                              tgp_id            [[threadgroup_position_in_grid]],
+    uint                               simd_id           [[simdgroup_index_in_threadgroup]],
+    uint                               simd_lane         [[thread_index_in_simdgroup]]
+) {
+    constexpr uint TGP_M    = 32u;
+    constexpr uint TGP_N    = 64u;
+    constexpr uint TILE_K   = 64u;
+    constexpr uint STRIDE_K = 68u;
+    constexpr uint STRIDE_N = 68u;
+
+    const uint total_n  = params.q_dim + params.k_dim + params.v_dim;
+    const bool has_bias = get_fc_has_qkv_bias() || (params.has_bias != 0u);
+
+    union SharedQ8Qkv32 {
+        struct {
+            half x[TGP_M][STRIDE_K];
+            half w[TILE_K][STRIDE_N];
+        } kw;
+        float out[TGP_M][TGP_N];
+    };
+    threadgroup SharedQ8Qkv32 smem;
+
+    const uint global_m_base = tgp_id.y * TGP_M;
+    const uint global_n_base = tgp_id.x * TGP_N;
+    const uint linear_tid    = simd_id * 32u + simd_lane;
+
+    const uint m_sub = (simd_id >> 1u) * 16u;
+    const uint n_sub = (simd_id & 1u) * 32u;
+
+    simdgroup_matrix<float, 8, 8> acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint tm_base = linear_tid >> 2u;
+    const uint tk_base = (linear_tid & 3u) * 16u;
+    const uint gm      = global_m_base + tm_base;
+
+    const uint col_n   = linear_tid >> 1u;
+    const uint sub_h   = linear_tid & 1u;
+    const uint gn      = global_n_base + col_n;
+
+    for (uint blk_idx = 0u; blk_idx < params.num_k_blocks; ++blk_idx) {
+        const uint k_base  = blk_idx * TILE_K;
+        const uint gk_base = k_base + tk_base;
+
+        if (gm < params.M && gk_base + 15u < params.K) {
+            uint4 x_raw0 = *reinterpret_cast<device const uint4*>(input_x + gm * params.K + gk_base);
+            uint4 x_raw1 = *reinterpret_cast<device const uint4*>(input_x + gm * params.K + gk_base + 8u);
+            #pragma unroll
+            for (uint w = 0u; w < 4u; ++w) {
+                uint pair0 = (w == 0u) ? x_raw0.x : ((w == 1u) ? x_raw0.y : ((w == 2u) ? x_raw0.z : x_raw0.w));
+                uint pair1 = (w == 0u) ? x_raw1.x : ((w == 1u) ? x_raw1.y : ((w == 2u) ? x_raw1.z : x_raw1.w));
+                smem.kw.x[tm_base][tk_base + w * 2u]          = half(as_type<float>((pair0 & 0xFFFFu) << 16u));
+                smem.kw.x[tm_base][tk_base + w * 2u + 1u]     = half(as_type<float>(pair0 & 0xFFFF0000u));
+                smem.kw.x[tm_base][tk_base + 8u + w * 2u]     = half(as_type<float>((pair1 & 0xFFFFu) << 16u));
+                smem.kw.x[tm_base][tk_base + 8u + w * 2u + 1u] = half(as_type<float>(pair1 & 0xFFFF0000u));
+            }
+        } else {
+            #pragma unroll
+            for (uint i = 0u; i < 16u; ++i) {
+                uint gk = gk_base + i;
+                smem.kw.x[tm_base][tk_base + i] = (gm < params.M && gk < params.K)
+                    ? half(bf16_to_f32(input_x[gm * params.K + gk]))
+                    : 0.0h;
+            }
+        }
+
+        if (gn < total_n) {
+            const uint idx = gn * params.num_k_blocks + blk_idx;
+            device const uint4* w_u4 = reinterpret_cast<device const uint4*>(qkv_weights + idx);
+            uint4 q_vec0 = w_u4[sub_h * 2u];
+            uint4 q_vec1 = w_u4[sub_h * 2u + 1u];
+            ushort2 sb  = qkv_scales_biases[idx];
+            float scale = bf16_to_f32(sb.x);
+            float bias  = bf16_to_f32(sb.y);
+            uint k_base_w = sub_h * 32u;
+            #pragma unroll
+            for (uint w = 0u; w < 4u; ++w) {
+                uint q0 = (w == 0u) ? q_vec0.x : ((w == 1u) ? q_vec0.y : ((w == 2u) ? q_vec0.z : q_vec0.w));
+                uint q1 = (w == 0u) ? q_vec1.x : ((w == 1u) ? q_vec1.y : ((w == 2u) ? q_vec1.z : q_vec1.w));
+                #pragma unroll
+                for (uint b = 0u; b < 4u; ++b) {
+                    smem.kw.w[k_base_w + w * 4u + b][col_n]       = half(fma(float((q0 >> (b * 8u)) & 0xFFu), scale, bias));
+                    smem.kw.w[k_base_w + 16u + w * 4u + b][col_n] = half(fma(float((q1 >> (b * 8u)) & 0xFFu), scale, bias));
+                }
+            }
+        } else {
+            uint k0 = sub_h * 32u;
+            #pragma unroll
+            for (uint i = 0u; i < 32u; ++i) {
+                smem.kw.w[k0 + i][col_n] = 0.0h;
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint k_step = 0u; k_step < 8u; ++k_step) {
+            simdgroup_matrix<half, 8, 8> a0, a1, b0, b1, b2, b3;
+            simdgroup_load(a0, &smem.kw.x[m_sub][k_step * 8u], STRIDE_K);
+            simdgroup_load(a1, &smem.kw.x[m_sub + 8u][k_step * 8u], STRIDE_K);
+            simdgroup_load(b0, &smem.kw.w[k_step * 8u][n_sub], STRIDE_N);
+            simdgroup_load(b1, &smem.kw.w[k_step * 8u][n_sub + 8u], STRIDE_N);
+            simdgroup_load(b2, &smem.kw.w[k_step * 8u][n_sub + 16u], STRIDE_N);
+            simdgroup_load(b3, &smem.kw.w[k_step * 8u][n_sub + 24u], STRIDE_N);
+
+            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+            simdgroup_multiply_accumulate(acc02, a0, b2, acc02);
+            simdgroup_multiply_accumulate(acc03, a0, b3, acc03);
+            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+            simdgroup_multiply_accumulate(acc12, a1, b2, acc12);
+            simdgroup_multiply_accumulate(acc13, a1, b3, acc13);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc00, &smem.out[m_sub][n_sub], TGP_N);
+    simdgroup_store(acc01, &smem.out[m_sub][n_sub + 8u], TGP_N);
+    simdgroup_store(acc02, &smem.out[m_sub][n_sub + 16u], TGP_N);
+    simdgroup_store(acc03, &smem.out[m_sub][n_sub + 24u], TGP_N);
+    simdgroup_store(acc10, &smem.out[m_sub + 8u][n_sub], TGP_N);
+    simdgroup_store(acc11, &smem.out[m_sub + 8u][n_sub + 8u], TGP_N);
+    simdgroup_store(acc12, &smem.out[m_sub + 8u][n_sub + 16u], TGP_N);
+    simdgroup_store(acc13, &smem.out[m_sub + 8u][n_sub + 24u], TGP_N);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (uint step = 0u; step < 16u; ++step) {
+        uint elem = step * 128u + linear_tid;
+        uint tm = elem >> 6u;
+        uint tn = elem & 63u;
+        uint gm_out = global_m_base + tm;
+        uint gn_out = global_n_base + tn;
+        if (gm_out < params.M && gn_out < total_n) {
+            float val = smem.out[tm][tn] + (has_bias ? bf16_to_f32(qkv_bias[gn_out]) : 0.0f);
+            if (gn_out < params.q_dim) {
+                q_out[gm_out * params.q_dim + gn_out] = f32_to_bf16(val);
+            } else if (gn_out < params.q_dim + params.k_dim) {
+                k_out[gm_out * params.k_dim + (gn_out - params.q_dim)] = f32_to_bf16(val);
+            } else {
+                v_out[gm_out * params.v_dim + (gn_out - params.q_dim - params.k_dim)] = f32_to_bf16(val);
+            }
+        }
+    }
+}
+
+kernel void q8_aligned_batched_simdgroup_qkv_gemm_m64_n64(
+    device const ScaledAlignedQ8Block* qkv_weights       [[buffer(0)]],
+    device const ushort2*              qkv_scales_biases [[buffer(1)]],
+    device const ushort*               input_x           [[buffer(2)]],
+    device ushort*                     q_out             [[buffer(3)]],
+    device ushort*                     k_out             [[buffer(4)]],
+    device ushort*                     v_out             [[buffer(5)]],
+    device const ushort*               qkv_bias          [[buffer(6)]],
+    constant QkvGemmParams&            params            [[buffer(7)]],
+    uint2                              tgp_id            [[threadgroup_position_in_grid]],
+    uint                               simd_id           [[simdgroup_index_in_threadgroup]],
+    uint                               simd_lane         [[thread_index_in_simdgroup]]
+) {
+    constexpr uint TGP_M    = 64u;
+    constexpr uint TGP_N    = 64u;
+    constexpr uint TILE_K   = 32u;
+    constexpr uint STRIDE_K = 36u;
+    constexpr uint STRIDE_N = 68u;
+
+    const uint total_n  = params.q_dim + params.k_dim + params.v_dim;
+    const bool has_bias = get_fc_has_qkv_bias() || (params.has_bias != 0u);
+
+    union SharedQ8Qkv64 {
+        struct {
+            half x[TGP_M][STRIDE_K];
+            half w[TILE_K][STRIDE_N];
+        } kw;
+        float out[32][TGP_N];
+    };
+    threadgroup SharedQ8Qkv64 smem;
+
+    const uint global_m_base = tgp_id.y * TGP_M;
+    const uint global_n_base = tgp_id.x * TGP_N;
+    const uint linear_tid    = simd_id * 32u + simd_lane;
+
+    const uint m_sub = (simd_id >> 1u) * 16u;
+    const uint n_sub = (simd_id & 1u) * 32u;
+
+    simdgroup_matrix<float, 8, 8> acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint tm_base = linear_tid >> 2u;
+    const uint tk_base = (linear_tid & 3u) * 8u;
+    const uint gm      = global_m_base + tm_base;
+
+    const uint col_n = linear_tid >> 2u;
+    const uint sub_k = linear_tid & 3u;
+    const uint gn    = global_n_base + col_n;
+
+    for (uint blk_idx = 0u; blk_idx < params.num_k_blocks; ++blk_idx) {
+        const uint k_blk_base = blk_idx * 64u;
+        float scale = 0.0f, bias = 0.0f;
+        device const uint2* w_u2 = nullptr;
+        if (gn < total_n) {
+            const uint idx = gn * params.num_k_blocks + blk_idx;
+            w_u2 = reinterpret_cast<device const uint2*>(qkv_weights + idx);
+            ushort2 sb = qkv_scales_biases[idx];
+            scale = bf16_to_f32(sb.x);
+            bias  = bf16_to_f32(sb.y);
+        }
+
+        #pragma unroll
+        for (uint k_half = 0u; k_half < 2u; ++k_half) {
+            const uint gk_base = k_blk_base + k_half * 32u + tk_base;
+            if (gm < params.M && gk_base + 7u < params.K) {
+                uint4 x_raw = *reinterpret_cast<device const uint4*>(input_x + gm * params.K + gk_base);
+                #pragma unroll
+                for (uint w = 0u; w < 4u; ++w) {
+                    uint pair = (w == 0u) ? x_raw.x : ((w == 1u) ? x_raw.y : ((w == 2u) ? x_raw.z : x_raw.w));
+                    smem.kw.x[tm_base][tk_base + w * 2u]      = half(as_type<float>((pair & 0xFFFFu) << 16u));
+                    smem.kw.x[tm_base][tk_base + w * 2u + 1u] = half(as_type<float>(pair & 0xFFFF0000u));
+                }
+            } else {
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) {
+                    uint gk = gk_base + i;
+                    smem.kw.x[tm_base][tk_base + i] = (gm < params.M && gk < params.K)
+                        ? half(bf16_to_f32(input_x[gm * params.K + gk]))
+                        : 0.0h;
+                }
+            }
+
+            if (gn < total_n) {
+                uint2 q_pair = w_u2[k_half * 4u + sub_k];
+                uint k0 = sub_k * 8u;
+                #pragma unroll
+                for (uint b = 0u; b < 4u; ++b) {
+                    smem.kw.w[k0 + b][col_n]      = half(fma(float((q_pair.x >> (b * 8u)) & 0xFFu), scale, bias));
+                    smem.kw.w[k0 + 4u + b][col_n] = half(fma(float((q_pair.y >> (b * 8u)) & 0xFFu), scale, bias));
+                }
+            } else {
+                uint k0 = sub_k * 8u;
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) {
+                    smem.kw.w[k0 + i][col_n] = 0.0h;
+                }
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint k_step = 0u; k_step < 4u; ++k_step) {
+                simdgroup_matrix<half, 8, 8> a0, a1, b0, b1, b2, b3;
+                simdgroup_load(a0, &smem.kw.x[m_sub][k_step * 8u], STRIDE_K);
+                simdgroup_load(a1, &smem.kw.x[m_sub + 8u][k_step * 8u], STRIDE_K);
+                simdgroup_load(b0, &smem.kw.w[k_step * 8u][n_sub], STRIDE_N);
+                simdgroup_load(b1, &smem.kw.w[k_step * 8u][n_sub + 8u], STRIDE_N);
+                simdgroup_load(b2, &smem.kw.w[k_step * 8u][n_sub + 16u], STRIDE_N);
+                simdgroup_load(b3, &smem.kw.w[k_step * 8u][n_sub + 24u], STRIDE_N);
+
+                simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+                simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+                simdgroup_multiply_accumulate(acc02, a0, b2, acc02);
+                simdgroup_multiply_accumulate(acc03, a0, b3, acc03);
+                simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+                simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+                simdgroup_multiply_accumulate(acc12, a1, b2, acc12);
+                simdgroup_multiply_accumulate(acc13, a1, b3, acc13);
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    #pragma unroll
+    for (uint half_m = 0u; half_m < 2u; ++half_m) {
+        if ((half_m == 0u && simd_id < 4u) || (half_m == 1u && simd_id >= 4u)) {
+            uint m_local = (half_m == 0u) ? m_sub : (m_sub - 32u);
+            simdgroup_store(acc00, &smem.out[m_local][n_sub], TGP_N);
+            simdgroup_store(acc01, &smem.out[m_local][n_sub + 8u], TGP_N);
+            simdgroup_store(acc02, &smem.out[m_local][n_sub + 16u], TGP_N);
+            simdgroup_store(acc03, &smem.out[m_local][n_sub + 24u], TGP_N);
+            simdgroup_store(acc10, &smem.out[m_local + 8u][n_sub], TGP_N);
+            simdgroup_store(acc11, &smem.out[m_local + 8u][n_sub + 8u], TGP_N);
+            simdgroup_store(acc12, &smem.out[m_local + 8u][n_sub + 16u], TGP_N);
+            simdgroup_store(acc13, &smem.out[m_local + 8u][n_sub + 24u], TGP_N);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint step = 0u; step < 8u; ++step) {
+            uint elem = step * 256u + linear_tid;
+            uint tm = elem >> 6u;
+            uint tn = elem & 63u;
+            uint gm_out = global_m_base + half_m * 32u + tm;
+            uint gn_out = global_n_base + tn;
+            if (gm_out < params.M && gn_out < total_n) {
+                float val = smem.out[tm][tn] + (has_bias ? bf16_to_f32(qkv_bias[gn_out]) : 0.0f);
+                if (gn_out < params.q_dim) {
+                    q_out[gm_out * params.q_dim + gn_out] = f32_to_bf16(val);
+                } else if (gn_out < params.q_dim + params.k_dim) {
+                    k_out[gm_out * params.k_dim + (gn_out - params.q_dim)] = f32_to_bf16(val);
+                } else {
+                    v_out[gm_out * params.v_dim + (gn_out - params.q_dim - params.k_dim)] = f32_to_bf16(val);
+                }
+            }
+        }
+        if (half_m == 0u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }

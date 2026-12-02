@@ -485,6 +485,7 @@ impl GgufArchive {
             tie_word_embeddings,
             final_norm: rms,
             final_logit_softcap: None,
+            attn_output_gate: None,
             phase_policy: PhaseRoutingPolicy::default(),
             layers,
         })

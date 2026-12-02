@@ -239,6 +239,13 @@ pub struct AttentionExecutionPlan {
     pub gqa_group_size: u32, // num_q_heads / num_kv_heads
 }
 
+/// Per-head attention output gate activation applied before output projection (Spark 2.5 / 2.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttentionOutputGateMode {
+    Sigmoid,
+    SiLU,
+}
+
 /// Top-level Data-Driven Architecture Descriptor consumed by the core runtime.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelArchDescriptor {
@@ -251,6 +258,8 @@ pub struct ModelArchDescriptor {
     pub tie_word_embeddings: bool,
     pub final_norm: NormVariant,
     pub final_logit_softcap: Option<f32>,
+    #[serde(default)]
+    pub attn_output_gate: Option<AttentionOutputGateMode>,
     pub phase_policy: PhaseRoutingPolicy,
     pub layers: Vec<LayerDescriptor>,
 }
@@ -316,6 +325,7 @@ impl ModelArchDescriptor {
     ) -> Result<(), DescriptorError> {
         archive
             .get_tensor("model.embed_tokens.weight")
+            .or_else(|_| archive.get_tensor("model.embedding.weight"))
             .map_err(|e| DescriptorError::WeightValidation {
                 layer_idx: 0,
                 tensor_name: "model.embed_tokens.weight".into(),
@@ -458,6 +468,7 @@ impl ModelArchDescriptor {
             tie_word_embeddings: false,
             final_norm: rms,
             final_logit_softcap: None,
+            attn_output_gate: None,
             phase_policy: PhaseRoutingPolicy::default(),
             layers,
         }
@@ -510,6 +521,7 @@ impl ModelArchDescriptor {
             tie_word_embeddings: true,
             final_norm: rms,
             final_logit_softcap: None,
+            attn_output_gate: None,
             phase_policy: PhaseRoutingPolicy::default(),
             layers,
         }
@@ -561,6 +573,7 @@ impl ModelArchDescriptor {
             tie_word_embeddings: false,
             final_norm: rms,
             final_logit_softcap: None,
+            attn_output_gate: None,
             phase_policy: PhaseRoutingPolicy::default(),
             layers,
         }
@@ -619,6 +632,7 @@ impl ModelArchDescriptor {
             tie_word_embeddings: true,
             final_norm: rms,
             final_logit_softcap: Some(30.0),
+            attn_output_gate: None,
             phase_policy: PhaseRoutingPolicy::default(),
             layers,
         }
@@ -670,6 +684,78 @@ impl ModelArchDescriptor {
             tie_word_embeddings: false,
             final_norm: rms,
             final_logit_softcap: None,
+            attn_output_gate: None,
+            phase_policy: PhaseRoutingPolicy::default(),
+            layers,
+        }
+    }
+
+    /// Declarative profile for `Spark-X2.6-4B` / `Spark-X2.5-4B` (36 layers, 3:1 sliding/full RoPE, head_dim 256, sigmoid head gate, GeGLU).
+    pub fn spark_x2_6_4b() -> Self {
+        let rms = NormVariant::RmsNorm {
+            eps: 1e-6,
+            zero_centered_unit_offset: false,
+        };
+        let layers = (0..36)
+            .map(|idx| {
+                let is_full = (idx + 1) % 4 == 0;
+                let (pos_encoding, mask_variant) = if is_full {
+                    (
+                        PositionalEncoding::RoPE {
+                            theta: 5_000_000.0,
+                            rotary_dim: 64,
+                            interleaved: false,
+                            scaling_factor: 1.0,
+                        },
+                        AttentionMaskVariant::Causal,
+                    )
+                } else {
+                    (
+                        PositionalEncoding::RoPE {
+                            theta: 10_000.0,
+                            rotary_dim: 256,
+                            interleaved: false,
+                            scaling_factor: 1.0,
+                        },
+                        AttentionMaskVariant::SlidingWindowCausal { window_size: 512 },
+                    )
+                };
+                LayerDescriptor {
+                    layer_idx: idx,
+                    attn_norm: rms,
+                    seq_mixer: SequenceMixerDescriptor::GroupedQueryAttention {
+                        num_q_heads: 16,
+                        num_kv_heads: 4,
+                        head_dim: 256,
+                        pos_encoding,
+                        mask_variant,
+                        qk_norm: None,
+                        qkv_bias: false,
+                        attn_logit_softcap: None,
+                        split_k_decode_threshold: 32_768,
+                    },
+                    post_attn_norm: None,
+                    ffn_norm: rms,
+                    channel_mixer: ChannelMixerDescriptor::DenseMlp {
+                        intermediate_size: 10_240,
+                        activation: ActivationVariant::GeGLU,
+                        use_bias: false,
+                    },
+                    post_ffn_norm: None,
+                }
+            })
+            .collect();
+        Self {
+            family: "spark2_5".into(),
+            model_name: "Spark-X2.6-4B".into(),
+            vocab_size: 131_072,
+            hidden_size: 2560,
+            max_position_embeddings: 1_048_576,
+            weight_dtype: DType::Q4Group64,
+            tie_word_embeddings: true,
+            final_norm: rms,
+            final_logit_softcap: None,
+            attn_output_gate: Some(AttentionOutputGateMode::Sigmoid),
             phase_policy: PhaseRoutingPolicy::default(),
             layers,
         }

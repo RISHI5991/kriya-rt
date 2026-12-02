@@ -41,6 +41,7 @@ impl DType {
             "BF16" => Ok(DType::BF16),
             "F8_E4M3" => Ok(DType::FP8E4M3),
             "Q4_G64" => Ok(DType::Q4Group64),
+            "Q8_G64" => Ok(DType::Q8Group64),
             "Q2_G128" => Ok(DType::Q2Group128),
             "Q3_G64" => Ok(DType::Q3Group64),
             "U32" => Ok(DType::U32),
@@ -280,6 +281,50 @@ impl ShardedCheckpointLoader {
     ) -> Result<(Vec<ScaledAlignedQ4Block>, Vec<BlockQ4ScaleBias>), TensorError> {
         let blocks = self.pack_mlx_affine_q4_group64(prefix)?;
         Ok(BlockQ4Group64::split_slice(&blocks))
+    }
+
+    /// Packs MLX / OptiQ 8-bit affine triplets (`<prefix>.weight`, `<prefix>.scales`, `<prefix>.biases`)
+    /// into separate 16-byte aligned 64B weight blocks and 4B `bf16` `(scale, bias)` headers.
+    /// Returns the borrowed raw weight bytes slice alongside packed scale/bias structs so aligned
+    /// `.weight` slices can bind zero-copy without duplicating 8-bit buffers in RAM.
+    pub fn pack_mlx_affine_q8_split(
+        &self,
+        prefix: &str,
+    ) -> Result<(&[u8], Vec<BlockQ4ScaleBias>), TensorError> {
+        let s_name = format!("{prefix}.scales");
+        let s_view = self.get_tensor(&s_name)?;
+        let s_is_f16 = s_view.descriptor.dtype == DType::F16;
+        let s_bytes = s_view.data;
+
+        let b_name = format!("{prefix}.biases");
+        let b_view = self.get_tensor(&b_name)?;
+        let b_is_f16 = b_view.descriptor.dtype == DType::F16;
+        let b_bytes = b_view.data;
+
+        let w_bytes = self.get_tensor_bytes(&format!("{prefix}.weight"))?;
+        if w_bytes.len() % 64 != 0 {
+            return Err(TensorError::InvalidMetadata(format!(
+                "Weight tensor '{prefix}.weight' byte length {} is not a multiple of 64 for Q8",
+                w_bytes.len()
+            )));
+        }
+
+        let num_blocks = w_bytes.len() / 64;
+        if s_bytes.len() != num_blocks * 2 || b_bytes.len() != num_blocks * 2 {
+            return Err(TensorError::ShapeMismatch {
+                expected: num_blocks * 2,
+                actual: s_bytes.len(),
+            });
+        }
+
+        let scale_bias = (0..num_blocks)
+            .map(|i| BlockQ4ScaleBias {
+                scale_bf16: parse_half_endian(&s_bytes[i * 2..i * 2 + 2], s_is_f16),
+                bias_bf16: parse_half_endian(&b_bytes[i * 2..i * 2 + 2], b_is_f16),
+            })
+            .collect();
+
+        Ok((w_bytes, scale_bias))
     }
 
     /// Asynchronously prefetches all tensors belonging to a specific transformer layer from SSD (`MADV_WILLNEED`).
