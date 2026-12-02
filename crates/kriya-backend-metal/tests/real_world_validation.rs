@@ -487,6 +487,10 @@ fn test_bsr_paged_gqa_real_dimensions() {
             max_query_tokens: 1,
             sm_scale,
             logit_softcap: 0.0,
+            sliding_window: 0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         };
         enc.set_buffer(0, Some(&q_buf), 0);
         enc.set_buffer(1, Some(&kv_k), 0);
@@ -565,6 +569,7 @@ fn test_eagle_tree_verification_end_to_end() {
                 zero_centered_unit_offset: false,
             },
             final_logit_softcap: None,
+            attn_output_gate: None,
             phase_policy: PhaseRoutingPolicy::default(),
             layers: vec![LayerDescriptor {
                 layer_idx: 0,
@@ -737,6 +742,7 @@ fn test_prefill_batch_matches_token_by_token() {
             zero_centered_unit_offset: false,
         },
         final_logit_softcap: None,
+        attn_output_gate: None,
         phase_policy: PhaseRoutingPolicy::default(),
         layers: vec![LayerDescriptor {
             layer_idx: 0,
@@ -873,6 +879,7 @@ fn test_batched_speculative_per_request_hidden_features() {
             zero_centered_unit_offset: false,
         },
         final_logit_softcap: None,
+        attn_output_gate: None,
         phase_policy: PhaseRoutingPolicy::default(),
         layers: vec![LayerDescriptor {
             layer_idx: 0,
@@ -983,6 +990,7 @@ fn test_concurrent_multi_request_batching_isolation_and_cancellation() {
             zero_centered_unit_offset: false,
         },
         final_logit_softcap: None,
+        attn_output_gate: None,
         phase_policy: PhaseRoutingPolicy::default(),
         layers: vec![LayerDescriptor {
             layer_idx: 0,

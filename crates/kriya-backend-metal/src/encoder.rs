@@ -9,8 +9,8 @@
 
 use bytemuck::{Pod, Zeroable};
 use kriya_core::descriptor::{
-    ActivationVariant, ChannelMixerDescriptor, ModelArchDescriptor, NormVariant,
-    PositionalEncoding, SequenceMixerDescriptor,
+    ActivationVariant, AttentionMaskVariant, AttentionOutputGateMode, ChannelMixerDescriptor,
+    ModelArchDescriptor, NormVariant, PositionalEncoding, SequenceMixerDescriptor,
 };
 use kriya_core::safetensors_loader::ShardedCheckpointLoader;
 use kriya_core::tensor::{BlockQ4Group64, DType, TensorError};
@@ -180,6 +180,26 @@ pub struct BsrGqaParams {
     pub max_query_tokens: u32,
     pub sm_scale: f32,
     pub logit_softcap: f32,
+    pub sliding_window: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct HeadwiseAttnGateParams {
+    pub num_tokens: u32,
+    pub num_q_heads: u32,
+    pub head_dim: u32,
+    pub gate_mode: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum QuantizedWeightFormat {
+    #[default]
+    Q4G64,
+    Q8G64,
 }
 
 #[repr(C)]
@@ -265,12 +285,17 @@ pub struct LayerGpuBuffers {
     pub v_proj: Buffer,
     pub qkv_proj: Buffer,
     pub qkv_scales: Option<Buffer>,
+    pub qkv_format: QuantizedWeightFormat,
     pub q_bias: Buffer,
     pub k_bias: Buffer,
     pub v_bias: Buffer,
     pub qkv_bias: Buffer,
+    pub g_proj: Option<Buffer>,
+    pub g_proj_scales: Option<Buffer>,
+    pub g_proj_format: QuantizedWeightFormat,
     pub o_proj: Buffer,
     pub o_proj_scales: Option<Buffer>,
+    pub o_proj_format: QuantizedWeightFormat,
     pub q_norm: Buffer,
     pub k_norm: Buffer,
     pub post_attn_norm: Option<Buffer>,
@@ -278,21 +303,27 @@ pub struct LayerGpuBuffers {
     pub post_ffn_norm: Option<Buffer>,
     pub gate_proj: Buffer,
     pub gate_proj_scales: Option<Buffer>,
+    pub gate_proj_format: QuantizedWeightFormat,
     pub up_proj: Buffer,
     pub up_proj_scales: Option<Buffer>,
+    pub up_proj_format: QuantizedWeightFormat,
     pub down_proj: Buffer,
     pub down_proj_scales: Option<Buffer>,
+    pub down_proj_format: QuantizedWeightFormat,
     pub moe_router_gate: Buffer,
 }
 
 /// Complete Model GPU Weight Table in Apple Silicon Unified Memory.
 pub struct ModelGpuWeights {
     pub embed_tokens: Buffer,
+    pub embed_scales: Option<Buffer>,
+    pub embed_format: QuantizedWeightFormat,
     pub layers: Vec<LayerGpuBuffers>,
     pub final_norm: Buffer,
     pub lm_head: Buffer,
     pub lm_head_aligned: Option<Buffer>,
     pub lm_head_scales: Option<Buffer>,
+    pub lm_head_format: QuantizedWeightFormat,
     pub _loader: Option<Arc<ShardedCheckpointLoader>>,
     pub streamer: Option<Arc<std::sync::Mutex<crate::layer_streamer::DoubleBufferedLayerStreamer>>>,
 }
@@ -353,115 +384,152 @@ impl ModelGpuWeights {
         expected_shape: &[usize],
     ) -> Result<(), MetalError> {
         let weight_name = format!("{prefix}.weight");
-        // Path A: Unified Q4Group64 tensor from kriya_convert
-        if let Ok(view) = loader.get_tensor(&weight_name) {
-            if view.descriptor.dtype == DType::Q4Group64 {
-                if view.descriptor.shape == expected_shape {
+        // Check `.weight` or bare prefix for MLX Q4 / MLX Q8 affine triplets or unified Q4Group64 / Q8Group64
+        for candidate in [&weight_name[..], prefix] {
+            if let Ok(view) = loader.get_tensor(candidate) {
+                if matches!(view.descriptor.dtype, DType::Q4Group64 | DType::Q8Group64) {
+                    if view.descriptor.shape == expected_shape {
+                        return Ok(());
+                    } else {
+                        return Err(MetalError::UnsupportedProductionConfiguration(format!(
+                            "tensor '{candidate}' shape {:?} does not match expected {:?}",
+                            view.descriptor.shape, expected_shape
+                        )));
+                    }
+                }
+                let s_name = format!("{prefix}.scales");
+                let b_name = format!("{prefix}.biases");
+                if loader.get_tensor(&s_name).is_ok() && loader.get_tensor(&b_name).is_ok() {
+                    let rows = expected_shape[0];
+                    let cols = expected_shape[1];
+                    let num_blocks = rows * cols.div_ceil(64);
+                    let w_bytes = view.data.len();
+                    let is_q8 = w_bytes == num_blocks * 64;
+                    let is_q4 = w_bytes == num_blocks * 32;
+                    if !is_q4 && !is_q8 {
+                        return Err(MetalError::UnsupportedProductionConfiguration(format!(
+                            "MLX weight tensor '{candidate}' byte length {} does not match expected {} (Q4) or {} (Q8)",
+                            w_bytes,
+                            num_blocks * 32,
+                            num_blocks * 64
+                        )));
+                    }
+                    let s_view = loader.get_tensor(&s_name)?;
+                    if !matches!(
+                        s_view.descriptor.dtype,
+                        DType::BF16 | DType::F16 | DType::F32
+                    ) {
+                        return Err(MetalError::UnsupportedProductionConfiguration(format!(
+                            "MLX scales tensor '{s_name}' has invalid dtype {:?}; expected float",
+                            s_view.descriptor.dtype
+                        )));
+                    }
+                    let b_view = loader.get_tensor(&b_name)?;
+                    if !matches!(
+                        b_view.descriptor.dtype,
+                        DType::BF16 | DType::F16 | DType::F32
+                    ) {
+                        return Err(MetalError::UnsupportedProductionConfiguration(format!(
+                            "MLX biases tensor '{b_name}' has invalid dtype {:?}; expected float",
+                            b_view.descriptor.dtype
+                        )));
+                    }
+                    if is_q8 {
+                        loader.pack_mlx_affine_q8_split(prefix).map_err(|err| {
+                            MetalError::UnsupportedProductionConfiguration(format!(
+                                "MLX Q8 triplet loading failed for '{prefix}': {err}"
+                            ))
+                        })?;
+                    } else {
+                        loader.pack_mlx_affine_q4_group64(prefix).map_err(|err| {
+                            MetalError::UnsupportedProductionConfiguration(format!(
+                                "MLX Q4 triplet repacking failed for '{prefix}': {err}"
+                            ))
+                        })?;
+                    }
                     return Ok(());
-                } else {
-                    return Err(MetalError::UnsupportedProductionConfiguration(format!(
-                        "tensor '{weight_name}' shape {:?} does not match expected {:?}",
-                        view.descriptor.shape, expected_shape
-                    )));
                 }
-            }
-            // Path B: Native MLX 3-tensor triplet (.weight with .scales and .biases)
-            let s_name = format!("{prefix}.scales");
-            let b_name = format!("{prefix}.biases");
-            if loader.get_tensor(&s_name).is_ok() && loader.get_tensor(&b_name).is_ok() {
-                let rows = expected_shape[0];
-                let cols = expected_shape[1];
-                let num_blocks = rows * cols.div_ceil(64);
-                let w_bytes = view.data.len();
-                if w_bytes != num_blocks * 32 {
-                    return Err(MetalError::UnsupportedProductionConfiguration(format!(
-                        "MLX weight tensor '{weight_name}' byte length {} does not match expected {}",
-                        w_bytes,
-                        num_blocks * 32
-                    )));
-                }
-                let s_view = loader.get_tensor(&s_name)?;
-                if !matches!(
-                    s_view.descriptor.dtype,
-                    DType::BF16 | DType::F16 | DType::F32
-                ) {
-                    return Err(MetalError::UnsupportedProductionConfiguration(format!(
-                        "MLX scales tensor '{s_name}' has invalid dtype {:?}; expected float",
-                        s_view.descriptor.dtype
-                    )));
-                }
-                let b_view = loader.get_tensor(&b_name)?;
-                if !matches!(
-                    b_view.descriptor.dtype,
-                    DType::BF16 | DType::F16 | DType::F32
-                ) {
-                    return Err(MetalError::UnsupportedProductionConfiguration(format!(
-                        "MLX biases tensor '{b_name}' has invalid dtype {:?}; expected float",
-                        b_view.descriptor.dtype
-                    )));
-                }
-                // Dry-run repacking to verify it actually succeeds
-                loader.pack_mlx_affine_q4_group64(prefix).map_err(|err| {
-                    MetalError::UnsupportedProductionConfiguration(format!(
-                        "MLX Q4 triplet repacking failed for '{prefix}': {err}"
-                    ))
-                })?;
-                return Ok(());
-            }
-        }
-
-        // Check bare prefix (some archives omit the .weight suffix)
-        if let Ok(view) = loader.get_tensor(prefix) {
-            if view.descriptor.dtype == DType::Q4Group64 && view.descriptor.shape == expected_shape
-            {
-                return Ok(());
-            }
-            let s_name = format!("{prefix}.scales");
-            let b_name = format!("{prefix}.biases");
-            if loader.get_tensor(&s_name).is_ok() && loader.get_tensor(&b_name).is_ok() {
-                let rows = expected_shape[0];
-                let cols = expected_shape[1];
-                let num_blocks = rows * cols.div_ceil(64);
-                let w_bytes = view.data.len();
-                if w_bytes != num_blocks * 32 {
-                    return Err(MetalError::UnsupportedProductionConfiguration(format!(
-                        "MLX weight tensor '{prefix}' byte length {} does not match expected {}",
-                        w_bytes,
-                        num_blocks * 32
-                    )));
-                }
-                let s_view = loader.get_tensor(&s_name)?;
-                if !matches!(
-                    s_view.descriptor.dtype,
-                    DType::BF16 | DType::F16 | DType::F32
-                ) {
-                    return Err(MetalError::UnsupportedProductionConfiguration(format!(
-                        "MLX scales tensor '{s_name}' has invalid dtype {:?}; expected float",
-                        s_view.descriptor.dtype
-                    )));
-                }
-                let b_view = loader.get_tensor(&b_name)?;
-                if !matches!(
-                    b_view.descriptor.dtype,
-                    DType::BF16 | DType::F16 | DType::F32
-                ) {
-                    return Err(MetalError::UnsupportedProductionConfiguration(format!(
-                        "MLX biases tensor '{b_name}' has invalid dtype {:?}; expected float",
-                        b_view.descriptor.dtype
-                    )));
-                }
-                loader.pack_mlx_affine_q4_group64(prefix).map_err(|err| {
-                    MetalError::UnsupportedProductionConfiguration(format!(
-                        "MLX Q4 triplet repacking failed for '{prefix}': {err}"
-                    ))
-                })?;
-                return Ok(());
             }
         }
 
         Err(MetalError::UnsupportedProductionConfiguration(format!(
-            "checkpoint is missing expected weight '{prefix}'. KriyaRT supports dense decoder architectures with standard separated Q/K/V and Gate/Up/Down projections (e.g. Qwen 2.5, Llama 3, Gemma 2, Mistral). Models with fused projections (e.g. Spark X fused q_k_v_proj) or custom non-uniform quantization (OptiQ) require dedicated projection mapping."
+            "checkpoint is missing expected weight '{prefix}'."
         )))
+    }
+
+    fn has_tensor_prefix(loader: &ShardedCheckpointLoader, prefix: &str) -> bool {
+        loader.get_tensor(&format!("{prefix}.weight")).is_ok() || loader.get_tensor(prefix).is_ok()
+    }
+
+    fn bind_q8_split_if_present(
+        loader: &ShardedCheckpointLoader,
+        device: &Device,
+        prefix: &str,
+        expected_shape: Option<&[usize]>,
+    ) -> Result<Option<(Buffer, Buffer)>, MetalError> {
+        let shared = MTLResourceOptions::StorageModeShared;
+        let w_view = match loader
+            .get_tensor(&format!("{prefix}.weight"))
+            .or_else(|_| loader.get_tensor(prefix))
+        {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+        let Ok(s_view) = loader.get_tensor(&format!("{prefix}.scales")) else {
+            return Ok(None);
+        };
+        if loader.get_tensor(&format!("{prefix}.biases")).is_err() {
+            return Ok(None);
+        }
+        let scale_elem_bytes = match s_view.descriptor.dtype {
+            DType::BF16 | DType::F16 => 2usize,
+            DType::F32 => 4usize,
+            _ => 2usize,
+        };
+        let num_blocks = s_view.data.len() / scale_elem_bytes;
+        if num_blocks == 0 || w_view.data.len() != num_blocks * 64 {
+            return Ok(None);
+        }
+        if let Some(shape) = expected_shape {
+            let expected_blocks = shape[0] * shape[1].div_ceil(64);
+            if num_blocks != expected_blocks {
+                return Err(MetalError::UnsupportedProductionConfiguration(format!(
+                    "Q8 block count {num_blocks} does not match expected {expected_blocks} for '{prefix}'"
+                )));
+            }
+        }
+        let (qs_bytes, sb_vec) = loader.pack_mlx_affine_q8_split(prefix).map_err(|err| {
+            MetalError::UnsupportedProductionConfiguration(format!(
+                "MLX Q8 triplet loading failed for '{prefix}': {err}"
+            ))
+        })?;
+        let w_buf = Self::bind_buffer_zero_copy_or_copy(device, qs_bytes, shared);
+        let sb_bytes: &[u8] = bytemuck::cast_slice(&sb_vec);
+        let sb_buf = device.new_buffer_with_data(
+            sb_bytes.as_ptr() as *const _,
+            sb_bytes.len() as u64,
+            shared,
+        );
+        Ok(Some((w_buf, sb_buf)))
+    }
+
+    fn bind_quantized_split_buffer(
+        loader: &ShardedCheckpointLoader,
+        device: &Device,
+        prefix: &str,
+        expected_shape: Option<&[usize]>,
+    ) -> Result<Option<(Buffer, Option<Buffer>, QuantizedWeightFormat)>, MetalError> {
+        let shared = MTLResourceOptions::StorageModeShared;
+        if let Some((w_buf, sb_buf)) =
+            Self::bind_q8_split_if_present(loader, device, prefix, expected_shape)?
+        {
+            return Ok(Some((w_buf, Some(sb_buf), QuantizedWeightFormat::Q8G64)));
+        }
+        let Some(raw_q4) = Self::bind_q4_buffer(loader, device, prefix, expected_shape)? else {
+            return Ok(None);
+        };
+        let (aligned, scales) = Self::split_q4_in_place(device, raw_q4, shared);
+        Ok(Some((aligned, scales, QuantizedWeightFormat::Q4G64)))
     }
 
     /// Performs fail-closed validation required before an archive is
@@ -503,11 +571,14 @@ impl ModelGpuWeights {
 
         let loader = ShardedCheckpointLoader::open_directory(checkpoint_dir)?;
         let h = desc.hidden_size as usize;
-        Self::require_q4_weight(
-            &loader,
-            "model.embed_tokens",
-            &[desc.vocab_size as usize, h],
-        )?;
+        let embed_prefix = if loader.get_tensor("model.embed_tokens.weight").is_ok()
+            || loader.get_tensor("model.embed_tokens").is_ok()
+        {
+            "model.embed_tokens"
+        } else {
+            "model.embedding"
+        };
+        Self::require_q4_weight(&loader, embed_prefix, &[desc.vocab_size as usize, h])?;
         Self::require_norm_tensor(&loader, "model.norm.weight", h)?;
         if !desc.tie_word_embeddings {
             Self::require_q4_weight(&loader, "lm_head", &[desc.vocab_size as usize, h])?;
@@ -539,7 +610,7 @@ impl ModelGpuWeights {
                     )?;
                 }
             } else {
-                // Standard LLaMA / Qwen / Mistral architecture
+                // Standard LLaMA / Qwen / Mistral / Spark architecture
                 Self::require_norm_tensor(
                     &loader,
                     &format!("{p}.post_attention_layernorm.weight"),
@@ -560,14 +631,41 @@ impl ModelGpuWeights {
             };
             let q_dim = (num_q_heads * head_dim) as usize;
             let kv_dim = (num_kv_heads * head_dim) as usize;
-            for (suffix, shape) in [
-                ("q_proj", vec![q_dim, h]),
-                ("k_proj", vec![kv_dim, h]),
-                ("v_proj", vec![kv_dim, h]),
-                ("o_proj", vec![h, q_dim]),
-            ] {
-                Self::require_q4_weight(&loader, &format!("{p}.self_attn.{suffix}"), &shape)?;
+            let fused_qkv_prefix = format!("{p}.self_attn.q_k_v_proj");
+            if loader
+                .get_tensor(&format!("{fused_qkv_prefix}.weight"))
+                .is_ok()
+                || loader.get_tensor(&fused_qkv_prefix).is_ok()
+            {
+                Self::require_q4_weight(&loader, &fused_qkv_prefix, &[q_dim + 2 * kv_dim, h])?;
+            } else {
+                for (suffix, shape) in [
+                    ("q_proj", vec![q_dim, h]),
+                    ("k_proj", vec![kv_dim, h]),
+                    ("v_proj", vec![kv_dim, h]),
+                ] {
+                    Self::require_q4_weight(&loader, &format!("{p}.self_attn.{suffix}"), &shape)?;
+                }
             }
+            if desc.attn_output_gate.is_some() {
+                Self::require_q4_weight(
+                    &loader,
+                    &format!("{p}.self_attn.g_proj"),
+                    &[num_q_heads as usize, h],
+                )?;
+            }
+            let out_prefix = if loader
+                .get_tensor(&format!("{p}.self_attn.out_proj.weight"))
+                .is_ok()
+                || loader
+                    .get_tensor(&format!("{p}.self_attn.out_proj"))
+                    .is_ok()
+            {
+                format!("{p}.self_attn.out_proj")
+            } else {
+                format!("{p}.self_attn.o_proj")
+            };
+            Self::require_q4_weight(&loader, &out_prefix, &[h, q_dim])?;
             if qkv_bias {
                 for (suffix, shape) in [("q_proj", q_dim), ("k_proj", kv_dim), ("v_proj", kv_dim)] {
                     Self::require_norm_tensor(
@@ -818,15 +916,9 @@ impl ModelGpuWeights {
         Self::validate_production_checkpoint(desc, checkpoint_dir.as_ref())?;
 
         let loader = Arc::new(ShardedCheckpointLoader::open_directory(checkpoint_dir)?);
-        let _shared = MTLResourceOptions::StorageModeShared;
+        let shared = MTLResourceOptions::StorageModeShared;
         let h = desc.hidden_size as usize;
         let vocab = desc.vocab_size as usize;
-
-        let bind_q4 = |prefix: &str, expected_shape: &[usize]| -> Result<Buffer, MetalError> {
-            Self::bind_q4_buffer(&loader, device, prefix, Some(expected_shape))?.ok_or_else(|| {
-                MetalError::UnsupportedProductionConfiguration(format!("Missing tensor {prefix}"))
-            })
-        };
 
         let bind_bf16 = |name: &str, expected_len: usize| -> Result<Buffer, MetalError> {
             Self::bind_bf16_buffer(&loader, device, name, Some(expected_len))?.ok_or_else(|| {
@@ -834,18 +926,49 @@ impl ModelGpuWeights {
             })
         };
 
-        let embed_tokens = bind_q4("model.embed_tokens", &[vocab, h])?;
-        let final_norm = bind_bf16("model.norm.weight", h)?;
-        let lm_head = if desc.tie_word_embeddings {
-            embed_tokens.clone()
+        let embed_prefix = if Self::has_tensor_prefix(&loader, "model.embed_tokens") {
+            "model.embed_tokens"
         } else {
-            bind_q4("lm_head", &[vocab, h])?
+            "model.embedding"
         };
-        let (lm_head_aligned, lm_head_scales) =
-            match Self::split_q4_buffer(device, &lm_head, _shared) {
-                Some((a, s)) => (Some(a), Some(s)),
-                None => (None, None),
-            };
+        let (embed_tokens, embed_scales, embed_format) = if let Some((w_buf, sb_buf)) =
+            Self::bind_q8_split_if_present(&loader, device, embed_prefix, Some(&[vocab, h]))?
+        {
+            (w_buf, Some(sb_buf), QuantizedWeightFormat::Q8G64)
+        } else {
+            let q4 = Self::bind_q4_buffer(&loader, device, embed_prefix, Some(&[vocab, h]))?
+                .ok_or_else(|| {
+                    MetalError::UnsupportedProductionConfiguration(format!(
+                        "Missing tensor {embed_prefix}"
+                    ))
+                })?;
+            (q4, None, QuantizedWeightFormat::Q4G64)
+        };
+        let final_norm = bind_bf16("model.norm.weight", h)?;
+        let (lm_head, lm_head_aligned, lm_head_scales, lm_head_format) = if desc.tie_word_embeddings
+        {
+            if embed_format == QuantizedWeightFormat::Q8G64 {
+                (
+                    embed_tokens.clone(),
+                    Some(embed_tokens.clone()),
+                    embed_scales.clone(),
+                    QuantizedWeightFormat::Q8G64,
+                )
+            } else {
+                let (a, s) = match Self::split_q4_buffer(device, &embed_tokens, shared) {
+                    Some((a, s)) => (Some(a), Some(s)),
+                    None => (None, None),
+                };
+                (embed_tokens.clone(), a, s, QuantizedWeightFormat::Q4G64)
+            }
+        } else {
+            let (w, s, fmt) =
+                Self::bind_quantized_split_buffer(&loader, device, "lm_head", Some(&[vocab, h]))?
+                    .ok_or_else(|| {
+                    MetalError::UnsupportedProductionConfiguration("Missing tensor lm_head".into())
+                })?;
+            (w.clone(), Some(w), s, fmt)
+        };
 
         let mut layers = Vec::with_capacity(desc.layers.len());
         for idx in 0..desc.layers.len() {
@@ -856,11 +979,14 @@ impl ModelGpuWeights {
 
         Ok(ModelGpuWeights {
             embed_tokens,
+            embed_scales,
+            embed_format,
             layers,
             final_norm,
             lm_head,
             lm_head_aligned,
             lm_head_scales,
+            lm_head_format,
             _loader: Some(loader),
             streamer: None,
         })
@@ -876,14 +1002,9 @@ impl ModelGpuWeights {
         Self::validate_production_checkpoint(desc, checkpoint_dir.as_ref())?;
 
         let loader = Arc::new(ShardedCheckpointLoader::open_directory(checkpoint_dir)?);
+        let shared = MTLResourceOptions::StorageModeShared;
         let h = desc.hidden_size as usize;
         let vocab = desc.vocab_size as usize;
-
-        let bind_q4 = |prefix: &str, expected_shape: &[usize]| -> Result<Buffer, MetalError> {
-            Self::bind_q4_buffer(&loader, device, prefix, Some(expected_shape))?.ok_or_else(|| {
-                MetalError::UnsupportedProductionConfiguration(format!("Missing tensor {prefix}"))
-            })
-        };
 
         let bind_bf16 = |name: &str, expected_len: usize| -> Result<Buffer, MetalError> {
             Self::bind_bf16_buffer(&loader, device, name, Some(expected_len))?.ok_or_else(|| {
@@ -891,18 +1012,49 @@ impl ModelGpuWeights {
             })
         };
 
-        let embed_tokens = bind_q4("model.embed_tokens", &[vocab, h])?;
-        let final_norm = bind_bf16("model.norm.weight", h)?;
-        let lm_head = if desc.tie_word_embeddings {
-            embed_tokens.clone()
+        let embed_prefix = if Self::has_tensor_prefix(&loader, "model.embed_tokens") {
+            "model.embed_tokens"
         } else {
-            bind_q4("lm_head", &[vocab, h])?
+            "model.embedding"
         };
-        let (lm_head_aligned, lm_head_scales) =
-            match Self::split_q4_buffer(device, &lm_head, MTLResourceOptions::StorageModeShared) {
-                Some((a, s)) => (Some(a), Some(s)),
-                None => (None, None),
-            };
+        let (embed_tokens, embed_scales, embed_format) = if let Some((w_buf, sb_buf)) =
+            Self::bind_q8_split_if_present(&loader, device, embed_prefix, Some(&[vocab, h]))?
+        {
+            (w_buf, Some(sb_buf), QuantizedWeightFormat::Q8G64)
+        } else {
+            let q4 = Self::bind_q4_buffer(&loader, device, embed_prefix, Some(&[vocab, h]))?
+                .ok_or_else(|| {
+                    MetalError::UnsupportedProductionConfiguration(format!(
+                        "Missing tensor {embed_prefix}"
+                    ))
+                })?;
+            (q4, None, QuantizedWeightFormat::Q4G64)
+        };
+        let final_norm = bind_bf16("model.norm.weight", h)?;
+        let (lm_head, lm_head_aligned, lm_head_scales, lm_head_format) = if desc.tie_word_embeddings
+        {
+            if embed_format == QuantizedWeightFormat::Q8G64 {
+                (
+                    embed_tokens.clone(),
+                    Some(embed_tokens.clone()),
+                    embed_scales.clone(),
+                    QuantizedWeightFormat::Q8G64,
+                )
+            } else {
+                let (a, s) = match Self::split_q4_buffer(device, &embed_tokens, shared) {
+                    Some((a, s)) => (Some(a), Some(s)),
+                    None => (None, None),
+                };
+                (embed_tokens.clone(), a, s, QuantizedWeightFormat::Q4G64)
+            }
+        } else {
+            let (w, s, fmt) =
+                Self::bind_quantized_split_buffer(&loader, device, "lm_head", Some(&[vocab, h]))?
+                    .ok_or_else(|| {
+                    MetalError::UnsupportedProductionConfiguration("Missing tensor lm_head".into())
+                })?;
+            (w.clone(), Some(w), s, fmt)
+        };
 
         let streamer = crate::layer_streamer::DoubleBufferedLayerStreamer::new(
             loader.clone(),
@@ -912,11 +1064,14 @@ impl ModelGpuWeights {
 
         Ok(ModelGpuWeights {
             embed_tokens,
+            embed_scales,
+            embed_format,
             layers: Vec::new(),
             final_norm,
             lm_head,
             lm_head_aligned,
             lm_head_scales,
+            lm_head_format,
             _loader: Some(loader),
             streamer: Some(Arc::new(std::sync::Mutex::new(streamer))),
         })
@@ -962,6 +1117,18 @@ impl ModelGpuWeights {
             })
         };
 
+        let bind_split =
+            |prefix: &str,
+             expected_shape: &[usize]|
+             -> Result<(Buffer, Option<Buffer>, QuantizedWeightFormat), MetalError> {
+                Self::bind_quantized_split_buffer(loader, device, prefix, Some(expected_shape))?
+                    .ok_or_else(|| {
+                        MetalError::UnsupportedProductionConfiguration(format!(
+                            "Missing tensor {prefix}"
+                        ))
+                    })
+            };
+
         let bind_bf16 = |name: &str, expected_len: usize| -> Result<Buffer, MetalError> {
             Self::bind_bf16_buffer(loader, device, name, Some(expected_len))?.ok_or_else(|| {
                 MetalError::UnsupportedProductionConfiguration(format!("Missing tensor {name}"))
@@ -970,7 +1137,7 @@ impl ModelGpuWeights {
 
         let attn_norm = bind_bf16(&format!("{p}.input_layernorm.weight"), h)?;
 
-        let (q_dim, kv_dim, head_dim, qkv_bias, qk_norm) = match layer.seq_mixer {
+        let (num_q_heads, q_dim, kv_dim, head_dim, qkv_bias, qk_norm) = match layer.seq_mixer {
             SequenceMixerDescriptor::GroupedQueryAttention {
                 num_q_heads,
                 num_kv_heads,
@@ -979,13 +1146,14 @@ impl ModelGpuWeights {
                 qk_norm,
                 ..
             } => (
+                num_q_heads as usize,
                 num_q_heads as usize * head_dim as usize,
                 num_kv_heads as usize * head_dim as usize,
                 head_dim as usize,
                 qkv_bias,
                 qk_norm.is_some(),
             ),
-            _ => (h, h, 64, false, false),
+            _ => (1, h, h, 64, false, false),
         };
         let inter = match layer.channel_mixer {
             ChannelMixerDescriptor::DenseMlp {
@@ -994,10 +1162,83 @@ impl ModelGpuWeights {
             _ => h * 4,
         };
 
-        let q_proj = bind_q4(&format!("{p}.self_attn.q_proj"), &[q_dim, h])?;
-        let k_proj = bind_q4(&format!("{p}.self_attn.k_proj"), &[kv_dim, h])?;
-        let v_proj = bind_q4(&format!("{p}.self_attn.v_proj"), &[kv_dim, h])?;
-        let o_proj = bind_q4(&format!("{p}.self_attn.o_proj"), &[h, q_dim])?;
+        let fused_qkv_prefix = format!("{p}.self_attn.q_k_v_proj");
+        let (q_proj, k_proj, v_proj, qkv_proj, qkv_scales, qkv_format) =
+            if Self::has_tensor_prefix(loader, &fused_qkv_prefix) {
+                let (w, s, fmt) = bind_split(&fused_qkv_prefix, &[q_dim + 2 * kv_dim, h])?;
+                let dummy = device.new_buffer(4, shared);
+                (dummy.clone(), dummy.clone(), dummy, w, s, fmt)
+            } else {
+                let qp = bind_q4(&format!("{p}.self_attn.q_proj"), &[q_dim, h])?;
+                let kp = bind_q4(&format!("{p}.self_attn.k_proj"), &[kv_dim, h])?;
+                let vp = bind_q4(&format!("{p}.self_attn.v_proj"), &[kv_dim, h])?;
+
+                let q_bytes = unsafe {
+                    std::slice::from_raw_parts(qp.contents() as *const u8, qp.length() as usize)
+                };
+                let k_bytes = unsafe {
+                    std::slice::from_raw_parts(kp.contents() as *const u8, kp.length() as usize)
+                };
+                let v_bytes = unsafe {
+                    std::slice::from_raw_parts(vp.contents() as *const u8, vp.length() as usize)
+                };
+                let mut qkv_host_bytes =
+                    Vec::with_capacity(q_bytes.len() + k_bytes.len() + v_bytes.len());
+                qkv_host_bytes.extend_from_slice(q_bytes);
+                qkv_host_bytes.extend_from_slice(k_bytes);
+                qkv_host_bytes.extend_from_slice(v_bytes);
+
+                let (qkv_proj, qkv_scales) =
+                    if qkv_host_bytes.len() % std::mem::size_of::<BlockQ4Group64>() == 0 {
+                        let blocks: &[BlockQ4Group64] = bytemuck::cast_slice(&qkv_host_bytes);
+                        let (split_qs, split_sb) = BlockQ4Group64::split_slice(blocks);
+                        let qs_bytes: &[u8] = bytemuck::cast_slice(&split_qs);
+                        let sb_bytes: &[u8] = bytemuck::cast_slice(&split_sb);
+                        (
+                            device.new_buffer_with_data(
+                                qs_bytes.as_ptr() as *const _,
+                                qs_bytes.len() as u64,
+                                shared,
+                            ),
+                            Some(device.new_buffer_with_data(
+                                sb_bytes.as_ptr() as *const _,
+                                sb_bytes.len() as u64,
+                                shared,
+                            )),
+                        )
+                    } else {
+                        (
+                            device.new_buffer_with_data(
+                                qkv_host_bytes.as_ptr() as *const _,
+                                qkv_host_bytes.len() as u64,
+                                shared,
+                            ),
+                            None,
+                        )
+                    };
+                (
+                    qp,
+                    kp,
+                    vp,
+                    qkv_proj,
+                    qkv_scales,
+                    QuantizedWeightFormat::Q4G64,
+                )
+            };
+
+        let (g_proj, g_proj_scales, g_proj_format) = if desc.attn_output_gate.is_some() {
+            let (gw, gs, gfmt) = bind_split(&format!("{p}.self_attn.g_proj"), &[num_q_heads, h])?;
+            (Some(gw), gs, gfmt)
+        } else {
+            (None, None, QuantizedWeightFormat::Q4G64)
+        };
+
+        let out_prefix = if Self::has_tensor_prefix(loader, &format!("{p}.self_attn.out_proj")) {
+            format!("{p}.self_attn.out_proj")
+        } else {
+            format!("{p}.self_attn.o_proj")
+        };
+        let (o_proj, o_proj_scales, o_proj_format) = bind_split(&out_prefix, &[h, q_dim])?;
 
         let q_bias = if qkv_bias {
             bind_bf16(&format!("{p}.self_attn.q_proj.bias"), q_dim)?
@@ -1051,55 +1292,13 @@ impl ModelGpuWeights {
                 (norm, None, None)
             };
 
-        let gate_proj = bind_q4(&format!("{p}.mlp.gate_proj"), &[inter, h])?;
-        let up_proj = bind_q4(&format!("{p}.mlp.up_proj"), &[inter, h])?;
-        let down_proj = bind_q4(&format!("{p}.mlp.down_proj"), &[h, inter])?;
+        let (gate_proj, gate_proj_scales, gate_proj_format) =
+            bind_split(&format!("{p}.mlp.gate_proj"), &[inter, h])?;
+        let (up_proj, up_proj_scales, up_proj_format) =
+            bind_split(&format!("{p}.mlp.up_proj"), &[inter, h])?;
+        let (down_proj, down_proj_scales, down_proj_format) =
+            bind_split(&format!("{p}.mlp.down_proj"), &[h, inter])?;
         let moe_router_gate = device.new_buffer(4, shared);
-
-        // Milestone 1: Consolidate Q, K, V projections along dimension 0
-        let q_bytes = unsafe {
-            std::slice::from_raw_parts(q_proj.contents() as *const u8, q_proj.length() as usize)
-        };
-        let k_bytes = unsafe {
-            std::slice::from_raw_parts(k_proj.contents() as *const u8, k_proj.length() as usize)
-        };
-        let v_bytes = unsafe {
-            std::slice::from_raw_parts(v_proj.contents() as *const u8, v_proj.length() as usize)
-        };
-        let total_qkv_len = q_bytes.len() + k_bytes.len() + v_bytes.len();
-        let mut qkv_host_bytes = Vec::with_capacity(total_qkv_len);
-        qkv_host_bytes.extend_from_slice(q_bytes);
-        qkv_host_bytes.extend_from_slice(k_bytes);
-        qkv_host_bytes.extend_from_slice(v_bytes);
-
-        let (qkv_proj, qkv_scales) =
-            if qkv_host_bytes.len() % std::mem::size_of::<BlockQ4Group64>() == 0 {
-                let blocks: &[BlockQ4Group64] = bytemuck::cast_slice(&qkv_host_bytes);
-                let (split_qs, split_sb) = BlockQ4Group64::split_slice(blocks);
-                let qs_bytes: &[u8] = bytemuck::cast_slice(&split_qs);
-                let sb_bytes: &[u8] = bytemuck::cast_slice(&split_sb);
-                (
-                    device.new_buffer_with_data(
-                        qs_bytes.as_ptr() as *const _,
-                        qs_bytes.len() as u64,
-                        shared,
-                    ),
-                    Some(device.new_buffer_with_data(
-                        sb_bytes.as_ptr() as *const _,
-                        sb_bytes.len() as u64,
-                        shared,
-                    )),
-                )
-            } else {
-                (
-                    device.new_buffer_with_data(
-                        qkv_host_bytes.as_ptr() as *const _,
-                        qkv_host_bytes.len() as u64,
-                        shared,
-                    ),
-                    None,
-                )
-            };
 
         let qkv_bias_buf = if qkv_bias {
             let qb_slice =
@@ -1122,11 +1321,6 @@ impl ModelGpuWeights {
             device.new_buffer(4, shared)
         };
 
-        let (o_proj, o_proj_scales) = Self::split_q4_in_place(device, o_proj, shared);
-        let (gate_proj, gate_proj_scales) = Self::split_q4_in_place(device, gate_proj, shared);
-        let (up_proj, up_proj_scales) = Self::split_q4_in_place(device, up_proj, shared);
-        let (down_proj, down_proj_scales) = Self::split_q4_in_place(device, down_proj, shared);
-
         Ok(LayerGpuBuffers {
             attn_norm,
             q_proj,
@@ -1134,12 +1328,17 @@ impl ModelGpuWeights {
             v_proj,
             qkv_proj,
             qkv_scales,
+            qkv_format,
             q_bias,
             k_bias,
             v_bias,
             qkv_bias: qkv_bias_buf,
+            g_proj,
+            g_proj_scales,
+            g_proj_format,
             o_proj,
             o_proj_scales,
+            o_proj_format,
             q_norm,
             k_norm,
             post_attn_norm,
@@ -1147,10 +1346,13 @@ impl ModelGpuWeights {
             post_ffn_norm,
             gate_proj,
             gate_proj_scales,
+            gate_proj_format,
             up_proj,
             up_proj_scales,
+            up_proj_format,
             down_proj,
             down_proj_scales,
+            down_proj_format,
             moe_router_gate,
         })
     }
@@ -1178,16 +1380,43 @@ impl ModelGpuWeights {
                 .flatten()
         };
 
-        if let Some(buf) = try_bind_q4("model.embed_tokens") {
+        let embed_prefix = if Self::has_tensor_prefix(&loader, "model.embed_tokens") {
+            "model.embed_tokens"
+        } else {
+            "model.embedding"
+        };
+        if let Some((w_buf, sb_buf)) =
+            Self::bind_q8_split_if_present(&loader, device, embed_prefix, None)
+                .ok()
+                .flatten()
+        {
+            weights.embed_tokens = w_buf;
+            weights.embed_scales = Some(sb_buf);
+            weights.embed_format = QuantizedWeightFormat::Q8G64;
+        } else if let Some(buf) = try_bind_q4(embed_prefix) {
             weights.embed_tokens = buf;
+            weights.embed_scales = None;
+            weights.embed_format = QuantizedWeightFormat::Q4G64;
         }
         if let Some(buf) = try_bind_bf16("model.norm.weight") {
             weights.final_norm = buf;
         }
-        if let Some(buf) = try_bind_q4("lm_head") {
-            weights.lm_head = buf;
+        if let Some((w, s, fmt)) =
+            Self::bind_quantized_split_buffer(&loader, device, "lm_head", None)
+                .ok()
+                .flatten()
+        {
+            weights.lm_head = w.clone();
+            weights.lm_head_aligned = Some(w);
+            weights.lm_head_scales = s;
+            weights.lm_head_format = fmt;
         } else if desc.tie_word_embeddings {
             weights.lm_head = weights.embed_tokens.clone();
+            if weights.embed_format == QuantizedWeightFormat::Q8G64 {
+                weights.lm_head_aligned = Some(weights.embed_tokens.clone());
+                weights.lm_head_scales = weights.embed_scales.clone();
+                weights.lm_head_format = QuantizedWeightFormat::Q8G64;
+            }
         }
 
         for (idx, layer_bufs) in weights.layers.iter_mut().enumerate() {
@@ -1206,21 +1435,48 @@ impl ModelGpuWeights {
                 &format!("{p}.input_layernorm.weight"),
                 false,
             );
-            update(
-                &mut layer_bufs.q_proj,
-                &format!("{p}.self_attn.q_proj"),
-                true,
-            );
-            update(
-                &mut layer_bufs.k_proj,
-                &format!("{p}.self_attn.k_proj"),
-                true,
-            );
-            update(
-                &mut layer_bufs.v_proj,
-                &format!("{p}.self_attn.v_proj"),
-                true,
-            );
+            if let Some((w, s, fmt)) = Self::bind_quantized_split_buffer(
+                &loader,
+                device,
+                &format!("{p}.self_attn.q_k_v_proj"),
+                None,
+            )
+            .ok()
+            .flatten()
+            {
+                layer_bufs.qkv_proj = w;
+                layer_bufs.qkv_scales = s;
+                layer_bufs.qkv_format = fmt;
+            } else {
+                update(
+                    &mut layer_bufs.q_proj,
+                    &format!("{p}.self_attn.q_proj"),
+                    true,
+                );
+                update(
+                    &mut layer_bufs.k_proj,
+                    &format!("{p}.self_attn.k_proj"),
+                    true,
+                );
+                update(
+                    &mut layer_bufs.v_proj,
+                    &format!("{p}.self_attn.v_proj"),
+                    true,
+                );
+            }
+            if let Some((w, s, fmt)) = Self::bind_quantized_split_buffer(
+                &loader,
+                device,
+                &format!("{p}.self_attn.g_proj"),
+                None,
+            )
+            .ok()
+            .flatten()
+            {
+                layer_bufs.g_proj = Some(w);
+                layer_bufs.g_proj_scales = s;
+                layer_bufs.g_proj_format = fmt;
+            }
             update(
                 &mut layer_bufs.q_bias,
                 &format!("{p}.self_attn.q_proj.bias"),
@@ -1236,11 +1492,21 @@ impl ModelGpuWeights {
                 &format!("{p}.self_attn.v_proj.bias"),
                 false,
             );
-            update(
-                &mut layer_bufs.o_proj,
-                &format!("{p}.self_attn.o_proj"),
-                true,
-            );
+            let out_prefix = if Self::has_tensor_prefix(&loader, &format!("{p}.self_attn.out_proj"))
+            {
+                format!("{p}.self_attn.out_proj")
+            } else {
+                format!("{p}.self_attn.o_proj")
+            };
+            if let Some((w, s, fmt)) =
+                Self::bind_quantized_split_buffer(&loader, device, &out_prefix, None)
+                    .ok()
+                    .flatten()
+            {
+                layer_bufs.o_proj = w;
+                layer_bufs.o_proj_scales = s;
+                layer_bufs.o_proj_format = fmt;
+            }
             update(
                 &mut layer_bufs.q_norm,
                 &format!("{p}.self_attn.q_norm.weight"),
@@ -1262,17 +1528,45 @@ impl ModelGpuWeights {
                 layer_bufs.post_attn_norm = None;
                 layer_bufs.post_ffn_norm = None;
             }
-            update(
-                &mut layer_bufs.gate_proj,
+            if let Some((w, s, fmt)) = Self::bind_quantized_split_buffer(
+                &loader,
+                device,
                 &format!("{p}.mlp.gate_proj"),
-                true,
-            );
-            update(&mut layer_bufs.up_proj, &format!("{p}.mlp.up_proj"), true);
-            update(
-                &mut layer_bufs.down_proj,
+                None,
+            )
+            .ok()
+            .flatten()
+            {
+                layer_bufs.gate_proj = w;
+                layer_bufs.gate_proj_scales = s;
+                layer_bufs.gate_proj_format = fmt;
+            }
+            if let Some((w, s, fmt)) = Self::bind_quantized_split_buffer(
+                &loader,
+                device,
+                &format!("{p}.mlp.up_proj"),
+                None,
+            )
+            .ok()
+            .flatten()
+            {
+                layer_bufs.up_proj = w;
+                layer_bufs.up_proj_scales = s;
+                layer_bufs.up_proj_format = fmt;
+            }
+            if let Some((w, s, fmt)) = Self::bind_quantized_split_buffer(
+                &loader,
+                device,
                 &format!("{p}.mlp.down_proj"),
-                true,
-            );
+                None,
+            )
+            .ok()
+            .flatten()
+            {
+                layer_bufs.down_proj = w;
+                layer_bufs.down_proj_scales = s;
+                layer_bufs.down_proj_format = fmt;
+            }
             update(
                 &mut layer_bufs.moe_router_gate,
                 &format!("{p}.mlp.gate"),
@@ -1450,12 +1744,17 @@ impl ModelGpuWeights {
                 v_proj,
                 qkv_proj,
                 qkv_scales,
+                qkv_format: QuantizedWeightFormat::Q4G64,
                 q_bias,
                 k_bias,
                 v_bias,
                 qkv_bias,
+                g_proj: None,
+                g_proj_scales: None,
+                g_proj_format: QuantizedWeightFormat::Q4G64,
                 o_proj: alloc_q4_calibrated(h, q_dim.div_ceil(64), l_seed + 4, residual_proj_scale),
                 o_proj_scales: None,
+                o_proj_format: QuantizedWeightFormat::Q4G64,
                 q_norm: alloc_bf16(head_dim),
                 k_norm: alloc_bf16(head_dim),
                 post_attn_norm: None,
@@ -1468,6 +1767,7 @@ impl ModelGpuWeights {
                     1.0,
                 ),
                 gate_proj_scales: None,
+                gate_proj_format: QuantizedWeightFormat::Q4G64,
                 up_proj: alloc_q4_calibrated(
                     inter_dim * num_experts_pool,
                     k_blocks,
@@ -1475,6 +1775,7 @@ impl ModelGpuWeights {
                     1.0,
                 ),
                 up_proj_scales: None,
+                up_proj_format: QuantizedWeightFormat::Q4G64,
                 down_proj: alloc_q4_calibrated(
                     h * num_experts_pool,
                     inter_blocks,
@@ -1482,17 +1783,21 @@ impl ModelGpuWeights {
                     residual_proj_scale,
                 ),
                 down_proj_scales: None,
+                down_proj_format: QuantizedWeightFormat::Q4G64,
                 moe_router_gate: alloc_q4_calibrated(256, k_blocks, l_seed + 8, 1.0),
             });
         }
 
         Self {
             embed_tokens,
+            embed_scales: None,
+            embed_format: QuantizedWeightFormat::Q4G64,
             layers,
             final_norm,
             lm_head,
             lm_head_aligned: None,
             lm_head_scales: None,
+            lm_head_format: QuantizedWeightFormat::Q4G64,
             _loader: None,
             streamer: None,
         }
@@ -1595,6 +1900,8 @@ pub struct MetalExecutor {
     pub eagle_draft_logits_buf: Buffer,
     pub rope_cos_sin_table_buf: Buffer,
     pub rope_max_seq_len: u32,
+    pub rope_table_secondary: Option<(f32, u32, Buffer, u32)>,
+    pub attn_gate_buf: Buffer,
     pub weight_dtype: kriya_core::tensor::DType,
     pub dispatches_per_layer: std::sync::atomic::AtomicUsize,
     pub hardware_profile: kriya_core::hardware::HardwareProfile,
@@ -1685,8 +1992,10 @@ impl MetalExecutor {
         pipeline_cache.set_default_constants(PipelineConstantsConfig::from_descriptor(descriptor));
         for kernel in [
             "embedding_lookup_q4_g64",
+            "embedding_lookup_q8_g64",
             "rms_norm_bf16",
             "fused_residual_add_rms_norm_bf16",
+            "apply_headwise_attn_gate_bf16",
             "q4_aligned_decode_qkv_gemv_2row",
             "q4_aligned_decode_gemv_sub8_4row",
             "q4_aligned_decode_gemv_sub8_accumulate_4row",
@@ -1699,9 +2008,20 @@ impl MetalExecutor {
             "q4_aligned_batched_simdgroup_qkv_gemm_m32_n64",
             "q4_aligned_batched_simdgroup_qkv_gemm_m64_n64",
             "q4_g64_batched_simdgroup_qkv_gemm_m16",
+            "q8_aligned_decode_gemv_sub8_4row",
+            "q8_aligned_decode_gemv_sub8_accumulate_4row",
+            "q8_aligned_decode_qkv_gemv_2row",
+            "q8_aligned_decode_gate_up_swiglu_gemv_sub8_2chan",
+            "q8_aligned_decode_skinny_gemm",
+            "q8_aligned_batched_simdgroup_gemm_m32_n64",
+            "q8_aligned_batched_simdgroup_gemm_m64_n64",
+            "q8_aligned_batched_simdgroup_qkv_gemm_m32_n64",
+            "q8_aligned_batched_simdgroup_qkv_gemm_m64_n64",
             "fused_qknorm_rope_and_kv_append",
+            "fused_qknorm_rope_and_kv_append_int8",
             "bsr_paged_gqa_decode_stage1",
             "bsr_paged_gqa_prefill_stage1_bq8",
+            "bsr_paged_gqa_prefill_d256",
             "bsr_paged_gqa_tiled_mma_prefill",
             "bsr_paged_gqa_tiled_mma_prefill_4warp",
             "gpu_token_sampler_stage1",
@@ -1879,46 +2199,69 @@ impl MetalExecutor {
             shared,
         );
 
-        let (rope_theta, rotary_dim) = descriptor
-            .layers
-            .iter()
-            .find_map(|l| match &l.seq_mixer {
-                SequenceMixerDescriptor::GroupedQueryAttention {
-                    pos_encoding:
-                        PositionalEncoding::RoPE {
-                            theta, rotary_dim, ..
-                        },
-                    head_dim,
-                    ..
-                } => {
-                    let r_dim = if *rotary_dim > 0 {
-                        *rotary_dim
-                    } else {
-                        *head_dim
-                    };
-                    Some((*theta, r_dim))
+        let mut rope_specs: Vec<(f32, u32)> = Vec::new();
+        for l in &descriptor.layers {
+            if let SequenceMixerDescriptor::GroupedQueryAttention {
+                pos_encoding:
+                    PositionalEncoding::RoPE {
+                        theta, rotary_dim, ..
+                    },
+                head_dim,
+                ..
+            } = &l.seq_mixer
+            {
+                let r_dim = if *rotary_dim > 0 {
+                    *rotary_dim
+                } else {
+                    *head_dim
+                };
+                if !rope_specs
+                    .iter()
+                    .any(|(t, d)| (t - *theta).abs() < 1e-2 && *d == r_dim)
+                {
+                    rope_specs.push((*theta, r_dim));
                 }
-                _ => None,
-            })
-            .unwrap_or((10_000.0, 64));
-
-        let rope_max_seq_len = descriptor.max_position_embeddings.max(4096);
-        let half_rot = (rotary_dim / 2).max(1);
-        let mut cos_sin_table = Vec::with_capacity((rope_max_seq_len * half_rot * 2) as usize);
-        for pos in 0..rope_max_seq_len {
-            for pair_i in 0..half_rot {
-                let freq_exp = (2.0 * pair_i as f32) / (rotary_dim as f32);
-                let inv_freq = rope_theta.powf(-freq_exp);
-                let angle = (pos as f32) * inv_freq;
-                cos_sin_table.push(angle.cos());
-                cos_sin_table.push(angle.sin());
             }
         }
-        let rope_cos_sin_table_buf = device.new_buffer_with_data(
-            cos_sin_table.as_ptr() as *const _,
-            (cos_sin_table.len() * std::mem::size_of::<f32>()) as u64,
-            shared,
-        );
+        if rope_specs.is_empty() {
+            rope_specs.push((10_000.0, 64));
+        }
+
+        // Bound precomputed RoPE tables to KV capacity (at least 4096 tokens, at most model limit).
+        // Prevents >1 GB waste on models with 1M `max_position_embeddings` (e.g., Spark-X2.6).
+        // Metal RoPE kernels compute exact dynamic trig if a sequence ever exceeds `rope_max_seq_len`.
+        let rope_max_seq_len = (num_kv_blocks * block_size_tokens)
+            .max(4096)
+            .min(descriptor.max_position_embeddings.max(1));
+        let build_rope_table = |theta: f32, r_dim: u32, max_seq: u32| -> Buffer {
+            let half_rot = (r_dim / 2).max(1);
+            let mut cos_sin_table = Vec::with_capacity((max_seq * half_rot * 2) as usize);
+            for pos in 0..max_seq {
+                for pair_i in 0..half_rot {
+                    let freq_exp = (2.0 * pair_i as f32) / (r_dim as f32);
+                    let inv_freq = theta.powf(-freq_exp);
+                    let angle = (pos as f32) * inv_freq;
+                    cos_sin_table.push(angle.cos());
+                    cos_sin_table.push(angle.sin());
+                }
+            }
+            device.new_buffer_with_data(
+                cos_sin_table.as_ptr() as *const _,
+                (cos_sin_table.len() * std::mem::size_of::<f32>()) as u64,
+                shared,
+            )
+        };
+        let (rope_theta0, rotary_dim0) = rope_specs[0];
+        let rope_cos_sin_table_buf = build_rope_table(rope_theta0, rotary_dim0, rope_max_seq_len);
+        let rope_table_secondary = rope_specs.get(1).map(|&(theta2, rot2)| {
+            (
+                theta2,
+                rot2,
+                build_rope_table(theta2, rot2, rope_max_seq_len),
+                rope_max_seq_len,
+            )
+        });
+        let decode_and_logits_max_toks = max_batch_toks.min(64);
 
         Ok(Self {
             device,
@@ -1969,7 +2312,7 @@ impl MetalExecutor {
             recurrent_state_buf: alloc(deltanet_state_bytes),
             alpha_decay_buf,
             beta_lr_buf,
-            logits_buf: alloc(max_batch_toks * vocab_capped * 2),
+            logits_buf: alloc(decode_and_logits_max_toks * vocab_capped * 2),
             // Pre-allocated tree logits buffer for EAGLE verification (max 16 tree nodes).
             tree_logits_buf: alloc(16 * vocab_capped * 2),
             sampled_token_buf: alloc((max_batch_toks * 4).max(64)),
@@ -1981,15 +2324,14 @@ impl MetalExecutor {
             tree_k_buf: alloc(num_layers * 16 * max_kv_dim * 2),
             tree_v_buf: alloc(num_layers * 16 * max_kv_dim * 2),
             scratch_ping_pong_idx: 0,
-            // Ping-pong scratch buffers (double-buffer for CPU/GPU overlap)
-            residual_buf_ping: alloc(max_batch_toks * h * 2),
-            residual_buf_pong: alloc(max_batch_toks * h * 2),
-            norm_out_buf_ping: alloc(max_batch_toks * h * 2),
-            norm_out_buf_pong: alloc(max_batch_toks * h * 2),
-            attn_out_buf_ping: alloc(max_batch_toks * max_q_dim * 2),
-            attn_out_buf_pong: alloc(max_batch_toks * max_q_dim * 2),
-            proj_out_buf_ping: alloc(max_batch_toks * h * 2),
-            proj_out_buf_pong: alloc(max_batch_toks * h * 2),
+            residual_buf_ping: alloc(256),
+            residual_buf_pong: alloc(256),
+            norm_out_buf_ping: alloc(256),
+            norm_out_buf_pong: alloc(256),
+            attn_out_buf_ping: alloc(256),
+            attn_out_buf_pong: alloc(256),
+            proj_out_buf_ping: alloc(256),
+            proj_out_buf_pong: alloc(256),
             hidden_size: h,
             vocab_size: vocab_capped,
             eagle_fc_fuse_buf: None,
@@ -2004,6 +2346,8 @@ impl MetalExecutor {
             eagle_draft_logits_buf: alloc((vocab_capped * 2).max(1024)),
             rope_cos_sin_table_buf,
             rope_max_seq_len,
+            rope_table_secondary,
+            attn_gate_buf: alloc(max_batch_toks * max_q_heads * 2),
             weight_dtype: descriptor.weight_dtype,
             dispatches_per_layer: std::sync::atomic::AtomicUsize::new(5),
             hardware_profile,
@@ -2149,6 +2493,133 @@ impl MetalExecutor {
                 1,
             ),
             MTLSize::new(32, 1, 1),
+        );
+        Ok(())
+    }
+
+    #[inline]
+    fn select_rope_table<'a>(
+        primary_buf: &'a Buffer,
+        primary_len: u32,
+        secondary: &'a Option<(f32, u32, Buffer, u32)>,
+        rope_theta: f32,
+        rotary_dim: u32,
+    ) -> (&'a Buffer, u32) {
+        if let Some((t2, r2, buf, max_len)) = secondary.as_ref()
+            && (*t2 - rope_theta).abs() < 1e-2
+            && (rotary_dim == 0 || *r2 == rotary_dim)
+        {
+            (buf, *max_len)
+        } else {
+            (primary_buf, primary_len)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_embedding_lookup(
+        pipeline_cache: &mut MetalPipelineCache,
+        enc: &ComputeCommandEncoderRef,
+        weights: &ModelGpuWeights,
+        input_tokens_buf: &Buffer,
+        residual_buf: &Buffer,
+        num_tokens: u32,
+        h: u32,
+        num_k_blocks: u32,
+    ) -> Result<(), MetalError> {
+        let embed_params = EmbedLookupParams {
+            num_tokens,
+            hidden_size: h,
+            num_k_blocks,
+        };
+        if weights.embed_format == QuantizedWeightFormat::Q8G64
+            && let Some(ref scales) = weights.embed_scales
+        {
+            let pso = pipeline_cache.get_or_compile("embedding_lookup_q8_g64")?;
+            enc.set_compute_pipeline_state(&pso);
+            enc.set_buffer(0, Some(&weights.embed_tokens), 0);
+            enc.set_buffer(1, Some(scales), 0);
+            enc.set_buffer(2, Some(input_tokens_buf), 0);
+            enc.set_buffer(3, Some(residual_buf), 0);
+            enc.set_bytes(
+                4,
+                std::mem::size_of::<EmbedLookupParams>() as u64,
+                &embed_params as *const _ as *const _,
+            );
+            enc.dispatch_thread_groups(
+                MTLSize::new(h.div_ceil(64) as u64, num_tokens as u64, 1),
+                MTLSize::new(64, 1, 1),
+            );
+        } else {
+            let pso = pipeline_cache.get_or_compile("embedding_lookup_q4_g64")?;
+            enc.set_compute_pipeline_state(&pso);
+            enc.set_buffer(0, Some(&weights.embed_tokens), 0);
+            enc.set_buffer(1, Some(input_tokens_buf), 0);
+            enc.set_buffer(2, Some(residual_buf), 0);
+            enc.set_bytes(
+                3,
+                std::mem::size_of::<EmbedLookupParams>() as u64,
+                &embed_params as *const _ as *const _,
+            );
+            let pairs_per_tok = (h / 2).div_ceil(64);
+            enc.dispatch_thread_groups(
+                MTLSize::new(pairs_per_tok as u64, num_tokens as u64, 1),
+                MTLSize::new(64, 1, 1),
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_headwise_attn_gate(
+        pipeline_cache: &mut MetalPipelineCache,
+        enc: &ComputeCommandEncoderRef,
+        g_proj: &Buffer,
+        g_proj_scales: Option<&Buffer>,
+        g_proj_format: QuantizedWeightFormat,
+        norm_out_buf: &Buffer,
+        attn_out_buf: &Buffer,
+        attn_gate_buf: &Buffer,
+        gate_mode: AttentionOutputGateMode,
+        num_tokens: u32,
+        hidden_size: u32,
+        num_q_heads: u32,
+        head_dim: u32,
+    ) -> Result<(), MetalError> {
+        Self::encode_linear_typed(
+            pipeline_cache,
+            enc,
+            g_proj,
+            g_proj_scales,
+            g_proj_format,
+            norm_out_buf,
+            0,
+            attn_gate_buf,
+            num_tokens,
+            num_q_heads,
+            hidden_size,
+        )?;
+        let gate_params = HeadwiseAttnGateParams {
+            num_tokens,
+            num_q_heads,
+            head_dim,
+            gate_mode: match gate_mode {
+                AttentionOutputGateMode::Sigmoid => 0,
+                AttentionOutputGateMode::SiLU => 1,
+            },
+        };
+        let pso = pipeline_cache.get_or_compile("apply_headwise_attn_gate_bf16")?;
+        let total_dim = num_q_heads * head_dim;
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(attn_out_buf), 0);
+        enc.set_buffer(1, Some(attn_gate_buf), 0);
+        enc.set_bytes(
+            2,
+            std::mem::size_of::<HeadwiseAttnGateParams>() as u64,
+            &gate_params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(total_dim.div_ceil(64) as u64, num_tokens as u64, 1),
+            MTLSize::new(64, 1, 1),
         );
         Ok(())
     }
@@ -2442,11 +2913,13 @@ impl MetalExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_q4_linear(
+    #[allow(clippy::too_many_arguments)]
+    fn encode_linear_typed(
         pipeline_cache: &mut MetalPipelineCache,
         encoder: &ComputeCommandEncoderRef,
         weight_buf: &Buffer,
         scales_buf: Option<&Buffer>,
+        format: QuantizedWeightFormat,
         input_buf: &Buffer,
         input_byte_offset: u64,
         output_buf: &Buffer,
@@ -2462,34 +2935,69 @@ impl MetalExecutor {
         };
 
         if let Some(scales) = scales_buf {
-            let (kernel_name, grid, threads) = if m == 1 {
-                let total_tgs = n.div_ceil(16) as u64;
-                let persistent_tgs = total_tgs.clamp(1, 1024);
-                (
-                    "q4_aligned_decode_gemv_sub8_4row",
-                    MTLSize::new(persistent_tgs, 1, 1),
-                    MTLSize::new(128, 1, 1),
-                )
-            } else if m <= 8 {
-                let total_tgs = n.div_ceil(4) as u64;
-                let persistent_tgs = total_tgs.clamp(1, 1024);
-                (
-                    "q4_aligned_decode_skinny_gemm",
-                    MTLSize::new(persistent_tgs, 1, 1),
-                    MTLSize::new(128, 1, 1),
-                )
-            } else if m <= 32 {
-                (
-                    "q4_aligned_batched_simdgroup_gemm_m32_n64",
-                    MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(32) as u64, 1),
-                    MTLSize::new(128, 1, 1),
-                )
-            } else {
-                (
-                    "q4_aligned_batched_simdgroup_gemm_m64_n64",
-                    MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(64) as u64, 1),
-                    MTLSize::new(256, 1, 1),
-                )
+            let (kernel_name, grid, threads) = match format {
+                QuantizedWeightFormat::Q8G64 => {
+                    if m == 1 {
+                        let total_tgs = n.div_ceil(16) as u64;
+                        let persistent_tgs = total_tgs.clamp(1, 1024);
+                        (
+                            "q8_aligned_decode_gemv_sub8_4row",
+                            MTLSize::new(persistent_tgs, 1, 1),
+                            MTLSize::new(128, 1, 1),
+                        )
+                    } else if m <= 8 {
+                        let total_tgs = n.div_ceil(4) as u64;
+                        let persistent_tgs = total_tgs.clamp(1, 1024);
+                        (
+                            "q8_aligned_decode_skinny_gemm",
+                            MTLSize::new(persistent_tgs, 1, 1),
+                            MTLSize::new(128, 1, 1),
+                        )
+                    } else if m <= 32 {
+                        (
+                            "q8_aligned_batched_simdgroup_gemm_m32_n64",
+                            MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(32) as u64, 1),
+                            MTLSize::new(128, 1, 1),
+                        )
+                    } else {
+                        (
+                            "q8_aligned_batched_simdgroup_gemm_m64_n64",
+                            MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(64) as u64, 1),
+                            MTLSize::new(256, 1, 1),
+                        )
+                    }
+                }
+                QuantizedWeightFormat::Q4G64 => {
+                    if m == 1 {
+                        let total_tgs = n.div_ceil(16) as u64;
+                        let persistent_tgs = total_tgs.clamp(1, 1024);
+                        (
+                            "q4_aligned_decode_gemv_sub8_4row",
+                            MTLSize::new(persistent_tgs, 1, 1),
+                            MTLSize::new(128, 1, 1),
+                        )
+                    } else if m <= 8 {
+                        let total_tgs = n.div_ceil(4) as u64;
+                        let persistent_tgs = total_tgs.clamp(1, 1024);
+                        (
+                            "q4_aligned_decode_skinny_gemm",
+                            MTLSize::new(persistent_tgs, 1, 1),
+                            MTLSize::new(128, 1, 1),
+                        )
+                    } else if m <= 32 {
+                        (
+                            "q4_aligned_batched_simdgroup_gemm_m32_n64",
+                            MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(32) as u64, 1),
+                            MTLSize::new(128, 1, 1),
+                        )
+                    } else {
+                        (
+                            "q4_aligned_batched_simdgroup_gemm_m64_n64",
+                            MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(64) as u64, 1),
+                            MTLSize::new(256, 1, 1),
+                        )
+                    }
+                }
             };
 
             let pso = pipeline_cache.get_or_compile(kernel_name)?;
@@ -2548,6 +3056,34 @@ impl MetalExecutor {
         );
         encoder.dispatch_thread_groups(grid, threads);
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_q4_linear(
+        pipeline_cache: &mut MetalPipelineCache,
+        encoder: &ComputeCommandEncoderRef,
+        weight_buf: &Buffer,
+        scales_buf: Option<&Buffer>,
+        input_buf: &Buffer,
+        input_byte_offset: u64,
+        output_buf: &Buffer,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<(), MetalError> {
+        Self::encode_linear_typed(
+            pipeline_cache,
+            encoder,
+            weight_buf,
+            scales_buf,
+            QuantizedWeightFormat::Q4G64,
+            input_buf,
+            input_byte_offset,
+            output_buf,
+            m,
+            n,
+            k,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2625,11 +3161,13 @@ impl MetalExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_q4_linear_accumulate(
+    #[allow(clippy::too_many_arguments)]
+    fn encode_linear_accumulate_typed(
         pipeline_cache: &mut MetalPipelineCache,
         encoder: &ComputeCommandEncoderRef,
         proj_weight: &Buffer,
         proj_scales: Option<&Buffer>,
+        format: QuantizedWeightFormat,
         input_buf: &Buffer,
         input_byte_offset: u64,
         residual_inout: &Buffer,
@@ -2645,8 +3183,11 @@ impl MetalExecutor {
         };
 
         if let Some(scales) = proj_scales {
-            let pso =
-                pipeline_cache.get_or_compile("q4_aligned_decode_gemv_sub8_accumulate_4row")?;
+            let kernel_name = match format {
+                QuantizedWeightFormat::Q8G64 => "q8_aligned_decode_gemv_sub8_accumulate_4row",
+                QuantizedWeightFormat::Q4G64 => "q4_aligned_decode_gemv_sub8_accumulate_4row",
+            };
+            let pso = pipeline_cache.get_or_compile(kernel_name)?;
             encoder.set_compute_pipeline_state(&pso);
             encoder.set_buffer(0, Some(proj_weight), 0);
             encoder.set_buffer(1, Some(scales), 0);
@@ -2774,6 +3315,7 @@ impl MetalExecutor {
         encoder: &ComputeCommandEncoderRef,
         qkv_weight: &Buffer,
         qkv_scales: Option<&Buffer>,
+        qkv_format: QuantizedWeightFormat,
         input_buf: &Buffer,
         input_byte_offset: u64,
         q_buf: &Buffer,
@@ -2807,7 +3349,11 @@ impl MetalExecutor {
             if m == 1 {
                 let total_tgs = total_rows.div_ceil(8) as u64;
                 let persistent_tgs = total_tgs.min(128);
-                let pso = pipeline_cache.get_or_compile("q4_aligned_decode_qkv_gemv_2row")?;
+                let kernel_name = match qkv_format {
+                    QuantizedWeightFormat::Q8G64 => "q8_aligned_decode_qkv_gemv_2row",
+                    QuantizedWeightFormat::Q4G64 => "q4_aligned_decode_qkv_gemv_2row",
+                };
+                let pso = pipeline_cache.get_or_compile(kernel_name)?;
                 encoder.set_compute_pipeline_state(&pso);
                 encoder.set_buffer(0, Some(qkv_weight), 0);
                 encoder.set_buffer(1, Some(scales), 0);
@@ -2827,18 +3373,27 @@ impl MetalExecutor {
                 );
                 return Ok(());
             } else {
-                let (kernel_name, grid, threads) = if m <= 32 {
-                    (
+                let (kernel_name, grid, threads) = match (qkv_format, m <= 32) {
+                    (QuantizedWeightFormat::Q8G64, true) => (
+                        "q8_aligned_batched_simdgroup_qkv_gemm_m32_n64",
+                        MTLSize::new(total_rows.div_ceil(64) as u64, m.div_ceil(32) as u64, 1),
+                        MTLSize::new(128, 1, 1),
+                    ),
+                    (QuantizedWeightFormat::Q8G64, false) => (
+                        "q8_aligned_batched_simdgroup_qkv_gemm_m64_n64",
+                        MTLSize::new(total_rows.div_ceil(64) as u64, m.div_ceil(64) as u64, 1),
+                        MTLSize::new(256, 1, 1),
+                    ),
+                    (QuantizedWeightFormat::Q4G64, true) => (
                         "q4_aligned_batched_simdgroup_qkv_gemm_m32_n64",
                         MTLSize::new(total_rows.div_ceil(64) as u64, m.div_ceil(32) as u64, 1),
                         MTLSize::new(128, 1, 1),
-                    )
-                } else {
-                    (
+                    ),
+                    (QuantizedWeightFormat::Q4G64, false) => (
                         "q4_aligned_batched_simdgroup_qkv_gemm_m64_n64",
                         MTLSize::new(total_rows.div_ceil(64) as u64, m.div_ceil(64) as u64, 1),
                         MTLSize::new(256, 1, 1),
-                    )
+                    ),
                 };
                 let pso = pipeline_cache.get_or_compile(kernel_name)?;
                 encoder.set_compute_pipeline_state(&pso);
@@ -2886,8 +3441,10 @@ impl MetalExecutor {
         encoder: &ComputeCommandEncoderRef,
         gate_weight: &Buffer,
         gate_scales: Option<&Buffer>,
+        gate_format: QuantizedWeightFormat,
         up_weight: &Buffer,
         up_scales: Option<&Buffer>,
+        up_format: QuantizedWeightFormat,
         input_buf: &Buffer,
         input_byte_offset: u64,
         gate_buf: &Buffer,
@@ -2906,6 +3463,7 @@ impl MetalExecutor {
 
         if m == 1
             && let (Some(gs), Some(us)) = (gate_scales, up_scales)
+            && gate_format == up_format
         {
             let num_k_blocks = k.div_ceil(64);
             let params = GateUpSwigluGemmParams {
@@ -2918,8 +3476,11 @@ impl MetalExecutor {
                 _pad1: 0,
                 _pad2: 0,
             };
-            let pso = pipeline_cache
-                .get_or_compile("q4_aligned_decode_gate_up_swiglu_gemv_sub8_2chan")?;
+            let kernel_name = match gate_format {
+                QuantizedWeightFormat::Q8G64 => "q8_aligned_decode_gate_up_swiglu_gemv_sub8_2chan",
+                QuantizedWeightFormat::Q4G64 => "q4_aligned_decode_gate_up_swiglu_gemv_sub8_2chan",
+            };
+            let pso = pipeline_cache.get_or_compile(kernel_name)?;
             encoder.set_compute_pipeline_state(&pso);
             encoder.set_buffer(0, Some(gate_weight), 0);
             encoder.set_buffer(1, Some(gs), 0);
@@ -2970,7 +3531,7 @@ impl MetalExecutor {
                 1,
             );
             encoder.dispatch_thread_groups(grid, MTLSize::new(256, 1, 1));
-        } else if m == 1 {
+        } else if m == 1 && gate_scales.is_none() && up_scales.is_none() {
             let num_k_blocks = k.div_ceil(64);
             let params = GateUpSwigluGemmParams {
                 m: 1,
@@ -3004,6 +3565,8 @@ impl MetalExecutor {
             encoder.dispatch_thread_groups(grid, MTLSize::new(128, 1, 1));
         } else if m > 1
             && m <= 32
+            && gate_format == QuantizedWeightFormat::Q4G64
+            && up_format == QuantizedWeightFormat::Q4G64
             && let (Some(gs), Some(us)) = (gate_scales, up_scales)
         {
             let params = GateUpSwigluGemmParams {
@@ -3042,12 +3605,13 @@ impl MetalExecutor {
             );
             encoder.dispatch_thread_groups(grid, MTLSize::new(128, 1, 1));
             return Ok(());
-        } else if m > 1 && (gate_scales.is_some() || up_scales.is_some()) {
-            Self::encode_q4_linear(
+        } else if gate_scales.is_some() || up_scales.is_some() {
+            Self::encode_linear_typed(
                 pipeline_cache,
                 encoder,
                 gate_weight,
                 gate_scales,
+                gate_format,
                 input_buf,
                 input_byte_offset,
                 gate_buf,
@@ -3055,11 +3619,12 @@ impl MetalExecutor {
                 intermediate_size,
                 k,
             )?;
-            Self::encode_q4_linear(
+            Self::encode_linear_typed(
                 pipeline_cache,
                 encoder,
                 up_weight,
                 up_scales,
+                up_format,
                 input_buf,
                 input_byte_offset,
                 up_buf,
@@ -3172,8 +3737,10 @@ impl MetalExecutor {
             encoder,
             &lw.gate_proj,
             lw.gate_proj_scales.as_ref(),
+            lw.gate_proj_format,
             &lw.up_proj,
             lw.up_proj_scales.as_ref(),
+            lw.up_proj_format,
             norm_out_buf,
             0,
             gate_buf,
@@ -3186,11 +3753,12 @@ impl MetalExecutor {
         )?;
 
         if lw.post_ffn_norm.is_none() && num_tokens == 1 {
-            Self::encode_q4_linear_accumulate(
+            Self::encode_linear_accumulate_typed(
                 pipeline_cache,
                 encoder,
                 &lw.down_proj,
                 lw.down_proj_scales.as_ref(),
+                lw.down_proj_format,
                 mlp_hidden_buf,
                 0,
                 residual_buf,
@@ -3198,11 +3766,12 @@ impl MetalExecutor {
                 intermediate_size,
             )
         } else {
-            Self::encode_q4_linear(
+            Self::encode_linear_typed(
                 pipeline_cache,
                 encoder,
                 &lw.down_proj,
                 lw.down_proj_scales.as_ref(),
+                lw.down_proj_format,
                 mlp_hidden_buf,
                 0,
                 proj_out_buf,
@@ -3485,30 +4054,16 @@ impl MetalExecutor {
         let enc = cmd_buf.new_compute_command_encoder();
 
         // 1. Token Embedding Lookup for all tree nodes
-        {
-            let pso = self
-                .pipeline_cache
-                .get_or_compile("embedding_lookup_q4_g64")?;
-            let embed_params = EmbedLookupParams {
-                num_tokens: num_tree_nodes as u32,
-                hidden_size: h as u32,
-                num_k_blocks: num_k_blocks as u32,
-            };
-            enc.set_compute_pipeline_state(&pso);
-            enc.set_buffer(0, Some(&self.weights.embed_tokens), 0);
-            enc.set_buffer(1, Some(&self.input_tokens_buf), 0);
-            enc.set_buffer(2, Some(&self.residual_buf), 0);
-            enc.set_bytes(
-                3,
-                std::mem::size_of::<EmbedLookupParams>() as u64,
-                &embed_params as *const _ as *const _,
-            );
-            let pairs_per_tok = (h / 2).div_ceil(64);
-            enc.dispatch_thread_groups(
-                MTLSize::new(pairs_per_tok as u64, num_tree_nodes as u64, 1),
-                MTLSize::new(64, 1, 1),
-            );
-        }
+        Self::encode_embedding_lookup(
+            &mut self.pipeline_cache,
+            enc,
+            &self.weights,
+            &self.input_tokens_buf,
+            &self.residual_buf,
+            num_tree_nodes as u32,
+            h as u32,
+            num_k_blocks as u32,
+        )?;
 
         // 2. Execute all Transformer layers (tree mode — no KV cache writes)
         for (l_idx, layer) in descriptor.layers.iter().enumerate() {
@@ -3547,6 +4102,7 @@ impl MetalExecutor {
                         enc,
                         &lw.qkv_proj,
                         lw.qkv_scales.as_ref(),
+                        lw.qkv_format,
                         &self.norm_out_buf,
                         0,
                         &self.q_buf,
@@ -3573,6 +4129,13 @@ impl MetalExecutor {
                         } => (theta, rotary_dim),
                         PositionalEncoding::None => (10_000.0, 0),
                     };
+                    let (rope_table, rope_len) = Self::select_rope_table(
+                        &self.rope_cos_sin_table_buf,
+                        self.rope_max_seq_len,
+                        &self.rope_table_secondary,
+                        rope_theta,
+                        rotary_dim,
+                    );
                     let rope_pso = self.pipeline_cache.get_or_compile("apply_rope_inplace")?;
                     let rope_params = RopeKvWriteParams {
                         num_q_heads,
@@ -3583,7 +4146,7 @@ impl MetalExecutor {
                         apply_qk_norm: u32::from(qk_norm.is_some()),
                         rms_eps: eps,
                         rope_theta,
-                        max_seq_len: self.rope_max_seq_len,
+                        max_seq_len: rope_len,
                         has_table: 1,
                         _pad0: 0,
                         _pad1: 0,
@@ -3609,7 +4172,7 @@ impl MetalExecutor {
                         std::mem::size_of::<RopeKvWriteParams>() as u64,
                         &rope_params as *const _ as *const _,
                     );
-                    enc.set_buffer(12, Some(&self.rope_cos_sin_table_buf), 0);
+                    enc.set_buffer(12, Some(rope_table), 0);
                     let grid_size = (num_q_heads.max(num_kv_heads) * num_tree_nodes as u32).max(1);
                     enc.dispatch_thread_groups(
                         MTLSize::new(grid_size as u64, 1, 1),
@@ -3702,12 +4265,32 @@ impl MetalExecutor {
                         }
                     }
 
+                    if let (Some(gate_mode), Some(g_proj)) =
+                        (descriptor.attn_output_gate, lw.g_proj.as_ref())
+                    {
+                        Self::encode_headwise_attn_gate(
+                            &mut self.pipeline_cache,
+                            enc,
+                            g_proj,
+                            lw.g_proj_scales.as_ref(),
+                            lw.g_proj_format,
+                            &self.norm_out_buf,
+                            &self.attn_out_buf,
+                            &self.attn_gate_buf,
+                            gate_mode,
+                            num_tree_nodes as u32,
+                            h as u32,
+                            num_q_heads,
+                            head_dim,
+                        )?;
+                    }
                     // O projection
-                    Self::encode_q4_linear(
+                    Self::encode_linear_typed(
                         &mut self.pipeline_cache,
                         enc,
                         &lw.o_proj,
                         lw.o_proj_scales.as_ref(),
+                        lw.o_proj_format,
                         &self.attn_out_buf,
                         0,
                         &self.proj_out_buf,
@@ -3859,11 +4442,12 @@ impl MetalExecutor {
         } else {
             (&self.weights.lm_head, None)
         };
-        Self::encode_q4_linear(
+        Self::encode_linear_typed(
             &mut self.pipeline_cache,
             enc,
             lm_w,
             lm_s,
+            self.weights.lm_head_format,
             &self.norm_out_buf,
             0,
             &logits_tmp,
@@ -4448,30 +5032,16 @@ impl MetalExecutor {
         let mut enc = cmd_buf.new_compute_command_encoder();
 
         // 1. Token Embedding Lookup (batched for all tokens)
-        {
-            let pso = self
-                .pipeline_cache
-                .get_or_compile("embedding_lookup_q4_g64")?;
-            let embed_params = EmbedLookupParams {
-                num_tokens,
-                hidden_size: h,
-                num_k_blocks,
-            };
-            enc.set_compute_pipeline_state(&pso);
-            enc.set_buffer(0, Some(&self.weights.embed_tokens), 0);
-            enc.set_buffer(1, Some(&self.input_tokens_buf), 0);
-            enc.set_buffer(2, Some(&self.residual_buf), 0);
-            enc.set_bytes(
-                3,
-                std::mem::size_of::<EmbedLookupParams>() as u64,
-                &embed_params as *const _ as *const _,
-            );
-            let pairs_per_tok = (h / 2).div_ceil(64);
-            enc.dispatch_thread_groups(
-                MTLSize::new(pairs_per_tok as u64, num_tokens as u64, 1),
-                MTLSize::new(64, 1, 1),
-            );
-        }
+        Self::encode_embedding_lookup(
+            &mut self.pipeline_cache,
+            enc,
+            &self.weights,
+            &self.input_tokens_buf,
+            &self.residual_buf,
+            num_tokens,
+            h,
+            num_k_blocks,
+        )?;
 
         // 2. Execute all Transformer layers
         // Watchdog chunking: split every WATCHDOG_CHUNK_LAYERS to avoid macOS command-buffer timeout.
@@ -4501,6 +5071,7 @@ impl MetalExecutor {
                     num_kv_heads,
                     head_dim,
                     pos_encoding,
+                    mask_variant,
                     qk_norm,
                     qkv_bias,
                     attn_logit_softcap,
@@ -4508,6 +5079,10 @@ impl MetalExecutor {
                 } => {
                     let q_dim = num_q_heads * head_dim;
                     let kv_dim = num_kv_heads * head_dim;
+                    let sliding_window = match mask_variant {
+                        AttentionMaskVariant::SlidingWindowCausal { window_size } => window_size,
+                        AttentionMaskVariant::Causal => 0,
+                    };
 
                     // Consolidated Q/K/V projections (+ optional learned QKV bias in registers)
                     Self::encode_consolidated_qkv(
@@ -4515,6 +5090,7 @@ impl MetalExecutor {
                         enc,
                         &lw.qkv_proj,
                         lw.qkv_scales.as_ref(),
+                        lw.qkv_format,
                         &self.norm_out_buf,
                         0,
                         &self.q_buf,
@@ -4541,6 +5117,13 @@ impl MetalExecutor {
                         } => (theta, rotary_dim),
                         PositionalEncoding::None => (10_000.0, 0),
                     };
+                    let (rope_table, rope_len) = Self::select_rope_table(
+                        &self.rope_cos_sin_table_buf,
+                        self.rope_max_seq_len,
+                        &self.rope_table_secondary,
+                        rope_theta,
+                        rotary_dim,
+                    );
                     let layer_kv_scales_offset = self.layer_kv_scales_byte_offset(l_idx);
                     let rope_params = RopeKvWriteParams {
                         num_q_heads,
@@ -4551,7 +5134,7 @@ impl MetalExecutor {
                         apply_qk_norm: u32::from(qk_norm.is_some()),
                         rms_eps: eps,
                         rope_theta,
-                        max_seq_len: self.rope_max_seq_len,
+                        max_seq_len: rope_len,
                         has_table: 1,
                         _pad0: 0,
                         _pad1: 0,
@@ -4575,12 +5158,12 @@ impl MetalExecutor {
                         &self.indices_buf,
                         &self.last_len_buf,
                         &self.seq_positions_buf,
-                        &self.rope_cos_sin_table_buf,
+                        rope_table,
                         &rope_params,
                         num_tokens,
                     )?;
 
-                    // Attention: INT8 KV prefill or BF16 Tiled MMA / bq8 / scalar causal prefill.
+                    // Attention: INT8 KV prefill or BF16 Tiled MMA / bq8 / D=256 / scalar causal prefill.
                     let gqa_params = BsrGqaParams {
                         num_q_heads,
                         num_kv_heads,
@@ -4590,6 +5173,10 @@ impl MetalExecutor {
                         max_query_tokens: num_tokens,
                         sm_scale: 1.0 / (head_dim as f32).sqrt(),
                         logit_softcap: attn_logit_softcap.unwrap_or(0.0),
+                        sliding_window,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
                     };
                     if self.kv_quant_int8 {
                         let gqa_pso = self
@@ -4624,7 +5211,13 @@ impl MetalExecutor {
                         );
                     } else {
                         let gqa_ratio = (num_q_heads / num_kv_heads).max(1) as u64;
-                        let (kernel_name, grid, threads) = if (8..=512).contains(&num_tokens)
+                        let (kernel_name, grid, threads) = if head_dim == 256 {
+                            (
+                                "bsr_paged_gqa_prefill_d256",
+                                MTLSize::new(num_tokens.div_ceil(4) as u64, num_kv_heads as u64, 1),
+                                MTLSize::new(32 * gqa_ratio, 1, 1),
+                            )
+                        } else if (8..=512).contains(&num_tokens)
                             && (head_dim == 64 || head_dim == 128)
                         {
                             (
@@ -4632,7 +5225,7 @@ impl MetalExecutor {
                                 MTLSize::new(num_tokens.div_ceil(8) as u64, num_kv_heads as u64, 1),
                                 MTLSize::new(32 * gqa_ratio, 1, 1),
                             )
-                        } else if num_tokens >= 16 && head_dim <= 128 {
+                        } else if num_tokens >= 16 && head_dim <= 128 && sliding_window == 0 {
                             (
                                 "bsr_paged_gqa_tiled_mma_prefill_4warp",
                                 MTLSize::new(num_tokens.div_ceil(16) as u64, num_q_heads as u64, 1),
@@ -4666,17 +5259,34 @@ impl MetalExecutor {
                         enc.dispatch_thread_groups(grid, threads);
                     }
 
-                    // Note: Split-K for prefill (contexts > threshold blocks) is not
-                    // yet implemented in the parallel prefill kernel. For typical
-                    // prefill contexts (< 256 tokens), Split-K is not triggered.
+                    if let (Some(gate_mode), Some(g_proj)) =
+                        (descriptor.attn_output_gate, lw.g_proj.as_ref())
+                    {
+                        Self::encode_headwise_attn_gate(
+                            &mut self.pipeline_cache,
+                            enc,
+                            g_proj,
+                            lw.g_proj_scales.as_ref(),
+                            lw.g_proj_format,
+                            &self.norm_out_buf,
+                            &self.attn_out_buf,
+                            &self.attn_gate_buf,
+                            gate_mode,
+                            num_tokens,
+                            h,
+                            num_q_heads,
+                            head_dim,
+                        )?;
+                    }
 
                     // O projection (batched for all tokens)
                     if lw.post_attn_norm.is_none() && num_tokens == 1 {
-                        Self::encode_q4_linear_accumulate(
+                        Self::encode_linear_accumulate_typed(
                             &mut self.pipeline_cache,
                             enc,
                             &lw.o_proj,
                             lw.o_proj_scales.as_ref(),
+                            lw.o_proj_format,
                             &self.attn_out_buf,
                             0,
                             &self.residual_buf,
@@ -4684,11 +5294,12 @@ impl MetalExecutor {
                             q_dim,
                         )?;
                     } else {
-                        Self::encode_q4_linear(
+                        Self::encode_linear_typed(
                             &mut self.pipeline_cache,
                             enc,
                             &lw.o_proj,
                             lw.o_proj_scales.as_ref(),
+                            lw.o_proj_format,
                             &self.attn_out_buf,
                             0,
                             &self.proj_out_buf,
@@ -5058,11 +5669,12 @@ impl MetalExecutor {
         } else {
             (&self.weights.lm_head, None)
         };
-        Self::encode_q4_linear(
+        Self::encode_linear_typed(
             &mut self.pipeline_cache,
             enc,
             lm_w,
             lm_s,
+            self.weights.lm_head_format,
             &self.norm_out_buf,
             0,
             &self.logits_buf,
@@ -5419,31 +6031,17 @@ impl MetalExecutor {
         let cmd_buf = self.command_queue.new_command_buffer();
         let enc = cmd_buf.new_compute_command_encoder();
 
-        // 1. Token Embedding Lookup (Q4_G64 -> BF16 residual stream)
-        {
-            let pso = self
-                .pipeline_cache
-                .get_or_compile("embedding_lookup_q4_g64")?;
-            let embed_params = EmbedLookupParams {
-                num_tokens,
-                hidden_size: h,
-                num_k_blocks,
-            };
-            enc.set_compute_pipeline_state(&pso);
-            enc.set_buffer(0, Some(&self.weights.embed_tokens), 0);
-            enc.set_buffer(1, Some(&self.input_tokens_buf), 0);
-            enc.set_buffer(2, Some(&self.residual_buf), 0);
-            enc.set_bytes(
-                3,
-                std::mem::size_of::<EmbedLookupParams>() as u64,
-                &embed_params as *const _ as *const _,
-            );
-            let pairs_per_tok = (h / 2).div_ceil(64);
-            enc.dispatch_thread_groups(
-                MTLSize::new(pairs_per_tok as u64, num_tokens as u64, 1),
-                MTLSize::new(64, 1, 1),
-            );
-        }
+        // 1. Token Embedding Lookup (Q4_G64 / Q8_G64 -> BF16 residual stream)
+        Self::encode_embedding_lookup(
+            &mut self.pipeline_cache,
+            enc,
+            &self.weights,
+            &self.input_tokens_buf,
+            &self.residual_buf,
+            num_tokens,
+            h,
+            num_k_blocks,
+        )?;
 
         // 2. Execute all Transformer / Hybrid Layers with Per-Layer KV Offsets
         self.dispatches_per_layer
@@ -5472,6 +6070,7 @@ impl MetalExecutor {
                     num_kv_heads,
                     head_dim,
                     pos_encoding,
+                    mask_variant,
                     qk_norm,
                     qkv_bias,
                     attn_logit_softcap,
@@ -5479,6 +6078,10 @@ impl MetalExecutor {
                 } => {
                     let q_dim = num_q_heads * head_dim;
                     let kv_dim = num_kv_heads * head_dim;
+                    let sliding_window = match mask_variant {
+                        AttentionMaskVariant::SlidingWindowCausal { window_size } => window_size,
+                        AttentionMaskVariant::Causal => 0,
+                    };
 
                     // Consolidated Q/K/V projections (+ optional learned QKV bias in registers)
                     Self::encode_consolidated_qkv(
@@ -5486,6 +6089,7 @@ impl MetalExecutor {
                         enc,
                         &lw.qkv_proj,
                         lw.qkv_scales.as_ref(),
+                        lw.qkv_format,
                         &self.norm_out_buf,
                         0,
                         &self.q_buf,
@@ -5511,6 +6115,13 @@ impl MetalExecutor {
                         } => (theta, rotary_dim),
                         PositionalEncoding::None => (10_000.0, 0),
                     };
+                    let (rope_table, rope_len) = Self::select_rope_table(
+                        &self.rope_cos_sin_table_buf,
+                        self.rope_max_seq_len,
+                        &self.rope_table_secondary,
+                        rope_theta,
+                        rotary_dim,
+                    );
 
                     let layer_kv_scales_offset = self.layer_kv_scales_byte_offset(l_idx);
                     let rope_params = RopeKvWriteParams {
@@ -5522,7 +6133,7 @@ impl MetalExecutor {
                         apply_qk_norm: u32::from(qk_norm.is_some()),
                         rms_eps: eps,
                         rope_theta,
-                        max_seq_len: self.rope_max_seq_len,
+                        max_seq_len: rope_len,
                         has_table: 1,
                         _pad0: 0,
                         _pad1: 0,
@@ -5546,7 +6157,7 @@ impl MetalExecutor {
                         &self.indices_buf,
                         &self.last_len_buf,
                         &self.seq_positions_buf,
-                        &self.rope_cos_sin_table_buf,
+                        rope_table,
                         &rope_params,
                         num_tokens,
                     )?;
@@ -5560,6 +6171,10 @@ impl MetalExecutor {
                         max_query_tokens: 1,
                         sm_scale: 1.0 / (head_dim as f32).sqrt(),
                         logit_softcap: attn_logit_softcap.unwrap_or(0.0),
+                        sliding_window,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
                     };
                     if self.kv_quant_int8 {
                         let gqa_pso = self
@@ -5653,12 +6268,33 @@ impl MetalExecutor {
                         );
                     }
 
+                    if let (Some(gate_mode), Some(g_proj)) =
+                        (descriptor.attn_output_gate, lw.g_proj.as_ref())
+                    {
+                        Self::encode_headwise_attn_gate(
+                            &mut self.pipeline_cache,
+                            enc,
+                            g_proj,
+                            lw.g_proj_scales.as_ref(),
+                            lw.g_proj_format,
+                            &self.norm_out_buf,
+                            &self.attn_out_buf,
+                            &self.attn_gate_buf,
+                            gate_mode,
+                            num_tokens,
+                            h,
+                            num_q_heads,
+                            head_dim,
+                        )?;
+                    }
+
                     if lw.post_attn_norm.is_none() && num_tokens == 1 {
-                        Self::encode_q4_linear_accumulate(
+                        Self::encode_linear_accumulate_typed(
                             &mut self.pipeline_cache,
                             enc,
                             &lw.o_proj,
                             lw.o_proj_scales.as_ref(),
+                            lw.o_proj_format,
                             &self.attn_out_buf,
                             0,
                             &self.residual_buf,
@@ -5666,11 +6302,12 @@ impl MetalExecutor {
                             q_dim,
                         )?;
                     } else {
-                        Self::encode_q4_linear(
+                        Self::encode_linear_typed(
                             &mut self.pipeline_cache,
                             enc,
                             &lw.o_proj,
                             lw.o_proj_scales.as_ref(),
+                            lw.o_proj_format,
                             &self.attn_out_buf,
                             0,
                             &self.proj_out_buf,
@@ -6119,11 +6756,12 @@ impl MetalExecutor {
         } else {
             (&self.weights.lm_head, None)
         };
-        Self::encode_q4_linear(
+        Self::encode_linear_typed(
             &mut self.pipeline_cache,
             enc,
             lm_w,
             lm_s,
+            self.weights.lm_head_format,
             &self.norm_out_buf,
             0,
             &self.logits_buf,

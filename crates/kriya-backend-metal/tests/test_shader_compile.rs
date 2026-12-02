@@ -52,6 +52,7 @@ fn miniature_dense_gqa_descriptor() -> kriya_core::descriptor::ModelArchDescript
             zero_centered_unit_offset: false,
         },
         final_logit_softcap: None,
+        attn_output_gate: None,
         phase_policy: PhaseRoutingPolicy::default(),
         layers: vec![LayerDescriptor {
             layer_idx: 0,
@@ -1113,6 +1114,10 @@ fn test_paged_attention_matches_cpu_reference_on_metal() {
         max_query_tokens: 1,
         sm_scale: 1.0 / (D as f32).sqrt(),
         logit_softcap: 0.0,
+        sliding_window: 0,
+        _pad0: 0,
+        _pad1: 0,
+        _pad2: 0,
     };
 
     for token_idx in 0..TOKENS {
@@ -1825,6 +1830,10 @@ fn test_tiled_mma_prefill_attention_matches_cpu_reference() {
         max_query_tokens: num_tokens as u32,
         sm_scale,
         logit_softcap: 0.0,
+        sliding_window: 0,
+        _pad0: 0,
+        _pad1: 0,
+        _pad2: 0,
     };
 
     let queue = device.new_command_queue();
@@ -4022,6 +4031,10 @@ fn test_tiled_mma_4warp_multiblock_d128_matches_cpu() {
         max_query_tokens: num_tokens as u32,
         sm_scale,
         logit_softcap: 0.0,
+        sliding_window: 0,
+        _pad0: 0,
+        _pad1: 0,
+        _pad2: 0,
     };
 
     let mut pipelines = kriya_backend_metal::encoder::MetalPipelineCache::from_shader_dir(
@@ -4376,4 +4389,536 @@ fn test_aligned_n64_prefill_kernels_match_cpu() {
             }
         }
     }
+}
+
+#[test]
+fn test_q8_aligned_gemv_gemm_and_embedding_cpu_parity() {
+    let Some(device) = require_metal_device() else {
+        return;
+    };
+    let shared = MTLResourceOptions::StorageModeShared;
+    let queue = device.new_command_queue();
+    let mut pipelines = kriya_backend_metal::encoder::MetalPipelineCache::from_shader_dir(
+        device.clone(),
+        workspace_kernels_dir(),
+    )
+    .unwrap();
+
+    let n = 64usize;
+    let k = 128usize;
+    let k_blocks = k / 64;
+    let mut q8_bytes = Vec::with_capacity(n * k);
+    let mut scales_biases = Vec::with_capacity(n * k_blocks);
+    let mut deq = Vec::with_capacity(n * k);
+
+    for r in 0..n {
+        for blk in 0..k_blocks {
+            let s = kriya_core::quantizer::bf16_bits_to_f32(
+                kriya_core::quantizer::f32_to_bf16_bits(0.01 * (1 + (r + blk) % 5) as f32),
+            );
+            let b = kriya_core::quantizer::bf16_bits_to_f32(
+                kriya_core::quantizer::f32_to_bf16_bits(-0.5 + 0.05 * (blk as f32)),
+            );
+            scales_biases.push(kriya_core::tensor::BlockQ4ScaleBias {
+                scale_bf16: kriya_core::quantizer::f32_to_bf16_bits(s),
+                bias_bf16: kriya_core::quantizer::f32_to_bf16_bits(b),
+            });
+            for c in 0..64usize {
+                let q = (((r * 17 + blk * 31 + c * 7) % 251) + 2) as u8;
+                q8_bytes.push(q);
+                deq.push((q as f32) * s + b);
+            }
+        }
+    }
+
+    let w_buf =
+        device.new_buffer_with_data(q8_bytes.as_ptr() as *const _, q8_bytes.len() as u64, shared);
+    let sb_bytes: &[u8] = bytemuck::cast_slice(&scales_biases);
+    let s_buf =
+        device.new_buffer_with_data(sb_bytes.as_ptr() as *const _, sb_bytes.len() as u64, shared);
+
+    // 1. Embedding lookup Q8
+    let toks = [3u32, 19u32, 61u32];
+    let tok_buf =
+        device.new_buffer_with_data(toks.as_ptr() as *const _, (toks.len() * 4) as u64, shared);
+    let emb_out = device.new_buffer((toks.len() * k * 2) as u64, shared);
+    let emb_params = kriya_backend_metal::encoder::EmbedLookupParams {
+        num_tokens: toks.len() as u32,
+        hidden_size: k as u32,
+        num_k_blocks: k_blocks as u32,
+    };
+    let pso_emb = pipelines.get_or_compile("embedding_lookup_q8_g64").unwrap();
+    let cmd = queue.new_command_buffer();
+    let enc = cmd.new_compute_command_encoder();
+    enc.set_compute_pipeline_state(&pso_emb);
+    enc.set_buffer(0, Some(&w_buf), 0);
+    enc.set_buffer(1, Some(&s_buf), 0);
+    enc.set_buffer(2, Some(&tok_buf), 0);
+    enc.set_buffer(3, Some(&emb_out), 0);
+    enc.set_bytes(
+        4,
+        std::mem::size_of_val(&emb_params) as u64,
+        &emb_params as *const _ as *const _,
+    );
+    enc.dispatch_thread_groups(
+        MTLSize::new(k.div_ceil(64) as u64, toks.len() as u64, 1),
+        MTLSize::new(64, 1, 1),
+    );
+    enc.end_encoding();
+    cmd.commit();
+    cmd.wait_until_completed();
+    let emb_gpu =
+        unsafe { std::slice::from_raw_parts(emb_out.contents() as *const u16, toks.len() * k) };
+    for (ti, &tok) in toks.iter().enumerate() {
+        for c in 0..k {
+            let cpu = kriya_core::quantizer::bf16_bits_to_f32(
+                kriya_core::quantizer::f32_to_bf16_bits(deq[tok as usize * k + c]),
+            );
+            let gpu = kriya_core::quantizer::bf16_bits_to_f32(emb_gpu[ti * k + c]);
+            assert!(
+                (cpu - gpu).abs() < 0.02,
+                "emb q8 t={tok}, c={c}: cpu={cpu}, gpu={gpu}"
+            );
+        }
+    }
+
+    // 2. GEMV M=1, M=16 (m32_n64), and M=64 (m64_n64)
+    for (m, kernel_name, grid, threads) in [
+        (
+            1usize,
+            "q8_aligned_decode_gemv_sub8_4row",
+            MTLSize::new(n.div_ceil(16) as u64, 1, 1),
+            MTLSize::new(128, 1, 1),
+        ),
+        (
+            16usize,
+            "q8_aligned_batched_simdgroup_gemm_m32_n64",
+            MTLSize::new(n.div_ceil(64) as u64, 1, 1),
+            MTLSize::new(128, 1, 1),
+        ),
+        (
+            64usize,
+            "q8_aligned_batched_simdgroup_gemm_m64_n64",
+            MTLSize::new(n.div_ceil(64) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        ),
+    ] {
+        let mut x_bf16 = Vec::with_capacity(m * k);
+        for mi in 0..m {
+            for c in 0..k {
+                let v = (((mi * 5 + c * 3) % 19) as f32 - 9.0) * 0.05;
+                x_bf16.push(kriya_core::quantizer::f32_to_bf16_bits(v));
+            }
+        }
+        let x_buf = device.new_buffer_with_data(
+            x_bf16.as_ptr() as *const _,
+            (x_bf16.len() * 2) as u64,
+            shared,
+        );
+        let y_buf = device.new_buffer((m * n * 2) as u64, shared);
+        let params = kriya_backend_metal::encoder::GemmParams {
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+            num_k_blocks: k_blocks as u32,
+        };
+        let pso = pipelines.get_or_compile(kernel_name).unwrap();
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(&w_buf), 0);
+        enc.set_buffer(1, Some(&s_buf), 0);
+        enc.set_buffer(2, Some(&x_buf), 0);
+        enc.set_buffer(3, Some(&y_buf), 0);
+        enc.set_bytes(
+            4,
+            std::mem::size_of_val(&params) as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(grid, threads);
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let y_gpu = unsafe { std::slice::from_raw_parts(y_buf.contents() as *const u16, m * n) };
+        for mi in 0..m {
+            for r in 0..n {
+                let mut cpu = 0.0f32;
+                for c in 0..k {
+                    cpu += deq[r * k + c]
+                        * kriya_core::quantizer::bf16_bits_to_f32(x_bf16[mi * k + c]);
+                }
+                let gpu = kriya_core::quantizer::bf16_bits_to_f32(y_gpu[mi * n + r]);
+                assert!(
+                    (cpu - gpu).abs() < 0.08,
+                    "{kernel_name} m={mi}, r={r}: cpu={cpu}, gpu={gpu}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_spark_partial_rope_sliding_window_d256_and_head_gate() {
+    let Some(device) = require_metal_device() else {
+        return;
+    };
+    let shared = MTLResourceOptions::StorageModeShared;
+    let queue = device.new_command_queue();
+    let mut pipelines = kriya_backend_metal::encoder::MetalPipelineCache::from_shader_dir(
+        device.clone(),
+        workspace_kernels_dir(),
+    )
+    .unwrap();
+
+    // 1. Headwise attention output gate (sigmoid)
+    let num_tokens = 2usize;
+    let num_q_heads = 4usize;
+    let d = 256usize;
+    let mut attn_in = Vec::with_capacity(num_tokens * num_q_heads * d);
+    let mut gate_in = Vec::with_capacity(num_tokens * num_q_heads);
+    for t in 0..num_tokens {
+        for h in 0..num_q_heads {
+            gate_in.push(kriya_core::quantizer::f32_to_bf16_bits(
+                (h as f32) * 0.5 - (t as f32) * 0.8,
+            ));
+            for i in 0..d {
+                attn_in.push(kriya_core::quantizer::f32_to_bf16_bits(
+                    ((i + h * 3) % 11) as f32 * 0.1 - 0.5,
+                ));
+            }
+        }
+    }
+    let attn_buf = device.new_buffer_with_data(
+        attn_in.as_ptr() as *const _,
+        (attn_in.len() * 2) as u64,
+        shared,
+    );
+    let gate_buf = device.new_buffer_with_data(
+        gate_in.as_ptr() as *const _,
+        (gate_in.len() * 2) as u64,
+        shared,
+    );
+    let gate_params = kriya_backend_metal::encoder::HeadwiseAttnGateParams {
+        num_tokens: num_tokens as u32,
+        num_q_heads: num_q_heads as u32,
+        head_dim: d as u32,
+        gate_mode: 0,
+    };
+    let pso_gate = pipelines
+        .get_or_compile("apply_headwise_attn_gate_bf16")
+        .unwrap();
+    let cmd = queue.new_command_buffer();
+    let enc = cmd.new_compute_command_encoder();
+    enc.set_compute_pipeline_state(&pso_gate);
+    enc.set_buffer(0, Some(&attn_buf), 0);
+    enc.set_buffer(1, Some(&gate_buf), 0);
+    enc.set_bytes(
+        2,
+        std::mem::size_of_val(&gate_params) as u64,
+        &gate_params as *const _ as *const _,
+    );
+    enc.dispatch_thread_groups(
+        MTLSize::new((num_q_heads * d).div_ceil(64) as u64, num_tokens as u64, 1),
+        MTLSize::new(64, 1, 1),
+    );
+    enc.end_encoding();
+    cmd.commit();
+    cmd.wait_until_completed();
+    let gated_gpu =
+        unsafe { std::slice::from_raw_parts(attn_buf.contents() as *const u16, attn_in.len()) };
+    for t in 0..num_tokens {
+        for h in 0..num_q_heads {
+            let g = kriya_core::quantizer::bf16_bits_to_f32(gate_in[t * num_q_heads + h]);
+            let sig = 1.0 / (1.0 + (-g).exp());
+            for i in 0..d {
+                let idx = (t * num_q_heads + h) * d + i;
+                let cpu = kriya_core::quantizer::bf16_bits_to_f32(attn_in[idx]) * sig;
+                let gpu = kriya_core::quantizer::bf16_bits_to_f32(gated_gpu[idx]);
+                assert!(
+                    (cpu - gpu).abs() < 0.02,
+                    "gate t={t} h={h} i={i}: cpu={cpu}, gpu={gpu}"
+                );
+            }
+        }
+    }
+
+    // 2. Partial RoPE (rotary_dim=64, head_dim=256) + Sliding Window D=256 Prefill
+    let kv_heads = 1usize;
+    let rotary_dim = 64usize;
+    let rope_theta = 5_000_000.0f32;
+    let m_toks = 6usize;
+    let blk_sz = 16usize;
+    let q_raw: Vec<Vec<f32>> = (0..m_toks)
+        .map(|t| {
+            (0..num_q_heads * d)
+                .map(|i| (((t * 7 + i) % 13) as f32 - 6.0) * 0.1)
+                .collect()
+        })
+        .collect();
+    let k_raw: Vec<Vec<f32>> = (0..m_toks)
+        .map(|t| {
+            (0..kv_heads * d)
+                .map(|i| (((t * 11 + i * 3) % 17) as f32 - 8.0) * 0.1)
+                .collect()
+        })
+        .collect();
+    let v_raw: Vec<Vec<f32>> = (0..m_toks)
+        .map(|t| {
+            (0..kv_heads * d)
+                .map(|i| (((t * 5 + i * 2) % 15) as f32 - 7.0) * 0.1)
+                .collect()
+        })
+        .collect();
+
+    let mut q_bf16 = Vec::with_capacity(m_toks * num_q_heads * d);
+    let mut k_bf16 = Vec::with_capacity(m_toks * kv_heads * d);
+    let mut v_bf16 = Vec::with_capacity(m_toks * kv_heads * d);
+    for t in 0..m_toks {
+        for &x in &q_raw[t] {
+            q_bf16.push(kriya_core::quantizer::f32_to_bf16_bits(x));
+        }
+        for &x in &k_raw[t] {
+            k_bf16.push(kriya_core::quantizer::f32_to_bf16_bits(x));
+        }
+        for &x in &v_raw[t] {
+            v_bf16.push(kriya_core::quantizer::f32_to_bf16_bits(x));
+        }
+    }
+    let q_buf = device.new_buffer_with_data(
+        q_bf16.as_ptr() as *const _,
+        (q_bf16.len() * 2) as u64,
+        shared,
+    );
+    let k_buf = device.new_buffer_with_data(
+        k_bf16.as_ptr() as *const _,
+        (k_bf16.len() * 2) as u64,
+        shared,
+    );
+    let v_buf = device.new_buffer_with_data(
+        v_bf16.as_ptr() as *const _,
+        (v_bf16.len() * 2) as u64,
+        shared,
+    );
+    let dummy_norm = device.new_buffer((d * 2) as u64, shared);
+    let kv_k = device.new_buffer((blk_sz * kv_heads * d * 2) as u64, shared);
+    let kv_v = device.new_buffer((blk_sz * kv_heads * d * 2) as u64, shared);
+    let mut indptr = Vec::with_capacity(m_toks + 1);
+    let mut indices = Vec::with_capacity(m_toks);
+    let mut last_len = Vec::with_capacity(m_toks);
+    let mut positions = Vec::with_capacity(m_toks);
+    for t in 0..m_toks {
+        indptr.push(t as i32);
+        indices.push(0i32);
+        last_len.push((t + 1) as i32);
+        positions.push(t as u32);
+    }
+    indptr.push(m_toks as i32);
+    let indptr_buf = device.new_buffer_with_data(
+        indptr.as_ptr() as *const _,
+        (indptr.len() * 4) as u64,
+        shared,
+    );
+    let indices_buf = device.new_buffer_with_data(
+        indices.as_ptr() as *const _,
+        (indices.len() * 4) as u64,
+        shared,
+    );
+    let last_len_buf = device.new_buffer_with_data(
+        last_len.as_ptr() as *const _,
+        (last_len.len() * 4) as u64,
+        shared,
+    );
+    let pos_buf = device.new_buffer_with_data(
+        positions.as_ptr() as *const _,
+        (positions.len() * 4) as u64,
+        shared,
+    );
+    let dummy_table = device.new_buffer(64, shared);
+
+    let rope_params = kriya_backend_metal::encoder::RopeKvWriteParams {
+        num_q_heads: num_q_heads as u32,
+        num_kv_heads: kv_heads as u32,
+        head_dim: d as u32,
+        rotary_dim: rotary_dim as u32,
+        block_size_tokens: blk_sz as u32,
+        apply_qk_norm: 0,
+        rms_eps: 1e-6,
+        rope_theta,
+        max_seq_len: 16,
+        has_table: 0,
+        _pad0: 0,
+        _pad1: 0,
+    };
+    let pso_rope = pipelines
+        .get_or_compile("fused_qknorm_rope_and_kv_append")
+        .unwrap();
+    let pso_prefill = pipelines
+        .get_or_compile("bsr_paged_gqa_prefill_d256")
+        .unwrap();
+    let attn_out = device.new_buffer((m_toks * num_q_heads * d * 2) as u64, shared);
+    let dummy_cta = device.new_buffer(32, shared);
+    let dummy_u32 = device.new_buffer(16, shared);
+    let dummy_f32 = device.new_buffer(16, shared);
+    let window = 4usize;
+    let gqa_params = kriya_backend_metal::encoder::BsrGqaParams {
+        num_q_heads: num_q_heads as u32,
+        num_kv_heads: kv_heads as u32,
+        head_dim: d as u32,
+        block_size_tokens: blk_sz as u32,
+        max_split_k_tiles: 1,
+        max_query_tokens: m_toks as u32,
+        sm_scale: 1.0 / (d as f32).sqrt(),
+        logit_softcap: 0.0,
+        sliding_window: window as u32,
+        _pad0: 0,
+        _pad1: 0,
+        _pad2: 0,
+    };
+
+    let cmd2 = queue.new_command_buffer();
+    let enc2 = cmd2.new_compute_command_encoder();
+    enc2.set_compute_pipeline_state(&pso_rope);
+    enc2.set_buffer(0, Some(&q_buf), 0);
+    enc2.set_buffer(1, Some(&k_buf), 0);
+    enc2.set_buffer(2, Some(&v_buf), 0);
+    enc2.set_buffer(3, Some(&dummy_norm), 0);
+    enc2.set_buffer(4, Some(&dummy_norm), 0);
+    enc2.set_buffer(5, Some(&kv_k), 0);
+    enc2.set_buffer(6, Some(&kv_v), 0);
+    enc2.set_buffer(7, Some(&indptr_buf), 0);
+    enc2.set_buffer(8, Some(&indices_buf), 0);
+    enc2.set_buffer(9, Some(&last_len_buf), 0);
+    enc2.set_buffer(10, Some(&pos_buf), 0);
+    enc2.set_bytes(
+        11,
+        std::mem::size_of_val(&rope_params) as u64,
+        &rope_params as *const _ as *const _,
+    );
+    enc2.set_buffer(12, Some(&dummy_table), 0);
+    enc2.dispatch_thread_groups(
+        MTLSize::new((num_q_heads + kv_heads) as u64, m_toks as u64, 1),
+        MTLSize::new(32, 1, 1),
+    );
+
+    enc2.set_compute_pipeline_state(&pso_prefill);
+    enc2.set_buffer(0, Some(&q_buf), 0);
+    enc2.set_buffer(1, Some(&kv_k), 0);
+    enc2.set_buffer(2, Some(&kv_v), 0);
+    enc2.set_buffer(3, Some(&indptr_buf), 0);
+    enc2.set_buffer(4, Some(&indices_buf), 0);
+    enc2.set_buffer(5, Some(&last_len_buf), 0);
+    enc2.set_buffer(6, Some(&dummy_cta), 0);
+    enc2.set_buffer(7, Some(&dummy_u32), 0);
+    enc2.set_buffer(8, Some(&attn_out), 0);
+    enc2.set_buffer(9, Some(&dummy_f32), 0);
+    enc2.set_buffer(10, Some(&dummy_f32), 0);
+    enc2.set_bytes(
+        11,
+        std::mem::size_of_val(&gqa_params) as u64,
+        &gqa_params as *const _ as *const _,
+    );
+    enc2.dispatch_thread_groups(
+        MTLSize::new(m_toks.div_ceil(4) as u64, kv_heads as u64, 1),
+        MTLSize::new(32 * (num_q_heads / kv_heads) as u64, 1, 1),
+    );
+    enc2.end_encoding();
+    cmd2.commit();
+    cmd2.wait_until_completed();
+
+    // CPU reference with partial RoPE (rotary_dim=64) + sliding_window=4
+    let rope_cpu = |vec: &[f32], pos: usize| -> Vec<f32> {
+        let mut out = vec.to_vec();
+        let half = rotary_dim / 2;
+        for i in 0..half {
+            let freq = (pos as f32) * rope_theta.powf(-(2.0 * i as f32) / (rotary_dim as f32));
+            let (c, s) = (freq.cos(), freq.sin());
+            let x0 = out[i];
+            let x1 = out[i + half];
+            out[i] = x0 * c - x1 * s;
+            out[i + half] = x0 * s + x1 * c;
+        }
+        out
+    };
+    let q_rot: Vec<Vec<Vec<f32>>> = (0..m_toks)
+        .map(|t| {
+            (0..num_q_heads)
+                .map(|h| rope_cpu(&q_raw[t][h * d..(h + 1) * d], t))
+                .collect()
+        })
+        .collect();
+    let k_rot: Vec<Vec<f32>> = (0..m_toks).map(|t| rope_cpu(&k_raw[t][0..d], t)).collect();
+
+    // Check unrotated Q tail [64..256) remained untouched and pair [0..64) rotated properly
+    let q_gpu = unsafe {
+        std::slice::from_raw_parts(q_buf.contents() as *const u16, m_toks * num_q_heads * d)
+    };
+    for i in 0..d {
+        let gpu = kriya_core::quantizer::bf16_bits_to_f32(q_gpu[(5 * num_q_heads) * d + i]);
+        let cpu = q_rot[5][0][i];
+        assert!(
+            (cpu - gpu).abs() < 0.02,
+            "partial rope q[5,0,{i}]: cpu={cpu}, gpu={gpu}"
+        );
+    }
+
+    let attn_gpu = unsafe {
+        std::slice::from_raw_parts(attn_out.contents() as *const u16, m_toks * num_q_heads * d)
+    };
+    let sm_scale = 1.0 / (d as f32).sqrt();
+    for t in 0..m_toks {
+        let k_start = t.saturating_sub(window - 1);
+        for h in 0..num_q_heads {
+            let mut weights = Vec::with_capacity(t - k_start + 1);
+            let mut max_s = f32::NEG_INFINITY;
+            for k_vec in k_rot.iter().take(t + 1).skip(k_start) {
+                let s: f32 = q_rot[t][h]
+                    .iter()
+                    .zip(k_vec)
+                    .map(|(a, b)| a * b)
+                    .sum::<f32>()
+                    * sm_scale;
+                max_s = max_s.max(s);
+                weights.push(s);
+            }
+            let mut denom = 0.0f32;
+            for w in &mut weights {
+                *w = (*w - max_s).exp();
+                denom += *w;
+            }
+            for i in 0..d {
+                let mut cpu = 0.0f32;
+                for (offset, kp) in (k_start..=t).enumerate() {
+                    cpu += (weights[offset] / denom) * v_raw[kp][i];
+                }
+                let gpu = kriya_core::quantizer::bf16_bits_to_f32(
+                    attn_gpu[(t * num_q_heads + h) * d + i],
+                );
+                assert!(
+                    (cpu - gpu).abs() < 0.03,
+                    "d256 sw attn t={t} h={h} i={i}: cpu={cpu}, gpu={gpu}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_spark_executor_new_compiles() {
+    let Some(_) = require_metal_device() else {
+        return;
+    };
+    let desc = kriya_core::descriptor::ModelArchDescriptor::spark_x2_6_4b();
+    let exec = kriya_backend_metal::encoder::MetalExecutor::new(
+        &desc,
+        workspace_kernels_dir(),
+        None,
+        64,
+        16,
+    );
+    assert!(
+        exec.is_ok(),
+        "Spark MetalExecutor::new failed: {:?}",
+        exec.err()
+    );
 }

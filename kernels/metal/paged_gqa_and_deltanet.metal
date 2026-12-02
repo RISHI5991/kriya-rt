@@ -60,12 +60,16 @@ struct CtaWorkTile {
 struct BsrGqaParams {
     uint num_q_heads;
     uint num_kv_heads;
-    uint head_dim;              // e.g., 128
+    uint head_dim;              // e.g., 128 or 256
     uint block_size_tokens;     // e.g., 16 tokens per physical KV block
     uint max_split_k_tiles;     // Maximum split-K tiles per request for scratch indexing
     uint max_query_tokens;      // Maximum query tokens in prefill batch (for bounds check)
     float sm_scale;             // 1.0 / sqrt(head_dim)
     float logit_softcap;        // > 0.0 if soft-capping enabled (e.g., Gemma), else 0.0
+    uint sliding_window;        // > 0 for sliding-window causal attention, 0 = full causal
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
 };
 
 /// Parameters for Fused QK-Norm + RoPE + Paged KV Write.
@@ -166,11 +170,12 @@ kernel void fused_qknorm_rope_and_kv_append(
         kv_dst_base = ((phys_blk_id * params.block_size_tokens + slot_in_blk) * params.num_kv_heads + local_head) * D;
     }
 
-    // 2. Apply RMSNorm + RoPE on pairs (d, d + half_rot) and write out
-    const uint half_d = D / 2u;
-    for (uint pair_i = lane_id; pair_i < half_d; pair_i += 32u) {
+    // 2. Apply RMSNorm + RoPE on pairs (d, d + half_rot) inside [0, rotary_dim)
+    const uint rot_half = (half_rot > 0u && half_rot * 2u <= D) ? half_rot : (D / 2u);
+    const uint rot_dim = rot_half * 2u;
+    for (uint pair_i = lane_id; pair_i < rot_half; pair_i += 32u) {
         uint d0 = pair_i;
-        uint d1 = pair_i + half_d;
+        uint d1 = pair_i + rot_half;
 
         float x0, x1;
         if (is_q_head) {
@@ -191,25 +196,23 @@ kernel void fused_qknorm_rope_and_kv_append(
             }
         }
 
-        if (pair_i < half_rot) {
-            float cos_a, sin_a;
-            if (params.has_table != 0u && uint(pos) < params.max_seq_len && cos_sin_table != nullptr) {
-                float2 cs = cos_sin_table[uint(pos) * half_rot + pair_i];
-                cos_a = cs.x;
-                sin_a = cs.y;
-            } else {
-                float freq_exp = float(2u * pair_i) / float(params.rotary_dim);
-                float inv_freq = pow(params.rope_theta, -freq_exp);
-                float angle = pos * inv_freq;
-                cos_a = cos(angle);
-                sin_a = sin(angle);
-            }
-
-            float rot0 = fma(x0, cos_a, -x1 * sin_a);
-            float rot1 = fma(x0, sin_a,  x1 * cos_a);
-            x0 = rot0;
-            x1 = rot1;
+        float cos_a, sin_a;
+        if (params.has_table != 0u && uint(pos) < params.max_seq_len && cos_sin_table != nullptr) {
+            float2 cs = cos_sin_table[uint(pos) * rot_half + pair_i];
+            cos_a = cs.x;
+            sin_a = cs.y;
+        } else {
+            float freq_exp = float(2u * pair_i) / float(rot_dim);
+            float inv_freq = pow(params.rope_theta, -freq_exp);
+            float angle = pos * inv_freq;
+            cos_a = cos(angle);
+            sin_a = sin(angle);
         }
+
+        float rot0 = fma(x0, cos_a, -x1 * sin_a);
+        float rot1 = fma(x0, sin_a,  x1 * cos_a);
+        x0 = rot0;
+        x1 = rot1;
 
         if (is_q_head) {
             uint q_base = (req_idx * params.num_q_heads + local_head) * D;
@@ -221,6 +224,26 @@ kernel void fused_qknorm_rope_and_kv_append(
             kv_cache_k[kv_dst_base + d1] = f32_to_bf16(x1);
             kv_cache_v[kv_dst_base + d0] = v_in[v_base + d0];
             kv_cache_v[kv_dst_base + d1] = v_in[v_base + d1];
+        }
+    }
+
+    // Pass-through for unrotated tail dimensions [rot_dim, D) when partial_rotary_factor < 1.0
+    for (uint d = rot_dim + lane_id; d < D; d += 32u) {
+        if (is_q_head) {
+            uint q_base = (req_idx * params.num_q_heads + local_head) * D;
+            float x = bf16_to_f32(q_inout[q_base + d]) * rms_scale;
+            if (params.apply_qk_norm != 0u) {
+                x *= bf16_to_f32(q_norm_weight[d]);
+            }
+            q_inout[q_base + d] = f32_to_bf16(x);
+        } else {
+            uint k_base = (req_idx * params.num_kv_heads + local_head) * D;
+            float x = bf16_to_f32(k_in[k_base + d]) * rms_scale;
+            if (params.apply_qk_norm != 0u) {
+                x *= bf16_to_f32(k_norm_weight[d]);
+            }
+            kv_cache_k[kv_dst_base + d] = f32_to_bf16(x);
+            kv_cache_v[kv_dst_base + d] = v_in[k_base + d];
         }
     }
 }
@@ -273,6 +296,13 @@ kernel void bsr_paged_gqa_decode_stage1(
     const uint total_req_blocks = uint(max(req_page_end - req_page_start, 0));
     const uint blk_end = min(tile.kv_block_start + tile.kv_block_count, total_req_blocks);
     const uint page_tokens = params.block_size_tokens;
+    const uint total_kv_len = (total_req_blocks > 0u)
+        ? ((total_req_blocks - 1u) * page_tokens + uint(max(last_page_len[req_idx], 1)))
+        : 0u;
+    const uint q_kv_pos = (total_kv_len > 0u) ? (total_kv_len - 1u) : 0u;
+    const uint min_k_pos = (params.sliding_window > 0u && q_kv_pos >= params.sliding_window)
+        ? (q_kv_pos + 1u - params.sliding_window)
+        : 0u;
 
     if (D == 64u) {
         // Fast path for head_dim = 64 (SmolLM2-135M, Llama-3-1B)
@@ -287,6 +317,9 @@ kernel void bsr_paged_gqa_decode_stage1(
         float l_i = 0.0f;
 
         for (uint log_blk = tile.kv_block_start; log_blk < blk_end; ++log_blk) {
+            if ((log_blk + 1u) * page_tokens <= min_k_pos) {
+                continue;
+            }
             const uint phys_blk = uint(page_indices[req_page_start + int(log_blk)]);
             const uint valid_tokens = (log_blk + 1u == total_req_blocks)
                 ? uint(max(last_page_len[req_idx], 1))
@@ -296,6 +329,9 @@ kernel void bsr_paged_gqa_decode_stage1(
             const uint tok_stride = params.num_kv_heads * D;
 
             for (uint tok = 0u; tok < valid_tokens; ++tok) {
+                if (log_blk * page_tokens + tok < min_k_pos) {
+                    continue;
+                }
                 const uint tok_offset = blk_base + tok * tok_stride;
 
                 // Coalesced 128-byte vector load of K across 32 lanes
@@ -355,6 +391,9 @@ kernel void bsr_paged_gqa_decode_stage1(
         float l_i = 0.0f;
 
         for (uint log_blk = tile.kv_block_start; log_blk < blk_end; ++log_blk) {
+            if ((log_blk + 1u) * page_tokens <= min_k_pos) {
+                continue;
+            }
             const uint phys_blk = uint(page_indices[req_page_start + int(log_blk)]);
             const uint valid_tokens = (log_blk + 1u == total_req_blocks)
                 ? uint(max(last_page_len[req_idx], 1))
@@ -364,6 +403,9 @@ kernel void bsr_paged_gqa_decode_stage1(
             const uint tok_stride = params.num_kv_heads * D;
 
             for (uint tok = 0u; tok < valid_tokens; ++tok) {
+                if (log_blk * page_tokens + tok < min_k_pos) {
+                    continue;
+                }
                 const uint tok_offset = blk_base + tok * tok_stride;
 
                 uint2 k_raw = *reinterpret_cast<device const uint2*>(kv_cache_k + tok_offset + d0);
@@ -415,6 +457,102 @@ kernel void bsr_paged_gqa_decode_stage1(
                 partial_lse[lse_idx] = m_i + log(max(l_i, 1e-12f));
             }
         }
+    } else if (D == 256u) {
+        // Fast vectorized path for head_dim = 256 (Spark-X2.5 / X2.6):
+        // 32 lanes x 8 elements = 256 elements (uint4 = 16-byte coalesced load per lane)
+        const uint d0 = lane_id * 8u;
+        float q_reg[8];
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            q_reg[i] = bf16_to_f32(q_in[q_base + d0 + i]) * params.sm_scale;
+        }
+
+        float out_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float m_i = -INFINITY;
+        float l_i = 0.0f;
+
+        for (uint log_blk = tile.kv_block_start; log_blk < blk_end; ++log_blk) {
+            if ((log_blk + 1u) * page_tokens <= min_k_pos) {
+                continue;
+            }
+            const uint phys_blk = uint(page_indices[req_page_start + int(log_blk)]);
+            const uint valid_tokens = (log_blk + 1u == total_req_blocks)
+                ? uint(max(last_page_len[req_idx], 1))
+                : page_tokens;
+
+            const uint blk_base = ((phys_blk * page_tokens) * params.num_kv_heads + kv_head) * D;
+            const uint tok_stride = params.num_kv_heads * D;
+
+            for (uint tok = 0u; tok < valid_tokens; ++tok) {
+                if (log_blk * page_tokens + tok < min_k_pos) {
+                    continue;
+                }
+                const uint tok_offset = blk_base + tok * tok_stride;
+
+                uint4 k_raw = *reinterpret_cast<device const uint4*>(kv_cache_k + tok_offset + d0);
+                float k0 = as_type<float>((k_raw.x & 0xFFFFu) << 16u);
+                float k1 = as_type<float>(k_raw.x & 0xFFFF0000u);
+                float k2 = as_type<float>((k_raw.y & 0xFFFFu) << 16u);
+                float k3 = as_type<float>(k_raw.y & 0xFFFF0000u);
+                float k4 = as_type<float>((k_raw.z & 0xFFFFu) << 16u);
+                float k5 = as_type<float>(k_raw.z & 0xFFFF0000u);
+                float k6 = as_type<float>((k_raw.w & 0xFFFFu) << 16u);
+                float k7 = as_type<float>(k_raw.w & 0xFFFF0000u);
+
+                float dot = fma(q_reg[0], k0, fma(q_reg[1], k1, fma(q_reg[2], k2, fma(q_reg[3], k3,
+                            fma(q_reg[4], k4, fma(q_reg[5], k5, fma(q_reg[6], k6, q_reg[7] * k7)))))));
+                float score = simd_sum(dot);
+                if (has_softcap) {
+                    score = safe_tanh(score / params.logit_softcap) * params.logit_softcap;
+                }
+
+                float m_new = max(m_i, score);
+                float alpha = exp(clamp(m_i - m_new, -80.0f, 0.0f));
+                float beta  = exp(clamp(score - m_new, -80.0f, 0.0f));
+                l_i = fma(l_i, alpha, beta);
+
+                uint4 v_raw = *reinterpret_cast<device const uint4*>(kv_cache_v + tok_offset + d0);
+                float v0 = as_type<float>((v_raw.x & 0xFFFFu) << 16u);
+                float v1 = as_type<float>(v_raw.x & 0xFFFF0000u);
+                float v2 = as_type<float>((v_raw.y & 0xFFFFu) << 16u);
+                float v3 = as_type<float>(v_raw.y & 0xFFFF0000u);
+                float v4 = as_type<float>((v_raw.z & 0xFFFFu) << 16u);
+                float v5 = as_type<float>(v_raw.z & 0xFFFF0000u);
+                float v6 = as_type<float>((v_raw.w & 0xFFFFu) << 16u);
+                float v7 = as_type<float>(v_raw.w & 0xFFFF0000u);
+
+                out_acc[0] = fma(out_acc[0], alpha, beta * v0);
+                out_acc[1] = fma(out_acc[1], alpha, beta * v1);
+                out_acc[2] = fma(out_acc[2], alpha, beta * v2);
+                out_acc[3] = fma(out_acc[3], alpha, beta * v3);
+                out_acc[4] = fma(out_acc[4], alpha, beta * v4);
+                out_acc[5] = fma(out_acc[5], alpha, beta * v5);
+                out_acc[6] = fma(out_acc[6], alpha, beta * v6);
+                out_acc[7] = fma(out_acc[7], alpha, beta * v7);
+                m_i = m_new;
+            }
+        }
+
+        if (tile.is_split_k == 0u) {
+            const float inv_l = 1.0f / max(l_i, 1e-12f);
+            uint p0 = (uint(f32_to_bf16(out_acc[1] * inv_l)) << 16u) | uint(f32_to_bf16(out_acc[0] * inv_l));
+            uint p1 = (uint(f32_to_bf16(out_acc[3] * inv_l)) << 16u) | uint(f32_to_bf16(out_acc[2] * inv_l));
+            uint p2 = (uint(f32_to_bf16(out_acc[5] * inv_l)) << 16u) | uint(f32_to_bf16(out_acc[4] * inv_l));
+            uint p3 = (uint(f32_to_bf16(out_acc[7] * inv_l)) << 16u) | uint(f32_to_bf16(out_acc[6] * inv_l));
+            *reinterpret_cast<device uint4*>(final_out + q_base + d0) = uint4(p0, p1, p2, p3);
+        } else {
+            const uint split_slot = tile_split_idx[tile_idx];
+            const uint lse_idx = ((req_idx * params.num_q_heads + q_head) * params.max_split_k_tiles) + split_slot;
+            const uint pout_base = lse_idx * D;
+            const float inv_l = 1.0f / max(l_i, 1e-12f);
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                partial_out[pout_base + d0 + i] = out_acc[i] * inv_l;
+            }
+            if (lane_id == 0u) {
+                partial_lse[lse_idx] = m_i + log(max(l_i, 1e-12f));
+            }
+        }
     } else {
         // Fallback for arbitrary D
         float q_reg[8];
@@ -428,6 +566,9 @@ kernel void bsr_paged_gqa_decode_stage1(
         float l_i = 0.0f;
 
         for (uint log_blk = tile.kv_block_start; log_blk < blk_end; ++log_blk) {
+            if ((log_blk + 1u) * page_tokens <= min_k_pos) {
+                continue;
+            }
             const uint phys_blk = uint(page_indices[req_page_start + int(log_blk)]);
             const uint valid_tokens = (log_blk + 1u == total_req_blocks)
                 ? uint(max(last_page_len[req_idx], 1))
@@ -437,6 +578,9 @@ kernel void bsr_paged_gqa_decode_stage1(
             const uint tok_stride = params.num_kv_heads * D;
 
             for (uint tok = 0u; tok < valid_tokens; ++tok) {
+                if (log_blk * page_tokens + tok < min_k_pos) {
+                    continue;
+                }
                 const uint tok_offset = blk_base + tok * tok_stride;
                 float dot = 0.0f;
                 #pragma unroll
@@ -550,6 +694,18 @@ kernel void bsr_paged_gqa_prefill_stage1(
     const int req_page_start = page_indptr[q_max_pos];
     const int req_page_end   = page_indptr[q_max_pos + 1];
     const uint total_req_blocks = uint(max(req_page_end - req_page_start, 0));
+    const uint total_kv_len_max = (total_req_blocks > 0u)
+        ? ((total_req_blocks - 1u) * params.block_size_tokens + uint(max(last_page_len[q_max_pos], 1)))
+        : 0u;
+    const uint q_max_kv_pos = (total_kv_len_max > 0u) ? (total_kv_len_max - 1u) : 0u;
+    const uint past_len = (q_max_kv_pos >= q_max_pos) ? (q_max_kv_pos - q_max_pos) : 0u;
+    uint q_kv_pos[4];
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        q_kv_pos[i] = past_len + q_pos[i];
+    }
+    const uint W = params.sliding_window;
+    const uint min_k_pos_tile = (W > 0u && q_kv_pos[0] >= W) ? (q_kv_pos[0] + 1u - W) : 0u;
 
     if (D == 64u) {
         // Fast path for head_dim = 64 (SmolLM2-135M, Llama-3-1B)
@@ -579,8 +735,11 @@ kernel void bsr_paged_gqa_prefill_stage1(
         const uint total_quads = 16u * quads_per_tok;
 
         for (uint log_blk = 0; log_blk < total_req_blocks; ++log_blk) {
-            if (log_blk * params.block_size_tokens > q_max_pos) {
+            if (log_blk * params.block_size_tokens > q_max_kv_pos) {
                 break;
+            }
+            if ((log_blk + 1u) * params.block_size_tokens <= min_k_pos_tile) {
+                continue;
             }
 
             const uint phys_blk = uint(page_indices[req_page_start + int(log_blk)]);
@@ -604,7 +763,7 @@ kernel void bsr_paged_gqa_prefill_stage1(
 
             for (uint tok = 0u; tok < params.block_size_tokens; ++tok) {
                 uint token_seq_pos = log_blk * params.block_size_tokens + tok;
-                if (token_seq_pos > q_max_pos) {
+                if (token_seq_pos > q_max_kv_pos) {
                     break;
                 }
 
@@ -616,7 +775,7 @@ kernel void bsr_paged_gqa_prefill_stage1(
                 float dot[4];
                 #pragma unroll
                 for (uint i = 0u; i < 4u; ++i) {
-                    dot[i] = (q_valid[i] && token_seq_pos <= q_pos[i])
+                    dot[i] = (q_valid[i] && token_seq_pos <= q_kv_pos[i] && (W == 0u || (token_seq_pos + W) > q_kv_pos[i]))
                         ? fma(q_reg[i][0], k0, q_reg[i][1] * k1)
                         : 0.0f;
                 }
@@ -636,7 +795,7 @@ kernel void bsr_paged_gqa_prefill_stage1(
 
                 #pragma unroll
                 for (uint i = 0u; i < 4u; ++i) {
-                    if (q_valid[i] && token_seq_pos <= q_pos[i]) {
+                    if (q_valid[i] && token_seq_pos <= q_kv_pos[i] && (W == 0u || (token_seq_pos + W) > q_kv_pos[i])) {
                         float m_new = max(m_i[i], score[i]);
                         float alpha = exp(clamp(m_i[i] - m_new, -80.0f, 0.0f));
                         float beta  = exp(clamp(score[i] - m_new, -80.0f, 0.0f));
@@ -687,8 +846,11 @@ kernel void bsr_paged_gqa_prefill_stage1(
         const uint total_quads = 16u * quads_per_tok;
 
         for (uint log_blk = 0; log_blk < total_req_blocks; ++log_blk) {
-            if (log_blk * params.block_size_tokens > q_max_pos) {
+            if (log_blk * params.block_size_tokens > q_max_kv_pos) {
                 break;
+            }
+            if ((log_blk + 1u) * params.block_size_tokens <= min_k_pos_tile) {
+                continue;
             }
 
             const uint phys_blk = uint(page_indices[req_page_start + int(log_blk)]);
@@ -712,7 +874,7 @@ kernel void bsr_paged_gqa_prefill_stage1(
 
             for (uint tok = 0u; tok < params.block_size_tokens; ++tok) {
                 uint token_seq_pos = log_blk * params.block_size_tokens + tok;
-                if (token_seq_pos > q_max_pos) {
+                if (token_seq_pos > q_max_kv_pos) {
                     break;
                 }
 
@@ -726,7 +888,7 @@ kernel void bsr_paged_gqa_prefill_stage1(
                 float dot[4];
                 #pragma unroll
                 for (uint i = 0u; i < 4u; ++i) {
-                    dot[i] = (q_valid[i] && token_seq_pos <= q_pos[i])
+                    dot[i] = (q_valid[i] && token_seq_pos <= q_kv_pos[i] && (W == 0u || (token_seq_pos + W) > q_kv_pos[i]))
                         ? fma(q_reg[i][0], k0, fma(q_reg[i][1], k1, fma(q_reg[i][2], k2, q_reg[i][3] * k3)))
                         : 0.0f;
                 }
@@ -748,7 +910,7 @@ kernel void bsr_paged_gqa_prefill_stage1(
 
                 #pragma unroll
                 for (uint i = 0u; i < 4u; ++i) {
-                    if (q_valid[i] && token_seq_pos <= q_pos[i]) {
+                    if (q_valid[i] && token_seq_pos <= q_kv_pos[i] && (W == 0u || (token_seq_pos + W) > q_kv_pos[i])) {
                         float m_new = max(m_i[i], score[i]);
                         float alpha = exp(clamp(m_i[i] - m_new, -80.0f, 0.0f));
                         float beta  = exp(clamp(score[i] - m_new, -80.0f, 0.0f));
@@ -782,6 +944,11 @@ kernel void bsr_paged_gqa_prefill_stage1(
         const int s_page_start = page_indptr[q_pos_single];
         const int s_page_end   = page_indptr[q_pos_single + 1];
         const uint s_req_blocks = uint(max(s_page_end - s_page_start, 0));
+        const uint s_kv_len = (s_req_blocks > 0u)
+            ? ((s_req_blocks - 1u) * params.block_size_tokens + uint(max(last_page_len[q_pos_single], 1)))
+            : 0u;
+        const uint s_kv_pos = (s_kv_len > 0u) ? (s_kv_len - 1u) : 0u;
+        const uint s_min_k = (W > 0u && s_kv_pos >= W) ? (s_kv_pos + 1u - W) : 0u;
 
         float q_reg[8];
         #pragma unroll
@@ -795,6 +962,9 @@ kernel void bsr_paged_gqa_prefill_stage1(
         float l_i = 0.0f;
 
         for (uint log_blk = 0; log_blk < s_req_blocks; ++log_blk) {
+            if ((log_blk + 1u) * params.block_size_tokens <= s_min_k) {
+                continue;
+            }
             const uint phys_blk = uint(page_indices[s_page_start + int(log_blk)]);
             const uint valid_tokens = (log_blk + 1u == s_req_blocks)
                 ? uint(max(last_page_len[q_pos_single], 1))
@@ -804,6 +974,9 @@ kernel void bsr_paged_gqa_prefill_stage1(
             const uint tok_stride = params.num_kv_heads * D;
 
             for (uint tok = 0u; tok < valid_tokens; ++tok) {
+                if (log_blk * params.block_size_tokens + tok < s_min_k) {
+                    continue;
+                }
                 const uint kv_offset = blk_base + tok * tok_stride;
                 float partial_dot = 0.0f;
                 #pragma unroll
@@ -893,6 +1066,18 @@ kernel void bsr_paged_gqa_prefill_stage1_bq8(
     const int req_page_start = page_indptr[q_max_pos];
     const int req_page_end   = page_indptr[q_max_pos + 1];
     const uint total_req_blocks = uint(max(req_page_end - req_page_start, 0));
+    const uint total_kv_len_max = (total_req_blocks > 0u)
+        ? ((total_req_blocks - 1u) * params.block_size_tokens + uint(max(last_page_len[q_max_pos], 1)))
+        : 0u;
+    const uint q_max_kv_pos = (total_kv_len_max > 0u) ? (total_kv_len_max - 1u) : 0u;
+    const uint past_len = (q_max_kv_pos >= q_max_pos) ? (q_max_kv_pos - q_max_pos) : 0u;
+    uint q_kv_pos[8];
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        q_kv_pos[i] = past_len + q_pos[i];
+    }
+    const uint W = params.sliding_window;
+    const uint min_k_pos_tile = (W > 0u && q_kv_pos[0] >= W) ? (q_kv_pos[0] + 1u - W) : 0u;
 
     if (D == 64u) {
         // Fast path for head_dim = 64 (SmolLM2-135M, Llama-3-1B)
@@ -922,8 +1107,11 @@ kernel void bsr_paged_gqa_prefill_stage1_bq8(
         const uint total_quads = 16u * quads_per_tok;
 
         for (uint log_blk = 0; log_blk < total_req_blocks; ++log_blk) {
-            if (log_blk * params.block_size_tokens > q_max_pos) {
+            if (log_blk * params.block_size_tokens > q_max_kv_pos) {
                 break;
+            }
+            if ((log_blk + 1u) * params.block_size_tokens <= min_k_pos_tile) {
+                continue;
             }
 
             const uint phys_blk = uint(page_indices[req_page_start + int(log_blk)]);
@@ -947,7 +1135,7 @@ kernel void bsr_paged_gqa_prefill_stage1_bq8(
 
             for (uint tok = 0u; tok < params.block_size_tokens; ++tok) {
                 uint token_seq_pos = log_blk * params.block_size_tokens + tok;
-                if (token_seq_pos > q_max_pos) {
+                if (token_seq_pos > q_max_kv_pos) {
                     break;
                 }
 
@@ -959,7 +1147,7 @@ kernel void bsr_paged_gqa_prefill_stage1_bq8(
                 float dot[8];
                 #pragma unroll
                 for (uint i = 0u; i < 8u; ++i) {
-                    dot[i] = (q_valid[i] && token_seq_pos <= q_pos[i])
+                    dot[i] = (q_valid[i] && token_seq_pos <= q_kv_pos[i] && (W == 0u || (token_seq_pos + W) > q_kv_pos[i]))
                         ? fma(q_reg[i][0], k0, q_reg[i][1] * k1)
                         : 0.0f;
                 }
@@ -979,7 +1167,7 @@ kernel void bsr_paged_gqa_prefill_stage1_bq8(
 
                 #pragma unroll
                 for (uint i = 0u; i < 8u; ++i) {
-                    if (q_valid[i] && token_seq_pos <= q_pos[i]) {
+                    if (q_valid[i] && token_seq_pos <= q_kv_pos[i] && (W == 0u || (token_seq_pos + W) > q_kv_pos[i])) {
                         float m_new = max(m_i[i], score[i]);
                         float alpha = exp(clamp(m_i[i] - m_new, -80.0f, 0.0f));
                         float beta  = exp(clamp(score[i] - m_new, -80.0f, 0.0f));
@@ -1030,8 +1218,11 @@ kernel void bsr_paged_gqa_prefill_stage1_bq8(
         const uint total_quads = 16u * quads_per_tok;
 
         for (uint log_blk = 0; log_blk < total_req_blocks; ++log_blk) {
-            if (log_blk * params.block_size_tokens > q_max_pos) {
+            if (log_blk * params.block_size_tokens > q_max_kv_pos) {
                 break;
+            }
+            if ((log_blk + 1u) * params.block_size_tokens <= min_k_pos_tile) {
+                continue;
             }
 
             const uint phys_blk = uint(page_indices[req_page_start + int(log_blk)]);
@@ -1055,7 +1246,7 @@ kernel void bsr_paged_gqa_prefill_stage1_bq8(
 
             for (uint tok = 0u; tok < params.block_size_tokens; ++tok) {
                 uint token_seq_pos = log_blk * params.block_size_tokens + tok;
-                if (token_seq_pos > q_max_pos) {
+                if (token_seq_pos > q_max_kv_pos) {
                     break;
                 }
 
@@ -1069,7 +1260,7 @@ kernel void bsr_paged_gqa_prefill_stage1_bq8(
                 float dot[8];
                 #pragma unroll
                 for (uint i = 0u; i < 8u; ++i) {
-                    dot[i] = (q_valid[i] && token_seq_pos <= q_pos[i])
+                    dot[i] = (q_valid[i] && token_seq_pos <= q_kv_pos[i] && (W == 0u || (token_seq_pos + W) > q_kv_pos[i]))
                         ? fma(q_reg[i][0], k0, fma(q_reg[i][1], k1, fma(q_reg[i][2], k2, q_reg[i][3] * k3)))
                         : 0.0f;
                 }
@@ -1091,7 +1282,7 @@ kernel void bsr_paged_gqa_prefill_stage1_bq8(
 
                 #pragma unroll
                 for (uint i = 0u; i < 8u; ++i) {
-                    if (q_valid[i] && token_seq_pos <= q_pos[i]) {
+                    if (q_valid[i] && token_seq_pos <= q_kv_pos[i] && (W == 0u || (token_seq_pos + W) > q_kv_pos[i])) {
                         float m_new = max(m_i[i], score[i]);
                         float alpha = exp(clamp(m_i[i] - m_new, -80.0f, 0.0f));
                         float beta  = exp(clamp(score[i] - m_new, -80.0f, 0.0f));
@@ -1126,6 +1317,11 @@ kernel void bsr_paged_gqa_prefill_stage1_bq8(
             const int s_page_start = page_indptr[q_pos_single];
             const int s_page_end   = page_indptr[q_pos_single + 1];
             const uint s_req_blocks = uint(max(s_page_end - s_page_start, 0));
+            const uint s_kv_len = (s_req_blocks > 0u)
+                ? ((s_req_blocks - 1u) * params.block_size_tokens + uint(max(last_page_len[q_pos_single], 1)))
+                : 0u;
+            const uint s_kv_pos = (s_kv_len > 0u) ? (s_kv_len - 1u) : 0u;
+            const uint s_min_k = (W > 0u && s_kv_pos >= W) ? (s_kv_pos + 1u - W) : 0u;
 
             float q_reg[8];
             #pragma unroll
@@ -1139,6 +1335,9 @@ kernel void bsr_paged_gqa_prefill_stage1_bq8(
             float l_i_single = 0.0f;
 
             for (uint log_blk = 0; log_blk < s_req_blocks; ++log_blk) {
+                if ((log_blk + 1u) * params.block_size_tokens <= s_min_k) {
+                    continue;
+                }
                 const uint phys_blk = uint(page_indices[s_page_start + int(log_blk)]);
                 const uint valid_tokens = (log_blk + 1u == s_req_blocks)
                     ? uint(max(last_page_len[q_pos_single], 1))
@@ -1148,6 +1347,9 @@ kernel void bsr_paged_gqa_prefill_stage1_bq8(
                 const uint tok_stride = params.num_kv_heads * D;
 
                 for (uint tok = 0u; tok < valid_tokens; ++tok) {
+                    if (log_blk * params.block_size_tokens + tok < s_min_k) {
+                        continue;
+                    }
                     const uint kv_offset = blk_base + tok * tok_stride;
                     float partial_dot = 0.0f;
                     #pragma unroll
@@ -1187,6 +1389,200 @@ kernel void bsr_paged_gqa_prefill_stage1_bq8(
                     final_out[q_base + elem_d] = f32_to_bf16(out_acc_single[d] * inv_l);
                 }
             }
+        }
+    }
+}
+
+/// Dedicated 2D Block-Tiled Causal/Sliding-Window FlashAttention Prefill Kernel for D = 256 (Spark-X2.5/2.6).
+/// Uses 4 query tokens per threadgroup, 16 KB threadgroup SRAM (16x256 K + V), and coalesced 128-bit uint4 reads.
+kernel void bsr_paged_gqa_prefill_d256(
+    device const ushort*           q_in            [[buffer(0)]],
+    device const ushort*           kv_cache_k      [[buffer(1)]],
+    device const ushort*           kv_cache_v      [[buffer(2)]],
+    device const int*              page_indptr     [[buffer(3)]],
+    device const int*              page_indices    [[buffer(4)]],
+    device const int*              last_page_len   [[buffer(5)]],
+    device const CtaWorkTile*      cta_tiles       [[buffer(6)]],
+    device const uint*             tile_split_idx  [[buffer(7)]],
+    device ushort*                 final_out       [[buffer(8)]],
+    device float*                  partial_out     [[buffer(9)]],
+    device float*                  partial_lse     [[buffer(10)]],
+    constant BsrGqaParams&         params          [[buffer(11)]],
+    uint3                          tgp_id          [[threadgroup_position_in_grid]],
+    uint                           simd_id         [[simdgroup_index_in_threadgroup]],
+    uint                           lane_id         [[thread_index_in_simdgroup]]
+) {
+    (void)cta_tiles;
+    (void)tile_split_idx;
+    (void)partial_out;
+    (void)partial_lse;
+
+    const uint q_tile     = tgp_id.x;
+    const uint q_base_pos = q_tile * 4u;
+    const uint kv_head    = tgp_id.y;
+    const uint gqa_ratio  = params.num_q_heads / params.num_kv_heads;
+    const uint D          = 256u;
+    const uint tid        = simd_id * 32u + lane_id;
+    const uint threads_in_tgp = gqa_ratio * 32u;
+
+    threadgroup ushort s_k[16 * 256];
+    threadgroup ushort s_v[16 * 256];
+
+    if (simd_id >= gqa_ratio || q_base_pos >= params.max_query_tokens) {
+        return;
+    }
+    const uint q_head = kv_head * gqa_ratio + simd_id;
+
+    uint q_pos[4];
+    bool q_valid[4];
+    uint q_max_pos = q_base_pos;
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        q_pos[i] = q_base_pos + i;
+        q_valid[i] = (q_pos[i] < params.max_query_tokens);
+        if (q_valid[i]) q_max_pos = q_pos[i];
+    }
+
+    const int req_page_start = page_indptr[q_max_pos];
+    const int req_page_end   = page_indptr[q_max_pos + 1];
+    const uint total_req_blocks = uint(max(req_page_end - req_page_start, 0));
+    const uint total_kv_len_max = (total_req_blocks > 0u)
+        ? ((total_req_blocks - 1u) * params.block_size_tokens + uint(max(last_page_len[q_max_pos], 1)))
+        : 0u;
+    const uint q_max_kv_pos = (total_kv_len_max > 0u) ? (total_kv_len_max - 1u) : 0u;
+    const uint past_len = (q_max_kv_pos >= q_max_pos) ? (q_max_kv_pos - q_max_pos) : 0u;
+    uint q_kv_pos[4];
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        q_kv_pos[i] = past_len + q_pos[i];
+    }
+    const uint W = params.sliding_window;
+    const uint min_k_pos_tile = (W > 0u && q_kv_pos[0] >= W) ? (q_kv_pos[0] + 1u - W) : 0u;
+
+    const uint d0 = lane_id * 8u;
+    float q_reg[4][8];
+    float out_acc[4][8];
+    float m_i[4];
+    float l_i[4];
+
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        m_i[i] = -INFINITY;
+        l_i[i] = 0.0f;
+        #pragma unroll
+        for (uint d = 0u; d < 8u; ++d) {
+            out_acc[i][d] = 0.0f;
+            q_reg[i][d] = q_valid[i]
+                ? (bf16_to_f32(q_in[(q_pos[i] * params.num_q_heads + q_head) * D + d0 + d]) * params.sm_scale)
+                : 0.0f;
+        }
+    }
+
+    const uint quads_per_tok = 64u;
+    const uint total_quads   = 16u * quads_per_tok;
+
+    for (uint log_blk = 0u; log_blk < total_req_blocks; ++log_blk) {
+        if (log_blk * params.block_size_tokens > q_max_kv_pos) {
+            break;
+        }
+        if ((log_blk + 1u) * params.block_size_tokens <= min_k_pos_tile) {
+            continue;
+        }
+
+        const uint phys_blk = uint(page_indices[req_page_start + int(log_blk)]);
+        const uint blk_base = ((phys_blk * params.block_size_tokens) * params.num_kv_heads + kv_head) * D;
+        const uint tok_stride = params.num_kv_heads * D;
+
+        for (uint quad_idx = tid; quad_idx < total_quads; quad_idx += threads_in_tgp) {
+            uint tok = quad_idx / quads_per_tok;
+            uint d = (quad_idx % quads_per_tok) * 4u;
+            uint dram_offset = blk_base + tok * tok_stride + d;
+            uint sram_offset = tok * 256u + d;
+
+            *reinterpret_cast<threadgroup uint2*>(s_k + sram_offset) =
+                *reinterpret_cast<device const uint2*>(kv_cache_k + dram_offset);
+            *reinterpret_cast<threadgroup uint2*>(s_v + sram_offset) =
+                *reinterpret_cast<device const uint2*>(kv_cache_v + dram_offset);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint tok = 0u; tok < params.block_size_tokens; ++tok) {
+            uint token_seq_pos = log_blk * params.block_size_tokens + tok;
+            if (token_seq_pos > q_max_kv_pos) {
+                break;
+            }
+
+            const uint sram_offset = tok * 256u + d0;
+            uint4 k_raw = *reinterpret_cast<threadgroup const uint4*>(s_k + sram_offset);
+            float k0 = as_type<float>((k_raw.x & 0xFFFFu) << 16u);
+            float k1 = as_type<float>(k_raw.x & 0xFFFF0000u);
+            float k2 = as_type<float>((k_raw.y & 0xFFFFu) << 16u);
+            float k3 = as_type<float>(k_raw.y & 0xFFFF0000u);
+            float k4 = as_type<float>((k_raw.z & 0xFFFFu) << 16u);
+            float k5 = as_type<float>(k_raw.z & 0xFFFF0000u);
+            float k6 = as_type<float>((k_raw.w & 0xFFFFu) << 16u);
+            float k7 = as_type<float>(k_raw.w & 0xFFFF0000u);
+
+            float dot[4];
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                dot[i] = (q_valid[i] && token_seq_pos <= q_kv_pos[i] && (W == 0u || (token_seq_pos + W) > q_kv_pos[i]))
+                    ? fma(q_reg[i][0], k0, fma(q_reg[i][1], k1, fma(q_reg[i][2], k2, fma(q_reg[i][3], k3,
+                          fma(q_reg[i][4], k4, fma(q_reg[i][5], k5, fma(q_reg[i][6], k6, q_reg[i][7] * k7)))))))
+                    : 0.0f;
+            }
+
+            float score[4];
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                score[i] = simd_sum(dot[i]);
+                if (params.logit_softcap > 0.0f) {
+                    score[i] = safe_tanh(score[i] / params.logit_softcap) * params.logit_softcap;
+                }
+            }
+
+            uint4 v_raw = *reinterpret_cast<threadgroup const uint4*>(s_v + sram_offset);
+            float v0 = as_type<float>((v_raw.x & 0xFFFFu) << 16u);
+            float v1 = as_type<float>(v_raw.x & 0xFFFF0000u);
+            float v2 = as_type<float>((v_raw.y & 0xFFFFu) << 16u);
+            float v3 = as_type<float>(v_raw.y & 0xFFFF0000u);
+            float v4 = as_type<float>((v_raw.z & 0xFFFFu) << 16u);
+            float v5 = as_type<float>(v_raw.z & 0xFFFF0000u);
+            float v6 = as_type<float>((v_raw.w & 0xFFFFu) << 16u);
+            float v7 = as_type<float>(v_raw.w & 0xFFFF0000u);
+
+            #pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                if (q_valid[i] && token_seq_pos <= q_kv_pos[i] && (W == 0u || (token_seq_pos + W) > q_kv_pos[i])) {
+                    float m_new = max(m_i[i], score[i]);
+                    float alpha = exp(clamp(m_i[i] - m_new, -80.0f, 0.0f));
+                    float beta  = exp(clamp(score[i] - m_new, -80.0f, 0.0f));
+                    l_i[i] = fma(l_i[i], alpha, beta);
+                    out_acc[i][0] = fma(out_acc[i][0], alpha, beta * v0);
+                    out_acc[i][1] = fma(out_acc[i][1], alpha, beta * v1);
+                    out_acc[i][2] = fma(out_acc[i][2], alpha, beta * v2);
+                    out_acc[i][3] = fma(out_acc[i][3], alpha, beta * v3);
+                    out_acc[i][4] = fma(out_acc[i][4], alpha, beta * v4);
+                    out_acc[i][5] = fma(out_acc[i][5], alpha, beta * v5);
+                    out_acc[i][6] = fma(out_acc[i][6], alpha, beta * v6);
+                    out_acc[i][7] = fma(out_acc[i][7], alpha, beta * v7);
+                    m_i[i] = m_new;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        if (q_valid[i]) {
+            const uint qi_base = (q_pos[i] * params.num_q_heads + q_head) * D;
+            const float inv_l = 1.0f / max(l_i[i], 1e-12f);
+            uint p0 = (uint(f32_to_bf16(out_acc[i][1] * inv_l)) << 16u) | uint(f32_to_bf16(out_acc[i][0] * inv_l));
+            uint p1 = (uint(f32_to_bf16(out_acc[i][3] * inv_l)) << 16u) | uint(f32_to_bf16(out_acc[i][2] * inv_l));
+            uint p2 = (uint(f32_to_bf16(out_acc[i][5] * inv_l)) << 16u) | uint(f32_to_bf16(out_acc[i][4] * inv_l));
+            uint p3 = (uint(f32_to_bf16(out_acc[i][7] * inv_l)) << 16u) | uint(f32_to_bf16(out_acc[i][6] * inv_l));
+            *reinterpret_cast<device uint4*>(final_out + qi_base + d0) = uint4(p0, p1, p2, p3);
         }
     }
 }
@@ -2013,9 +2409,11 @@ kernel void apply_rope_inplace(
         ? rsqrt((sum_sq / float(D)) + params.rms_eps)
         : 1.0f;
 
-    for (uint pair_i = lane_id; pair_i < half_d; pair_i += 32u) {
+    const uint rot_half = (half_rot > 0u && half_rot * 2u <= D) ? half_rot : (D / 2u);
+    const uint rot_dim = rot_half * 2u;
+    for (uint pair_i = lane_id; pair_i < rot_half; pair_i += 32u) {
         uint d0 = pair_i;
-        uint d1 = pair_i + half_d;
+        uint d1 = pair_i + rot_half;
 
         float x0, x1;
         if (is_q_head) {
@@ -2036,25 +2434,23 @@ kernel void apply_rope_inplace(
             }
         }
 
-        if (pair_i < half_rot) {
-            float cos_a, sin_a;
-            if (params.has_table != 0u && uint(pos) < params.max_seq_len && cos_sin_table != nullptr) {
-                float2 cs = cos_sin_table[uint(pos) * half_rot + pair_i];
-                cos_a = cs.x;
-                sin_a = cs.y;
-            } else {
-                float freq_exp = float(2u * pair_i) / float(params.rotary_dim);
-                float inv_freq = pow(params.rope_theta, -freq_exp);
-                float angle = pos * inv_freq;
-                cos_a = cos(angle);
-                sin_a = sin(angle);
-            }
-
-            float rot0 = fma(x0, cos_a, -x1 * sin_a);
-            float rot1 = fma(x0, sin_a,  x1 * cos_a);
-            x0 = rot0;
-            x1 = rot1;
+        float cos_a, sin_a;
+        if (params.has_table != 0u && uint(pos) < params.max_seq_len && cos_sin_table != nullptr) {
+            float2 cs = cos_sin_table[uint(pos) * rot_half + pair_i];
+            cos_a = cs.x;
+            sin_a = cs.y;
+        } else {
+            float freq_exp = float(2u * pair_i) / float(rot_dim);
+            float inv_freq = pow(params.rope_theta, -freq_exp);
+            float angle = pos * inv_freq;
+            cos_a = cos(angle);
+            sin_a = sin(angle);
         }
+
+        float rot0 = fma(x0, cos_a, -x1 * sin_a);
+        float rot1 = fma(x0, sin_a,  x1 * cos_a);
+        x0 = rot0;
+        x1 = rot1;
 
         if (is_q_head) {
             uint q_base = (token_idx * params.num_q_heads + local_head) * D;
@@ -2064,6 +2460,24 @@ kernel void apply_rope_inplace(
             uint k_base = (token_idx * params.num_kv_heads + local_head) * D;
             k_inout[k_base + d0] = f32_to_bf16(x0);
             k_inout[k_base + d1] = f32_to_bf16(x1);
+        }
+    }
+
+    for (uint d = rot_dim + lane_id; d < D; d += 32u) {
+        if (is_q_head) {
+            uint q_base = (token_idx * params.num_q_heads + local_head) * D;
+            float x = bf16_to_f32(q_inout[q_base + d]) * rms_scale;
+            if (params.apply_qk_norm != 0u) {
+                x *= bf16_to_f32(q_norm_weight[d]);
+            }
+            q_inout[q_base + d] = f32_to_bf16(x);
+        } else {
+            uint k_base = (token_idx * params.num_kv_heads + local_head) * D;
+            float x = bf16_to_f32(k_inout[k_base + d]) * rms_scale;
+            if (params.apply_qk_norm != 0u) {
+                x *= bf16_to_f32(k_norm_weight[d]);
+            }
+            k_inout[k_base + d] = f32_to_bf16(x);
         }
     }
 }
@@ -2121,9 +2535,11 @@ kernel void fused_qknorm_rope_and_kv_append_int8(
     float max_abs_v = 1e-6f;
     device const ushort* v_src = v_in + (token_idx * params.num_kv_heads + local_head) * D;
 
-    for (uint pair_i = lane_id; pair_i < half_d; pair_i += 32u) {
+    const uint rot_half = (half_rot > 0u && half_rot * 2u <= D) ? half_rot : (D / 2u);
+    const uint rot_dim = rot_half * 2u;
+    for (uint pair_i = lane_id; pair_i < rot_half; pair_i += 32u) {
         uint d0 = pair_i;
-        uint d1 = pair_i + half_d;
+        uint d1 = pair_i + rot_half;
         float x0 = bf16_to_f32(target_ptr[d0]) * rms_scale;
         float x1 = bf16_to_f32(target_ptr[d1]) * rms_scale;
         if (params.apply_qk_norm != 0u) {
@@ -2132,23 +2548,22 @@ kernel void fused_qknorm_rope_and_kv_append_int8(
             x1 *= bf16_to_f32(nw[d1]);
         }
 
-        if (pair_i < half_rot) {
-            float cos_a, sin_a;
-            if (params.has_table != 0u && uint(pos) < params.max_seq_len && cos_sin_table != nullptr) {
-                float2 cs = cos_sin_table[uint(pos) * half_rot + pair_i];
-                cos_a = cs.x;
-                sin_a = cs.y;
-            } else {
-                float freq_exp = float(2u * pair_i) / float(max(params.rotary_dim, D));
-                float angle = pos * pow(params.rope_theta, -freq_exp);
-                cos_a = cos(angle);
-                sin_a = sin(angle);
-            }
-            float r0 = fma(x0, cos_a, -x1 * sin_a);
-            float r1 = fma(x0, sin_a,  x1 * cos_a);
-            x0 = r0;
-            x1 = r1;
+        float cos_a, sin_a;
+        if (params.has_table != 0u && uint(pos) < params.max_seq_len && cos_sin_table != nullptr) {
+            float2 cs = cos_sin_table[uint(pos) * rot_half + pair_i];
+            cos_a = cs.x;
+            sin_a = cs.y;
+        } else {
+            float freq_exp = float(2u * pair_i) / float(rot_dim);
+            float angle = pos * pow(params.rope_theta, -freq_exp);
+            cos_a = cos(angle);
+            sin_a = sin(angle);
         }
+        float r0 = fma(x0, cos_a, -x1 * sin_a);
+        float r1 = fma(x0, sin_a,  x1 * cos_a);
+        x0 = r0;
+        x1 = r1;
+
         target_ptr[d0] = f32_to_bf16(x0);
         target_ptr[d1] = f32_to_bf16(x1);
         if (!is_q_head) {
@@ -2156,6 +2571,19 @@ kernel void fused_qknorm_rope_and_kv_append_int8(
             float v0 = bf16_to_f32(v_src[d0]);
             float v1 = bf16_to_f32(v_src[d1]);
             max_abs_v = max(max_abs_v, max(abs(v0), abs(v1)));
+        }
+    }
+
+    for (uint d = rot_dim + lane_id; d < D; d += 32u) {
+        float x = bf16_to_f32(target_ptr[d]) * rms_scale;
+        if (params.apply_qk_norm != 0u) {
+            device const ushort* nw = is_q_head ? q_norm_w : k_norm_w;
+            x *= bf16_to_f32(nw[d]);
+        }
+        target_ptr[d] = f32_to_bf16(x);
+        if (!is_q_head) {
+            max_abs_k = max(max_abs_k, abs(x));
+            max_abs_v = max(max_abs_v, abs(bf16_to_f32(v_src[d])));
         }
     }
 
@@ -2218,10 +2646,17 @@ kernel void bsr_paged_gqa_decode_stage1_int8(
     const int req_page_end   = page_indptr[req_idx + 1];
     const uint total_req_blocks = uint(max(req_page_end - req_page_start, 0));
     const uint blk_end = min(tile.kv_block_start + tile.kv_block_count, total_req_blocks);
-    const uint elems_per_lane = (D + 31u) / 32u;
+    const uint elems_per_lane = min((D + 31u) / 32u, 8u);
+    const uint total_kv_len = (total_req_blocks > 0u)
+        ? ((total_req_blocks - 1u) * params.block_size_tokens + uint(max(last_page_len[req_idx], 1)))
+        : 0u;
+    const uint q_kv_pos = (total_kv_len > 0u) ? (total_kv_len - 1u) : 0u;
+    const uint min_k_pos = (params.sliding_window > 0u && q_kv_pos >= params.sliding_window)
+        ? (q_kv_pos + 1u - params.sliding_window)
+        : 0u;
 
-    float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float out_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float q_reg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float out_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (uint e = 0u; e < elems_per_lane; ++e) {
         uint d = lane_id + e * 32u;
         if (d < D) q_reg[e] = bf16_to_f32(q_in[q_base + d]) * params.sm_scale;
@@ -2231,12 +2666,18 @@ kernel void bsr_paged_gqa_decode_stage1_int8(
     float l_i = 0.0f;
 
     for (uint log_blk = tile.kv_block_start; log_blk < blk_end; ++log_blk) {
+        if ((log_blk + 1u) * params.block_size_tokens <= min_k_pos) {
+            continue;
+        }
         const uint phys_blk = uint(page_indices[req_page_start + int(log_blk)]);
         const uint valid_tokens = (log_blk + 1u == total_req_blocks)
             ? uint(max(last_page_len[req_idx], 1))
             : params.block_size_tokens;
 
         for (uint tok = 0u; tok < valid_tokens; ++tok) {
+            if (log_blk * params.block_size_tokens + tok < min_k_pos) {
+                continue;
+            }
             uint head_slot_idx = (phys_blk * params.block_size_tokens + tok) * params.num_kv_heads + kv_head;
             float k_scale = float(kv_k_scales[head_slot_idx]);
             float v_scale = float(kv_v_scales[head_slot_idx]);
@@ -2309,14 +2750,21 @@ kernel void bsr_paged_gqa_prefill_stage1_int8(
     const uint kv_head   = q_head / gqa_ratio;
     const uint D         = params.head_dim;
     const uint q_base    = (q_idx * params.num_q_heads + q_head) * D;
-    const uint elems_per_lane = (D + 31u) / 32u;
+    const uint elems_per_lane = min((D + 31u) / 32u, 8u);
 
     const int req_page_start = page_indptr[q_idx];
     const int req_page_end   = page_indptr[q_idx + 1];
     const uint total_req_blocks = uint(max(req_page_end - req_page_start, 0));
+    const uint total_kv_len = (total_req_blocks > 0u)
+        ? ((total_req_blocks - 1u) * params.block_size_tokens + uint(max(last_page_len[q_idx], 1)))
+        : 0u;
+    const uint q_kv_pos = (total_kv_len > 0u) ? (total_kv_len - 1u) : 0u;
+    const uint min_k_pos = (params.sliding_window > 0u && q_kv_pos >= params.sliding_window)
+        ? (q_kv_pos + 1u - params.sliding_window)
+        : 0u;
 
-    float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float out_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float q_reg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float out_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (uint e = 0u; e < elems_per_lane; ++e) {
         uint d = lane_id + e * 32u;
         if (d < D) q_reg[e] = bf16_to_f32(q_in[q_base + d]) * params.sm_scale;
@@ -2326,12 +2774,18 @@ kernel void bsr_paged_gqa_prefill_stage1_int8(
     float l_i = 0.0f;
 
     for (uint log_blk = 0u; log_blk < total_req_blocks; ++log_blk) {
+        if ((log_blk + 1u) * params.block_size_tokens <= min_k_pos) {
+            continue;
+        }
         const uint phys_blk = uint(page_indices[req_page_start + int(log_blk)]);
         const uint valid_tokens = (log_blk + 1u == total_req_blocks)
             ? uint(max(last_page_len[q_idx], 1))
             : params.block_size_tokens;
 
         for (uint tok = 0u; tok < valid_tokens; ++tok) {
+            if (log_blk * params.block_size_tokens + tok < min_k_pos) {
+                continue;
+            }
             uint head_slot_idx = (phys_blk * params.block_size_tokens + tok) * params.num_kv_heads + kv_head;
             float k_scale = float(kv_k_scales[head_slot_idx]);
             float v_scale = float(kv_v_scales[head_slot_idx]);
