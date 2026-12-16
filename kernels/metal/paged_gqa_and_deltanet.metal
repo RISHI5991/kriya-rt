@@ -45,10 +45,10 @@ inline bool get_fc_zero_centered() {
 }
 
 // ============================================================================
-// 1. Shared Structures Matching `kriya-kv` (File #4) & `kriya-core` (File #2)
+// 1. Shared Structures Matching `vyom-kv` (File #4) & `vyom-core` (File #2)
 // ============================================================================
 
-/// Matches `CtaWorkTile` in `crates/kriya-kv/src/bsr_paged.rs`.
+/// Matches `CtaWorkTile` in `crates/vyom-kv/src/bsr_paged.rs`.
 struct CtaWorkTile {
     uint request_idx;
     uint kv_block_start;

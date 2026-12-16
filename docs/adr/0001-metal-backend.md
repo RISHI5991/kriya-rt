@@ -9,7 +9,7 @@ Common alternatives on macOS include:
 3. **Apple MLX**: High-level array framework in C++/Python. Excellent developer experience, but incurs interpreter overhead and does not support kernel-fused multi-tenant continuous scheduling.
 
 ## Decision
-KriyaRT implements a **pure native Metal compute backend** (`crates/kriya-backend-metal`) utilizing handcrafted MSL (Metal Shading Language) compute pipelines:
+Vyom implements a **pure native Metal compute backend** (`crates/vyom-metal`) utilizing handcrafted MSL (Metal Shading Language) compute pipelines:
 - In-register SIMDgroup reduction kernels (`simd_sum`, `simd_shuffle_down`).
 - Fused activation and projection kernels (`q4_g64_decode_fused_gate_up_swiglu_sub16`).
 - Direct pointer sharing with Apple Silicon Unified Memory without PCIe transfers.

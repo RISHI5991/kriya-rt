@@ -25,7 +25,7 @@ Permanent engineering rules for this repository. All contributors and coding age
 Before finishing **ANY** task, run and pass all three checks after your final edit:
 1. `cargo fmt --all --check`
 2. `cargo clippy --workspace --all-targets --locked -- -D warnings`
-3. `KRIYA_REQUIRE_METAL=1 cargo test --workspace --locked` *(update to `VYOM_REQUIRE_METAL=1` after Step 2 rename)*
+3. `VYOM_REQUIRE_METAL=1 cargo test --workspace --locked`
 
 ## 6. Repository Hygiene
 - **Never** commit `.audit/` or temporary benchmark/scratch artifacts.

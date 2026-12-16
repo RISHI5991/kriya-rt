@@ -26,7 +26,7 @@ Please describe the tests that you ran to verify your changes:
 - [ ] `cargo test --workspace` passed 100% across all crates
 - [ ] Real-world GPU execution verified with:
   ```bash
-  cargo test -p kriya-backend-metal --test real_world_validation -- --nocapture
+  cargo test -p vyom-metal --test real_world_validation -- --nocapture
   ```
 - [ ] Tested on physical Apple Silicon hardware (Specify: M1 / M2 / M3 / M4)
 

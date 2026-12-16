@@ -1,5 +1,5 @@
 // File: kernels/metal/q4_gemm_and_moe.metal
-//! Native Metal 4 Compute Kernels for KriyaRT:
+//! Native Metal 4 Compute Kernels for Vyom:
 //! 1. In-kernel Q4_G64 dequantization for M=1 Decode GEMV (memory-bandwidth-bound)
 //! 2. Threadgroup-tiled Q4_G64 Prefill GEMM (compute-bound)
 //! 3. 100% GPU-Resident MoE Routing (Top-K -> Histogram -> Prefix Scan -> Scatter)
@@ -60,21 +60,21 @@ struct alignas(16) ScaledAlignedQ8Block {
     uint4 packed_bytes[4]; // 64 bytes, 16-byte aligned
 };
 
-/// Matches `BlockQ4Group64` in `crates/kriya-core/src/tensor.rs` (36 bytes packed).
+/// Matches `BlockQ4Group64` in `crates/vyom-core/src/tensor.rs` (36 bytes packed).
 struct BlockQ4Group64 {
     ushort scale_bf16;
     ushort bias_bf16;
     uchar  qs[32];
 };
 
-/// Matches `BlockQ2Group128` in `crates/kriya-core/src/tensor.rs` (36 bytes packed).
+/// Matches `BlockQ2Group128` in `crates/vyom-core/src/tensor.rs` (36 bytes packed).
 struct BlockQ2Group128 {
     ushort scale_bf16;
     ushort bias_bf16;
     uchar  qs[32];
 };
 
-/// Matches `BlockQ3Group64` in `crates/kriya-core/src/tensor.rs` (28 bytes packed).
+/// Matches `BlockQ3Group64` in `crates/vyom-core/src/tensor.rs` (28 bytes packed).
 struct BlockQ3Group64 {
     ushort scale_bf16;
     ushort bias_bf16;

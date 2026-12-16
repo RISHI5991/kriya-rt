@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-KriyaRT Step 1 Baseline Benchmark Harness (4-Metric Suite).
+Vyom Step 1 Baseline Benchmark Harness (4-Metric Suite).
 
-Zero MLX/PyTorch dependencies — uses Python stdlib + compiled release `kriya-server`
+Zero MLX/PyTorch dependencies — uses Python stdlib + compiled release `vyom`
 over OpenAI-compatible HTTP SSE (`/v1/chat/completions`) wrapped in `/usr/bin/time -l`.
 
 Metrics captured per model:
@@ -133,14 +133,14 @@ def wait_for_server_ready(proc: subprocess.Popen, port: int, timeout_s: float = 
     deadline = time.perf_counter() + timeout_s
     while time.perf_counter() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError(f"kriya-server exited prematurely with code {proc.returncode}")
+            raise RuntimeError(f"vyom exited prematurely with code {proc.returncode}")
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
                 if resp.status == 200:
                     return
         except Exception:
             time.sleep(0.2)
-    raise TimeoutError(f"kriya-server did not become healthy within {timeout_s}s")
+    raise TimeoutError(f"vyom did not become healthy within {timeout_s}s")
 
 
 def start_server(
@@ -290,13 +290,13 @@ def run_single_prompt_bench(
 
     prompt_tokens = max(
         1,
-        after.get("kriya_prompt_tokens_total", 0)
-        - before.get("kriya_prompt_tokens_total", 0),
+        after.get("vyom_prompt_tokens_total", 0)
+        - before.get("vyom_prompt_tokens_total", 0),
     )
     completion_tokens = max(
         1,
-        after.get("kriya_completion_tokens_total", 0)
-        - before.get("kriya_completion_tokens_total", 0),
+        after.get("vyom_completion_tokens_total", 0)
+        - before.get("vyom_completion_tokens_total", 0),
     )
 
     ttft_s = max(1e-6, res["t_first"] - res["t_start"])
@@ -417,8 +417,8 @@ def benchmark_model(binary: Path, spec: Dict[str, Any], max_tokens: int) -> Dict
 
             total_gen = max(
                 1,
-                after_conc.get("kriya_completion_tokens_total", 0)
-                - before_conc.get("kriya_completion_tokens_total", 0),
+                after_conc.get("vyom_completion_tokens_total", 0)
+                - before_conc.get("vyom_completion_tokens_total", 0),
             )
             wall_s = max(1e-6, t1 - t0)
             decode_window_s = max(1e-6, max(r["t_end"] for r in conc_runs) - min(r["t_first"] for r in conc_runs))
@@ -487,11 +487,11 @@ def render_markdown_table(results: List[Dict[str, Any]]) -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="KriyaRT 4-Metric Baseline Benchmark")
+    parser = argparse.ArgumentParser(description="Vyom 4-Metric Baseline Benchmark")
     parser.add_argument(
         "--binary",
-        default="./target/aarch64-apple-darwin/release/kriya-server",
-        help="Path to compiled kriya-server release binary",
+        default="./target/aarch64-apple-darwin/release/vyom",
+        help="Path to compiled vyom release binary",
     )
     parser.add_argument(
         "--output",

@@ -27,7 +27,7 @@ body:
     id: results
     attributes:
       label: Benchmark Results (TTFT, TPOT, Memory)
-      description: Paste the output of `benchmarks/run_mlx_vs_kriya.py` or `kriya-server --bench-only`.
+      description: Paste the output of `benchmarks/run_mlx_vs_vyom.py` or `vyom --bench-only`.
       render: shell
     validations:
       required: true

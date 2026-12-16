@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/kriya-core",
-    "crates/kriya-kv",
-    "crates/kriya-backend-metal",
-    "crates/kriya-speculate",
-    "crates/kriya-scheduler",
-    "crates/kriya-server",
+    "crates/vyom-core",
+    "crates/vyom-kv",
+    "crates/vyom-metal",
+    "crates/vyom-speculate",
+    "crates/vyom-scheduler",
+    "crates/vyom-server",
 ]
 
 [workspace.package]

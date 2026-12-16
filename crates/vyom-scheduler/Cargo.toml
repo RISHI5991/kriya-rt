@@ -1,0 +1,13 @@
+[package]
+name = "vyom-scheduler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+vyom-core = { path = "../vyom-core" }
+vyom-kv = { path = "../vyom-kv" }
+thiserror.workspace = true
+serde.workspace = true
+bytemuck.workspace = true
