@@ -3,8 +3,8 @@
 //! Automatic Hugging Face `config.json` -> `ModelArchDescriptor` Compiler.
 
 use crate::descriptor::{
-    ActivationVariant, AttentionMaskVariant, ChannelMixerDescriptor, LayerDescriptor,
-    ModelArchDescriptor, NormVariant, PhaseRoutingPolicy, PositionalEncoding,
+    ActivationVariant, AttentionMaskVariant, AttentionOutputGateMode, ChannelMixerDescriptor,
+    LayerDescriptor, ModelArchDescriptor, NormVariant, PhaseRoutingPolicy, PositionalEncoding,
     SequenceMixerDescriptor,
 };
 use crate::tensor::{
@@ -356,6 +356,18 @@ pub struct HuggingFaceModelConfig {
     pub attn_logit_softcapping: Option<f32>,
     #[serde(default)]
     pub rope_scaling: Option<serde_json::Value>,
+    #[serde(default)]
+    pub hidden_act: Option<String>,
+    #[serde(default)]
+    pub sliding_window: Option<u32>,
+    #[serde(default)]
+    pub layer_types: Vec<String>,
+    #[serde(default)]
+    pub rope_parameters: Option<serde_json::Value>,
+    #[serde(default)]
+    pub headwise_attn_output_gate: bool,
+    #[serde(default)]
+    pub gate_attn_act_mode: Option<String>,
 }
 
 fn default_model_type() -> String {
@@ -385,6 +397,7 @@ impl HuggingFaceModelConfig {
 
     pub fn into_arch_descriptor(self) -> ModelArchDescriptor {
         let is_gemma = self.model_type.contains("gemma");
+        let is_spark = self.model_type.starts_with("spark");
         // Qwen3 adds per-head Q/K RMS norms; Qwen2 / Qwen2.5 use the
         // canonical Llama-style projections without those tensors. Treating all
         // Qwen configurations as Qwen3 makes a valid Qwen2.5 checkpoint fail
@@ -401,10 +414,11 @@ impl HuggingFaceModelConfig {
             zero_centered_unit_offset: is_gemma,
         };
 
-        let activation = if is_gemma {
-            ActivationVariant::GeGLU
-        } else {
-            ActivationVariant::SwiGLU
+        let activation = match self.hidden_act.as_deref() {
+            Some("gelu" | "gelu_pytorch_tanh") => ActivationVariant::GeGLU,
+            Some("silu") => ActivationVariant::SwiGLU,
+            _ if is_gemma || is_spark => ActivationVariant::GeGLU,
+            _ => ActivationVariant::SwiGLU,
         };
 
         let num_kv_heads = self.num_key_value_heads.unwrap_or(self.num_attention_heads);
@@ -441,8 +455,38 @@ impl HuggingFaceModelConfig {
             .map(|f| f as f32)
             .unwrap_or(1.0);
 
+        let attn_output_gate = if self.headwise_attn_output_gate {
+            Some(match self.gate_attn_act_mode.as_deref() {
+                Some("silu") => AttentionOutputGateMode::SiLU,
+                _ => AttentionOutputGateMode::Sigmoid,
+            })
+        } else {
+            None
+        };
+
         let layers = (0..self.num_hidden_layers)
             .map(|idx| {
+                let layer_type = self.layer_types.get(idx as usize).map(String::as_str);
+                let rope_section = layer_type
+                    .and_then(|lt| self.rope_parameters.as_ref().and_then(|rp| rp.get(lt)));
+                let layer_theta = rope_section
+                    .and_then(|v| v.get("rope_theta"))
+                    .and_then(|f| f.as_f64())
+                    .map(|f| f as f32)
+                    .unwrap_or(self.rope_theta);
+                let partial_rotary = rope_section
+                    .and_then(|v| v.get("partial_rotary_factor"))
+                    .and_then(|f| f.as_f64())
+                    .map(|f| f as f32)
+                    .unwrap_or(1.0);
+                let rotary_dim = (((head_dim as f32 * partial_rotary).round() as u32).max(2)) & !1;
+                let mask_variant = match (layer_type, self.sliding_window) {
+                    (Some("sliding_attention"), Some(window_size)) if window_size > 0 => {
+                        AttentionMaskVariant::SlidingWindowCausal { window_size }
+                    }
+                    _ => AttentionMaskVariant::Causal,
+                };
+
                 let seq_mixer = if is_hybrid_deltanet && (idx + 1) % 4 != 0 {
                     SequenceMixerDescriptor::GatedDeltaNetRecurrence {
                         num_heads: self.num_attention_heads,
@@ -456,12 +500,12 @@ impl HuggingFaceModelConfig {
                         num_kv_heads,
                         head_dim,
                         pos_encoding: PositionalEncoding::RoPE {
-                            theta: self.rope_theta,
-                            rotary_dim: head_dim,
+                            theta: layer_theta,
+                            rotary_dim,
                             interleaved: false,
                             scaling_factor: rope_scaling_factor,
                         },
-                        mask_variant: AttentionMaskVariant::Causal,
+                        mask_variant,
                         qk_norm: if uses_qk_norm { Some(rms) } else { None },
                         qkv_bias: uses_qkv_bias,
                         attn_logit_softcap: self.attn_logit_softcapping,
@@ -491,6 +535,7 @@ impl HuggingFaceModelConfig {
             tie_word_embeddings: self.tie_word_embeddings || is_gemma,
             final_norm: rms,
             final_logit_softcap: self.attn_logit_softcapping,
+            attn_output_gate,
             phase_policy: PhaseRoutingPolicy::default(),
             layers,
         }
@@ -714,7 +759,9 @@ pub fn auto_convert_hf_dir_to_q4(src_dir: &Path, dst_dir: &Path) -> Result<PathB
 
     let probe_names = [
         "model.embed_tokens.weight",
+        "model.embedding.weight",
         "model.layers.0.self_attn.q_proj.weight",
+        "model.layers.0.self_attn.q_k_v_proj.weight",
         "model.layers.0.mlp.gate_proj.weight",
     ];
     let already_q4 = probe_names.iter().any(|name| {
@@ -1012,5 +1059,83 @@ mod tests {
 
         let idempotent = auto_convert_hf_dir_to_q4(&dst, &dir.path().join("unused")).unwrap();
         assert_eq!(idempotent, dst);
+    }
+
+    #[test]
+    fn test_spark2_5_hf_config_parsing() {
+        let raw = r#"{
+            "model_type": "spark2_5",
+            "vocab_size": 131072,
+            "hidden_size": 2560,
+            "intermediate_size": 10240,
+            "num_hidden_layers": 36,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "rms_norm_eps": 1e-6,
+            "hidden_act": "gelu",
+            "sliding_window": 512,
+            "tie_word_embeddings": true,
+            "headwise_attn_output_gate": true,
+            "gate_attn_act_mode": "sigmoid",
+            "max_position_embeddings": 1048576,
+            "layer_types": [
+                "sliding_attention", "sliding_attention", "sliding_attention", "full_attention",
+                "sliding_attention", "sliding_attention", "sliding_attention", "full_attention",
+                "sliding_attention", "sliding_attention", "sliding_attention", "full_attention",
+                "sliding_attention", "sliding_attention", "sliding_attention", "full_attention",
+                "sliding_attention", "sliding_attention", "sliding_attention", "full_attention",
+                "sliding_attention", "sliding_attention", "sliding_attention", "full_attention",
+                "sliding_attention", "sliding_attention", "sliding_attention", "full_attention",
+                "sliding_attention", "sliding_attention", "sliding_attention", "full_attention",
+                "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"
+            ],
+            "rope_parameters": {
+                "full_attention": { "partial_rotary_factor": 0.25, "rope_theta": 5000000 },
+                "sliding_attention": { "partial_rotary_factor": 1.0, "rope_theta": 10000 }
+            }
+        }"#;
+        let cfg: HuggingFaceModelConfig = serde_json::from_str(raw).unwrap();
+        let desc = cfg.into_arch_descriptor();
+        assert!(desc.validate().is_ok());
+        assert_eq!(
+            desc.attn_output_gate,
+            Some(AttentionOutputGateMode::Sigmoid)
+        );
+        assert!(desc.tie_word_embeddings);
+        assert_eq!(desc.layers.len(), 36);
+        match desc.layers[0].seq_mixer {
+            SequenceMixerDescriptor::GroupedQueryAttention {
+                pos_encoding:
+                    PositionalEncoding::RoPE {
+                        theta, rotary_dim, ..
+                    },
+                mask_variant,
+                ..
+            } => {
+                assert!((theta - 10_000.0).abs() < 1e-3);
+                assert_eq!(rotary_dim, 256);
+                assert_eq!(
+                    mask_variant,
+                    AttentionMaskVariant::SlidingWindowCausal { window_size: 512 }
+                );
+            }
+            _ => panic!("expected GQA"),
+        }
+        match desc.layers[3].seq_mixer {
+            SequenceMixerDescriptor::GroupedQueryAttention {
+                pos_encoding:
+                    PositionalEncoding::RoPE {
+                        theta, rotary_dim, ..
+                    },
+                mask_variant,
+                ..
+            } => {
+                assert!((theta - 5_000_000.0).abs() < 1e-1);
+                assert_eq!(rotary_dim, 64);
+                assert_eq!(mask_variant, AttentionMaskVariant::Causal);
+            }
+            _ => panic!("expected GQA"),
+        }
     }
 }

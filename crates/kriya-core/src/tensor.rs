@@ -43,6 +43,8 @@ pub enum DType {
     FP8E4M3,
     /// Lily-style 4-bit group-64 quantization: 64 4-bit weights (32 bytes) + bf16 scale (2B) + bf16 bias (2B) = 36 bytes.
     Q4Group64,
+    /// OptiQ / MLX-style 8-bit group-64 quantization: 64 8-bit weights (64 bytes) + bf16 scale (2B) + bf16 bias (2B) = 68 bytes.
+    Q8Group64,
     /// 2-bit group-128 quantization: 128 2-bit weights (32 bytes) + bf16 scale (2B) + bf16 bias (2B) = 36 bytes.
     Q2Group128,
     /// 3-bit group-64 quantization: 64 3-bit weights (24 bytes) + bf16 scale (2B) + bf16 bias (2B) = 28 bytes.
@@ -72,7 +74,7 @@ impl DType {
             | DType::U8
             | DType::I32
             | DType::I8 => 1,
-            DType::Q4Group64 | DType::Q3Group64 => 64,
+            DType::Q4Group64 | DType::Q8Group64 | DType::Q3Group64 => 64,
             DType::Q2Group128 => 128,
             DType::Q4KvGroup32 => 32,
         }
@@ -86,6 +88,7 @@ impl DType {
             DType::F16 | DType::BF16 => 2,
             DType::FP8E4M3 | DType::U8 | DType::I8 => 1,
             DType::Q4Group64 => 36, // 32B nibbles + 2B bf16 scale + 2B bf16 zero_bias
+            DType::Q8Group64 => 68, // 64B bytes + 2B bf16 scale + 2B bf16 zero_bias
             DType::Q2Group128 => 36, // 32B 2-bit codes + 2B bf16 scale + 2B bf16 zero_bias
             DType::Q3Group64 => 28, // 24B 3-bit codes + 2B bf16 scale + 2B bf16 zero_bias
             DType::Q4KvGroup32 => 20, // 16B nibbles + 2B f16 scale + 2B f16 min
@@ -121,6 +124,13 @@ pub struct BlockQ4Group64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct ScaledAlignedQ4Block {
     pub qs: [u8; 32],
+}
+
+/// 16-byte aligned 64-byte quantized weight block containing 64 8-bit unsigned codes (`OptiQ` Q8).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct ScaledAlignedQ8Block {
+    pub qs: [u8; 64],
 }
 
 impl ScaledAlignedQ4Block {

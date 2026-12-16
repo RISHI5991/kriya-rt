@@ -36,4 +36,5 @@ benchmarks/reports/*.json
 
 # Agent coordinator artifacts
 .agents/
+.audit/
 

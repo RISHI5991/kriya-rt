@@ -26,7 +26,18 @@ pub struct PipelineConstantsConfig {
 impl PipelineConstantsConfig {
     pub fn from_descriptor(desc: &ModelArchDescriptor) -> Self {
         let mut cfg = Self::default();
-        if let Some(layer) = desc.layers.first() {
+        let attn_layer = desc
+            .layers
+            .iter()
+            .find(|l| {
+                matches!(
+                    l.seq_mixer,
+                    SequenceMixerDescriptor::GroupedQueryAttention { .. }
+                )
+            })
+            .or_else(|| desc.layers.first());
+
+        if let Some(layer) = attn_layer {
             if let SequenceMixerDescriptor::GroupedQueryAttention {
                 num_q_heads,
                 num_kv_heads,
@@ -43,13 +54,6 @@ impl PipelineConstantsConfig {
                 cfg.apply_qk_norm = qk_norm.is_some();
                 cfg.has_logit_softcap = attn_logit_softcap.is_some();
             }
-            if let ChannelMixerDescriptor::DenseMlp { activation, .. } = layer.channel_mixer {
-                cfg.activation_variant = match activation {
-                    ActivationVariant::SwiGLU => 0,
-                    ActivationVariant::GeGLU => 1,
-                    ActivationVariant::ReLU => 2,
-                };
-            }
             if let NormVariant::RmsNorm {
                 zero_centered_unit_offset,
                 ..
@@ -57,6 +61,21 @@ impl PipelineConstantsConfig {
             {
                 cfg.zero_centered = zero_centered_unit_offset;
             }
+        }
+
+        let mlp_layer = desc
+            .layers
+            .iter()
+            .find(|l| matches!(l.channel_mixer, ChannelMixerDescriptor::DenseMlp { .. }))
+            .or_else(|| desc.layers.first());
+        if let Some(layer) = mlp_layer
+            && let ChannelMixerDescriptor::DenseMlp { activation, .. } = layer.channel_mixer
+        {
+            cfg.activation_variant = match activation {
+                ActivationVariant::SwiGLU => 0,
+                ActivationVariant::GeGLU => 1,
+                ActivationVariant::ReLU => 2,
+            };
         }
         cfg
     }
@@ -120,12 +139,18 @@ pub struct MetalPipelineCache {
     device: Device,
     libraries: Vec<Library>,
     pipelines: HashMap<String, ComputePipelineState>,
+    fast_default_pipelines: HashMap<String, ComputePipelineState>,
     default_constants: PipelineConstantsConfig,
+    default_cache_suffix: String,
 }
 
 impl MetalPipelineCache {
     pub fn set_default_constants(&mut self, constants: PipelineConstantsConfig) {
-        self.default_constants = constants;
+        if self.default_constants != constants {
+            self.default_constants = constants;
+            self.default_cache_suffix = constants.cache_suffix();
+            self.fast_default_pipelines.clear();
+        }
     }
 
     pub fn from_shader_dir<P: AsRef<Path>>(
@@ -186,11 +211,15 @@ impl MetalPipelineCache {
             libraries.push(lib);
         }
 
+        let default_constants = PipelineConstantsConfig::default();
+        let default_cache_suffix = default_constants.cache_suffix();
         Ok(Self {
             device,
             libraries,
             pipelines: HashMap::new(),
-            default_constants: PipelineConstantsConfig::default(),
+            fast_default_pipelines: HashMap::new(),
+            default_constants,
+            default_cache_suffix,
         })
     }
 
@@ -229,11 +258,22 @@ impl MetalPipelineCache {
     }
 
     pub fn get_or_compile(&mut self, name: &str) -> Result<ComputePipelineState, MetalError> {
-        let cv = self.default_constants.to_constant_values();
-        let key = format!("{name}{}", self.default_constants.cache_suffix());
-        if let Ok(pso) = self.get_or_compile_specialized(name, Some(&cv), &key) {
-            return Ok(pso);
+        if let Some(pso) = self.fast_default_pipelines.get(name) {
+            return Ok(pso.clone());
         }
-        self.get_or_compile_specialized(name, None, name)
+        let key = format!("{name}{}", self.default_cache_suffix);
+        let pso = if let Some(cached) = self.pipelines.get(&key) {
+            cached.clone()
+        } else {
+            let cv = self.default_constants.to_constant_values();
+            if let Ok(specialized) = self.get_or_compile_specialized(name, Some(&cv), &key) {
+                specialized
+            } else {
+                self.get_or_compile_specialized(name, None, name)?
+            }
+        };
+        self.fast_default_pipelines
+            .insert(name.to_string(), pso.clone());
+        Ok(pso)
     }
 }

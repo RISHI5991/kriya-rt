@@ -54,6 +54,17 @@ struct BlockQ4Group64 {
     uchar  qs[32];
 };
 
+struct alignas(16) ScaledAlignedQ8Block {
+    uchar  qs[64];
+};
+
+struct HeadwiseAttnGateParams {
+    uint num_tokens;
+    uint num_q_heads;
+    uint head_dim;
+    uint gate_mode; // 0 = Sigmoid, 1 = SiLU
+};
+
 struct EmbedLookupParams {
     uint num_tokens;
     uint hidden_size;
@@ -149,6 +160,56 @@ kernel void embedding_lookup_q4_g64(
     const uint out_base = tok * params.hidden_size + d0;
     output_hidden[out_base]      = f32_to_bf16(v0);
     output_hidden[out_base + 1u] = f32_to_bf16(v1);
+}
+
+kernel void embedding_lookup_q8_g64(
+    device const ScaledAlignedQ8Block* embed_blocks      [[buffer(0)]],
+    device const ushort2*              scales_and_biases [[buffer(1)]],
+    device const uint*                 input_tokens      [[buffer(2)]],
+    device ushort*                     output_hidden     [[buffer(3)]],
+    constant EmbedLookupParams&        params            [[buffer(4)]],
+    uint2                              gid               [[thread_position_in_grid]]
+) {
+    const uint d   = gid.x;
+    const uint tok = gid.y;
+    if (tok >= params.num_tokens || d >= params.hidden_size) {
+        return;
+    }
+
+    const uint token_id = input_tokens[tok];
+    const uint blk_idx  = d / 64u;
+    const uint elem_idx = d % 64u;
+    const uint flat_blk = token_id * params.num_k_blocks + blk_idx;
+
+    const ushort2 sb  = scales_and_biases[flat_blk];
+    const float scale = bf16_to_f32(sb.x);
+    const float bias  = bf16_to_f32(sb.y);
+    const float val   = fma(float(embed_blocks[flat_blk].qs[elem_idx]), scale, bias);
+
+    output_hidden[tok * params.hidden_size + d] = f32_to_bf16(val);
+}
+
+kernel void apply_headwise_attn_gate_bf16(
+    device ushort*                   attn_out_inout [[buffer(0)]], // [M, num_q_heads * head_dim]
+    device const ushort*             gate_logits    [[buffer(1)]], // [M, num_q_heads]
+    constant HeadwiseAttnGateParams& params         [[buffer(2)]],
+    uint2                            gid            [[thread_position_in_grid]]
+) {
+    const uint elem_idx  = gid.x;
+    const uint token_idx = gid.y;
+    const uint total_dim = params.num_q_heads * params.head_dim;
+    if (token_idx >= params.num_tokens || elem_idx >= total_dim) {
+        return;
+    }
+
+    const uint head_idx = elem_idx / params.head_dim;
+    const float g = bf16_to_f32(gate_logits[token_idx * params.num_q_heads + head_idx]);
+    const float gate = (params.gate_mode == 1u)
+        ? (g / (1.0f + exp(-g)))
+        : (1.0f / (1.0f + exp(-g)));
+
+    const uint out_idx = token_idx * total_dim + elem_idx;
+    attn_out_inout[out_idx] = f32_to_bf16(bf16_to_f32(attn_out_inout[out_idx]) * gate);
 }
 
 // ============================================================================
