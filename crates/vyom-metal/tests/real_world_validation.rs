@@ -488,7 +488,7 @@ fn test_bsr_paged_gqa_real_dimensions() {
             sm_scale,
             logit_softcap: 0.0,
             sliding_window: 0,
-            _pad0: 0,
+            layout_dedup: 0,
             _pad1: 0,
             _pad2: 0,
         };

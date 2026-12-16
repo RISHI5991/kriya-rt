@@ -543,7 +543,7 @@ impl EngineRuntime {
                 [*tok_offset..(*tok_offset + *num_toks)];
 
             if req_tokens.len() > 1 {
-                let prefix_plan = self.scheduler.kv_manager.build_parallel_prefill_layout(
+                let prefix_plan = self.scheduler.kv_manager.build_deduplicated_prefill_layout(
                     *req_id,
                     start_pos as u32,
                     req_tokens.len() as u32,
@@ -857,7 +857,7 @@ impl EngineRuntime {
                         if draft_kv.allocate_sequence(req_id, prefix_toks).is_ok() && prefix_len > 0
                         {
                             let positions: Vec<u32> = (0..prefix_len as u32).collect();
-                            if let Ok(prefill_plan) = draft_kv.build_parallel_prefill_layout(
+                            if let Ok(prefill_plan) = draft_kv.build_deduplicated_prefill_layout(
                                 req_id,
                                 0,
                                 prefix_len as u32,

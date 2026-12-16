@@ -1114,7 +1114,7 @@ fn test_paged_attention_matches_cpu_reference_on_metal() {
         sm_scale: 1.0 / (D as f32).sqrt(),
         logit_softcap: 0.0,
         sliding_window: 0,
-        _pad0: 0,
+        layout_dedup: 0,
         _pad1: 0,
         _pad2: 0,
     };
@@ -1822,7 +1822,7 @@ fn test_tiled_mma_prefill_attention_matches_cpu_reference() {
         sm_scale,
         logit_softcap: 0.0,
         sliding_window: 0,
-        _pad0: 0,
+        layout_dedup: 0,
         _pad1: 0,
         _pad2: 0,
     };
@@ -4020,7 +4020,7 @@ fn test_tiled_mma_4warp_multiblock_d128_matches_cpu() {
         sm_scale,
         logit_softcap: 0.0,
         sliding_window: 0,
-        _pad0: 0,
+        layout_dedup: 0,
         _pad1: 0,
         _pad2: 0,
     };
@@ -4759,7 +4759,7 @@ fn test_spark_partial_rope_sliding_window_d256_and_head_gate() {
         sm_scale: 1.0 / (d as f32).sqrt(),
         logit_softcap: 0.0,
         sliding_window: window as u32,
-        _pad0: 0,
+        layout_dedup: 0,
         _pad1: 0,
         _pad2: 0,
     };
@@ -5458,7 +5458,7 @@ fn test_int8_kv_decode_and_prefill_parity_d64_d128_d256() {
                 sm_scale: 1.0 / (d as f32).sqrt(),
                 logit_softcap,
                 sliding_window,
-                _pad0: 0,
+                layout_dedup: 0,
                 _pad1: 0,
                 _pad2: 0,
             };
@@ -5641,7 +5641,7 @@ fn test_int8_kv_decode_and_prefill_parity_d64_d128_d256() {
                 sm_scale: 1.0 / (d as f32).sqrt(),
                 logit_softcap,
                 sliding_window,
-                _pad0: 0,
+                layout_dedup: 0,
                 _pad1: 0,
                 _pad2: 0,
             };
@@ -5802,5 +5802,358 @@ fn test_int8_kv_decode_and_prefill_parity_d64_d128_d256() {
                 "decode split-k int8 D={d} window={sliding_window} softcap={logit_softcap}: cos={split_cos}"
             );
         }
+    }
+}
+
+#[test]
+fn test_dedup_multichunk_600tok_prefill_bf16_int8_and_mma4warp_parity() {
+    let Some(device) = require_metal_device() else {
+        return;
+    };
+
+    // 1. End-to-end 600-token (512 + 88) deduplicated multi-chunk prefill vs sequential decode
+    //    for both BF16 KV and INT8 KV.
+    let mut desc = miniature_dense_gqa_descriptor();
+    desc.hidden_size = 256;
+    desc.vocab_size = 64;
+    desc.max_position_embeddings = 2048;
+    desc.phase_policy.prefill_chunk_size = 512;
+    if let vyom_core::descriptor::SequenceMixerDescriptor::GroupedQueryAttention {
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        pos_encoding,
+        split_k_decode_threshold,
+        ..
+    } = &mut desc.layers[0].seq_mixer
+    {
+        *num_q_heads = 4;
+        *num_kv_heads = 2;
+        *head_dim = 64;
+        *split_k_decode_threshold = 128;
+        if let vyom_core::descriptor::PositionalEncoding::RoPE { rotary_dim, .. } = pos_encoding {
+            *rotary_dim = 64;
+        }
+    }
+
+    let prompt: Vec<u32> = (0..600).map(|i| (i * 7 + 3) % 64).collect();
+    let extra_tok = 17u32;
+    let samp = vyom_metal::encoder::SamplingConfig {
+        vocab_size: desc.vocab_size,
+        greedy: 1,
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 64,
+        rng_seed: 7,
+    };
+
+    let read_logits = |exec: &vyom_metal::encoder::MetalExecutor| -> Vec<f32> {
+        let slice = unsafe {
+            std::slice::from_raw_parts(
+                exec.logits_buf.contents() as *const u16,
+                desc.vocab_size as usize,
+            )
+        };
+        slice
+            .iter()
+            .map(|&b| vyom_core::quantizer::bf16_bits_to_f32(b))
+            .collect()
+    };
+
+    // Reference: single-token sequential decode across all 600 prompt tokens + 1 decode step
+    let mut exec_seq =
+        vyom_metal::encoder::MetalExecutor::new(&desc, workspace_kernels_dir(), None, 64, 16)
+            .unwrap();
+    let mut kv_seq = vyom_kv::bsr_paged::PagedKvCacheManager::new(64, 0, 16);
+    kv_seq.allocate_sequence(1, &prompt).unwrap();
+    for (pos, &tok) in prompt.iter().enumerate() {
+        let plan = kv_seq
+            .build_prefix_schedule_plan(1, (pos + 1) as u32, 16)
+            .unwrap();
+        let _ = block_on(exec_seq.forward_and_sample(&desc, &plan, &[tok], &[pos as u32], samp))
+            .unwrap();
+    }
+    let seq_chunk2_logits = read_logits(&exec_seq);
+    kv_seq.append_token_slot(1).unwrap();
+    let seq_dec_plan = kv_seq.build_schedule_plan(&[1], 16).unwrap();
+    let seq_next_tok =
+        block_on(exec_seq.forward_and_sample(&desc, &seq_dec_plan, &[extra_tok], &[600], samp))
+            .unwrap();
+    let seq_dec_logits = read_logits(&exec_seq);
+
+    // BF16 Deduplicated Multi-Chunk Prefill (512 + 88)
+    let mut exec_bf16 =
+        vyom_metal::encoder::MetalExecutor::new(&desc, workspace_kernels_dir(), None, 64, 16)
+            .unwrap();
+    let mut kv_bf16 = vyom_kv::bsr_paged::PagedKvCacheManager::new(64, 0, 16);
+    kv_bf16.allocate_sequence(1, &prompt).unwrap();
+    let pos_c1: Vec<u32> = (0..512).collect();
+    let plan_c1 = kv_bf16
+        .build_deduplicated_prefill_layout(1, 0, 512, 16)
+        .unwrap();
+    assert!(plan_c1.layout_dedup);
+    let _ =
+        block_on(exec_bf16.forward_prefill_batch(&desc, &prompt[..512], &pos_c1, &plan_c1, samp))
+            .unwrap();
+    let pos_c2: Vec<u32> = (512..600).collect();
+    let plan_c2 = kv_bf16
+        .build_deduplicated_prefill_layout(1, 512, 88, 16)
+        .unwrap();
+    assert!(plan_c2.layout_dedup);
+    let _ = block_on(exec_bf16.forward_prefill_batch(
+        &desc,
+        &prompt[512..600],
+        &pos_c2,
+        &plan_c2,
+        samp,
+    ))
+    .unwrap();
+    let bf16_chunk2_logits = read_logits(&exec_bf16);
+    let cos_bf16_c2 = cosine_similarity_f32(&seq_chunk2_logits, &bf16_chunk2_logits);
+    assert!(
+        cos_bf16_c2 > 0.9999,
+        "BF16 dedup chunk2 logits cosine={cos_bf16_c2}"
+    );
+    kv_bf16.append_token_slot(1).unwrap();
+    let bf16_dec_plan = kv_bf16.build_schedule_plan(&[1], 16).unwrap();
+    let bf16_next_tok =
+        block_on(exec_bf16.forward_and_sample(&desc, &bf16_dec_plan, &[extra_tok], &[600], samp))
+            .unwrap();
+    let bf16_dec_logits = read_logits(&exec_bf16);
+    let cos_bf16_dec = cosine_similarity_f32(&seq_dec_logits, &bf16_dec_logits);
+    assert!(
+        cos_bf16_dec > 0.9999,
+        "BF16 post-dedup decode logits cosine={cos_bf16_dec}"
+    );
+    assert_eq!(bf16_next_tok, seq_next_tok);
+
+    // INT8 Deduplicated Multi-Chunk Prefill (512 + 88)
+    let mut exec_i8 =
+        vyom_metal::encoder::MetalExecutor::new(&desc, workspace_kernels_dir(), None, 64, 16)
+            .unwrap();
+    exec_i8.set_kv_quant_int8(true).unwrap();
+    let mut kv_i8 = vyom_kv::bsr_paged::PagedKvCacheManager::new(64, 0, 16);
+    kv_i8.allocate_sequence(1, &prompt).unwrap();
+    let plan_i8_c1 = kv_i8
+        .build_deduplicated_prefill_layout(1, 0, 512, 16)
+        .unwrap();
+    let _ =
+        block_on(exec_i8.forward_prefill_batch(&desc, &prompt[..512], &pos_c1, &plan_i8_c1, samp))
+            .unwrap();
+    let plan_i8_c2 = kv_i8
+        .build_deduplicated_prefill_layout(1, 512, 88, 16)
+        .unwrap();
+    let _ = block_on(exec_i8.forward_prefill_batch(
+        &desc,
+        &prompt[512..600],
+        &pos_c2,
+        &plan_i8_c2,
+        samp,
+    ))
+    .unwrap();
+    let i8_chunk2_logits = read_logits(&exec_i8);
+    let cos_i8_c2 = cosine_similarity_f32(&seq_chunk2_logits, &i8_chunk2_logits);
+    assert!(
+        cos_i8_c2 > 0.999,
+        "INT8 dedup chunk2 logits cosine={cos_i8_c2}"
+    );
+    kv_i8.append_token_slot(1).unwrap();
+    let i8_dec_plan = kv_i8.build_schedule_plan(&[1], 16).unwrap();
+    let _ = block_on(exec_i8.forward_and_sample(&desc, &i8_dec_plan, &[extra_tok], &[600], samp))
+        .unwrap();
+    let i8_dec_logits = read_logits(&exec_i8);
+    let cos_i8_dec = cosine_similarity_f32(&seq_dec_logits, &i8_dec_logits);
+    assert!(
+        cos_i8_dec > 0.999,
+        "INT8 post-dedup decode logits cosine={cos_i8_dec}"
+    );
+
+    // 2. Direct Chunk-2 (past_len=512, num_tokens=88) verification of BOTH MMA prefill kernels
+    //    (`bsr_paged_gqa_tiled_mma_prefill` & `bsr_paged_gqa_tiled_mma_prefill_4warp`) with `layout_dedup=1`.
+    let shared = MTLResourceOptions::StorageModeShared;
+    let queue = device.new_command_queue();
+    let mut pipelines = vyom_metal::encoder::MetalPipelineCache::from_shader_dir(
+        device.clone(),
+        workspace_kernels_dir(),
+    )
+    .unwrap();
+    let num_q_heads = 4usize;
+    let num_kv_heads = 2usize;
+    let gqa_ratio = num_q_heads / num_kv_heads;
+    let d = 128usize;
+    let total_seq = 600usize;
+    let past_len = 512usize;
+    let chunk_m = 88usize;
+    let blk_sz = 16usize;
+
+    let mut kv_mma = vyom_kv::bsr_paged::PagedKvCacheManager::new(64, 0, blk_sz as u32);
+    kv_mma.allocate_sequence(99, &[0; 32]).unwrap();
+    kv_mma.allocate_sequence(1, &prompt).unwrap();
+    let mma_plan = kv_mma
+        .build_deduplicated_prefill_layout(1, past_len as u32, chunk_m as u32, 64)
+        .unwrap();
+    let max_blk_id = *mma_plan.bsr_layout.page_indices.iter().max().unwrap() as usize;
+    let total_kv_blocks = max_blk_id + 1;
+
+    let mut q_chunk_bf16 = Vec::with_capacity(chunk_m * num_q_heads * d);
+    let mut q_chunk_f32 = Vec::with_capacity(chunk_m * num_q_heads * d);
+    for t in 0..chunk_m {
+        for h in 0..num_q_heads {
+            for i in 0..d {
+                let v = (((t * 17 + h * 11 + i * 5) % 31) as f32 - 15.0) * 0.05;
+                let b = vyom_core::quantizer::f32_to_bf16_bits(v);
+                q_chunk_bf16.push(b);
+                q_chunk_f32.push(vyom_core::quantizer::bf16_bits_to_f32(b));
+            }
+        }
+    }
+
+    let mut k_all_f32 = vec![0.0f32; total_seq * num_kv_heads * d];
+    let mut v_all_f32 = vec![0.0f32; total_seq * num_kv_heads * d];
+    let mut kv_k_bf16 = vec![0u16; total_kv_blocks * blk_sz * num_kv_heads * d];
+    let mut kv_v_bf16 = vec![0u16; total_kv_blocks * blk_sz * num_kv_heads * d];
+    for pos in 0..total_seq {
+        let log_blk = pos / blk_sz;
+        let slot = pos % blk_sz;
+        let phys_blk = mma_plan.bsr_layout.page_indices[log_blk] as usize;
+        for h in 0..num_kv_heads {
+            for i in 0..d {
+                let kv = (((pos * 13 + h * 7 + i * 3) % 29) as f32 - 14.0) * 0.05;
+                let vv = (((pos * 19 + h * 5 + i * 11) % 23) as f32 - 11.0) * 0.05;
+                let kb = vyom_core::quantizer::f32_to_bf16_bits(kv);
+                let vb = vyom_core::quantizer::f32_to_bf16_bits(vv);
+                let seq_idx = (pos * num_kv_heads + h) * d + i;
+                k_all_f32[seq_idx] = vyom_core::quantizer::bf16_bits_to_f32(kb);
+                v_all_f32[seq_idx] = vyom_core::quantizer::bf16_bits_to_f32(vb);
+                let cache_idx = ((phys_blk * blk_sz + slot) * num_kv_heads + h) * d + i;
+                kv_k_bf16[cache_idx] = kb;
+                kv_v_bf16[cache_idx] = vb;
+            }
+        }
+    }
+
+    let sm_scale = 1.0 / (d as f32).sqrt();
+    let mut cpu_out = vec![0.0f32; chunk_m * num_q_heads * d];
+    for t in 0..chunk_m {
+        let abs_q = past_len + t;
+        for qh in 0..num_q_heads {
+            let kvh = qh / gqa_ratio;
+            let q_off = (t * num_q_heads + qh) * d;
+            let mut scores = Vec::with_capacity(abs_q + 1);
+            let mut max_s = f32::NEG_INFINITY;
+            for kp in 0..=abs_q {
+                let k_off = (kp * num_kv_heads + kvh) * d;
+                let mut dot = 0.0f32;
+                for i in 0..d {
+                    dot += q_chunk_f32[q_off + i] * k_all_f32[k_off + i];
+                }
+                let s = dot * sm_scale;
+                max_s = max_s.max(s);
+                scores.push(s);
+            }
+            let mut denom = 0.0f32;
+            for s in &mut scores {
+                *s = (*s - max_s).exp();
+                denom += *s;
+            }
+            for (kp, &w) in scores.iter().enumerate() {
+                let p = w / denom;
+                let v_off = (kp * num_kv_heads + kvh) * d;
+                for i in 0..d {
+                    cpu_out[q_off + i] += p * v_all_f32[v_off + i];
+                }
+            }
+        }
+    }
+
+    let q_buf = device.new_buffer_with_data(
+        q_chunk_bf16.as_ptr() as *const _,
+        (q_chunk_bf16.len() * 2) as u64,
+        shared,
+    );
+    let kv_k_buf = device.new_buffer_with_data(
+        kv_k_bf16.as_ptr() as *const _,
+        (kv_k_bf16.len() * 2) as u64,
+        shared,
+    );
+    let kv_v_buf = device.new_buffer_with_data(
+        kv_v_bf16.as_ptr() as *const _,
+        (kv_v_bf16.len() * 2) as u64,
+        shared,
+    );
+    let indptr_buf = device.new_buffer_with_data(
+        mma_plan.bsr_layout.page_indptr.as_ptr() as *const _,
+        (mma_plan.bsr_layout.page_indptr.len() * 4) as u64,
+        shared,
+    );
+    let indices_buf = device.new_buffer_with_data(
+        mma_plan.bsr_layout.page_indices.as_ptr() as *const _,
+        (mma_plan.bsr_layout.page_indices.len() * 4) as u64,
+        shared,
+    );
+    let last_len_buf = device.new_buffer_with_data(
+        mma_plan.bsr_layout.last_page_len.as_ptr() as *const _,
+        (mma_plan.bsr_layout.last_page_len.len() * 4) as u64,
+        shared,
+    );
+    let dummy_cta = device.new_buffer(32, shared);
+    let dummy_u32 = device.new_buffer(16, shared);
+    let dummy_f32 = device.new_buffer(16, shared);
+    let mma_params = vyom_metal::encoder::BsrGqaParams {
+        num_q_heads: num_q_heads as u32,
+        num_kv_heads: num_kv_heads as u32,
+        head_dim: d as u32,
+        block_size_tokens: blk_sz as u32,
+        max_split_k_tiles: 16,
+        max_query_tokens: chunk_m as u32,
+        sm_scale,
+        logit_softcap: 0.0,
+        sliding_window: 0,
+        layout_dedup: 1,
+        _pad1: 0,
+        _pad2: 0,
+    };
+
+    for (kernel_name, threads) in [
+        ("bsr_paged_gqa_tiled_mma_prefill", 32u64),
+        ("bsr_paged_gqa_tiled_mma_prefill_4warp", 128u64),
+    ] {
+        let out_buf = device.new_buffer((chunk_m * num_q_heads * d * 2) as u64, shared);
+        let pso = pipelines.get_or_compile(kernel_name).unwrap();
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(&q_buf), 0);
+        enc.set_buffer(1, Some(&kv_k_buf), 0);
+        enc.set_buffer(2, Some(&kv_v_buf), 0);
+        enc.set_buffer(3, Some(&indptr_buf), 0);
+        enc.set_buffer(4, Some(&indices_buf), 0);
+        enc.set_buffer(5, Some(&last_len_buf), 0);
+        enc.set_buffer(6, Some(&dummy_cta), 0);
+        enc.set_buffer(7, Some(&dummy_u32), 0);
+        enc.set_buffer(8, Some(&out_buf), 0);
+        enc.set_buffer(9, Some(&dummy_f32), 0);
+        enc.set_buffer(10, Some(&dummy_f32), 0);
+        enc.set_bytes(
+            11,
+            std::mem::size_of_val(&mma_params) as u64,
+            &mma_params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(chunk_m.div_ceil(16) as u64, num_q_heads as u64, 1),
+            MTLSize::new(threads, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let gpu_out: Vec<f32> = unsafe {
+            std::slice::from_raw_parts(out_buf.contents() as *const u16, chunk_m * num_q_heads * d)
+        }
+        .iter()
+        .map(|&b| vyom_core::quantizer::bf16_bits_to_f32(b))
+        .collect();
+        let cos = cosine_similarity_f32(&cpu_out, &gpu_out);
+        assert!(cos > 0.9999, "{kernel_name} chunk2 dedup cosine={cos}");
     }
 }
