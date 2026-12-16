@@ -5249,6 +5249,12 @@ impl MetalExecutor {
                         _pad2: 0,
                     };
                     if self.kv_quant_int8 {
+                        let gqa_ratio = (num_q_heads / num_kv_heads).max(1) as u64;
+                        let b_q: u32 = if head_dim == 64 || head_dim == 128 {
+                            8
+                        } else {
+                            4
+                        };
                         let gqa_pso = self
                             .pipeline_cache
                             .get_or_compile("bsr_paged_gqa_prefill_stage1_int8")?;
@@ -5276,8 +5282,8 @@ impl MetalExecutor {
                             &gqa_params as *const _ as *const _,
                         );
                         enc.dispatch_thread_groups(
-                            MTLSize::new(num_tokens as u64, num_q_heads as u64, 1),
-                            MTLSize::new(32, 1, 1),
+                            MTLSize::new(num_tokens.div_ceil(b_q) as u64, num_kv_heads as u64, 1),
+                            MTLSize::new(32 * gqa_ratio, 1, 1),
                         );
                     } else {
                         let gqa_ratio = (num_q_heads / num_kv_heads).max(1) as u64;
@@ -6268,7 +6274,9 @@ impl MetalExecutor {
                         _pad1: 0,
                         _pad2: 0,
                     };
+                    let num_tiles = schedule_plan.cta_work_tiles.len().max(1) as u64;
                     if self.kv_quant_int8 {
+                        let gqa_ratio = (num_q_heads / num_kv_heads).max(1) as u64;
                         let gqa_pso = self
                             .pipeline_cache
                             .get_or_compile("bsr_paged_gqa_decode_stage1_int8")?;
@@ -6299,6 +6307,10 @@ impl MetalExecutor {
                             std::mem::size_of::<BsrGqaParams>() as u64,
                             &gqa_params as *const _ as *const _,
                         );
+                        enc.dispatch_thread_groups(
+                            MTLSize::new(num_tiles, num_kv_heads as u64, 1),
+                            MTLSize::new(32 * gqa_ratio, 1, 1),
+                        );
                     } else {
                         let gqa_pso = self
                             .pipeline_cache
@@ -6320,12 +6332,11 @@ impl MetalExecutor {
                             std::mem::size_of::<BsrGqaParams>() as u64,
                             &gqa_params as *const _ as *const _,
                         );
+                        enc.dispatch_thread_groups(
+                            MTLSize::new(num_tiles, num_q_heads as u64, 1),
+                            MTLSize::new(32, 1, 1),
+                        );
                     }
-                    let num_tiles = schedule_plan.cta_work_tiles.len().max(1) as u64;
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(num_tiles, num_q_heads as u64, 1),
-                        MTLSize::new(32, 1, 1),
-                    );
 
                     // If any CTA tile used Split-K, run bsr_paged_gqa_split_k_reduce into final attn_out_buf
                     if schedule_plan

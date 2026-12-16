@@ -5039,3 +5039,768 @@ fn test_forward_prefill_batch_single_token_matches_decode_and_tokio_wait() {
         );
     });
 }
+
+fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xd = x as f64;
+        let yd = y as f64;
+        dot += xd * yd;
+        na += xd * xd;
+        nb += yd * yd;
+    }
+    if na == 0.0 || nb == 0.0 {
+        return 0.0;
+    }
+    (dot / (na.sqrt() * nb.sqrt())) as f32
+}
+
+#[test]
+fn test_q8_decode_4row_accumulate_and_gate_up_parity() {
+    let Some(device) = require_metal_device() else {
+        return;
+    };
+    let shared = MTLResourceOptions::StorageModeShared;
+    let queue = device.new_command_queue();
+    let mut pipelines = vyom_metal::encoder::MetalPipelineCache::from_shader_dir(
+        device.clone(),
+        workspace_kernels_dir(),
+    )
+    .unwrap();
+
+    // Non-multiple-of-4 N (N=130) to exercise both has_r3 fast path and tail branch.
+    let n = 130usize;
+    let k = 256usize;
+    let k_blocks = k / 64;
+
+    let make_q8_matrix = |rows: usize,
+                          seed_mul: usize|
+     -> (Vec<u8>, Vec<vyom_core::tensor::BlockQ4ScaleBias>, Vec<f32>) {
+        let mut q8_bytes = Vec::with_capacity(rows * k);
+        let mut scales_biases = Vec::with_capacity(rows * k_blocks);
+        let mut deq = Vec::with_capacity(rows * k);
+        for r in 0..rows {
+            for blk in 0..k_blocks {
+                let s =
+                    vyom_core::quantizer::bf16_bits_to_f32(vyom_core::quantizer::f32_to_bf16_bits(
+                        0.01 * (1 + (r + blk + seed_mul) % 5) as f32,
+                    ));
+                let b = vyom_core::quantizer::bf16_bits_to_f32(
+                    vyom_core::quantizer::f32_to_bf16_bits(-0.5 + 0.05 * (blk as f32)),
+                );
+                scales_biases.push(vyom_core::tensor::BlockQ4ScaleBias {
+                    scale_bf16: vyom_core::quantizer::f32_to_bf16_bits(s),
+                    bias_bf16: vyom_core::quantizer::f32_to_bf16_bits(b),
+                });
+                for c in 0..64usize {
+                    let q = (((r * seed_mul + blk * 31 + c * 7) % 251) + 2) as u8;
+                    q8_bytes.push(q);
+                    deq.push((q as f32) * s + b);
+                }
+            }
+        }
+        (q8_bytes, scales_biases, deq)
+    };
+
+    let (w_bytes, sb_vec, w_deq) = make_q8_matrix(n, 13);
+    let (up_bytes, up_sb_vec, up_deq) = make_q8_matrix(n, 19);
+    let sb_bytes: &[u8] = bytemuck::cast_slice(&sb_vec);
+    let up_sb_bytes: &[u8] = bytemuck::cast_slice(&up_sb_vec);
+
+    let x_f32: Vec<f32> = (0..k)
+        .map(|c| (((c * 11 + 3) % 29) as f32 - 14.0) * 0.05)
+        .collect();
+    let x_bf16: Vec<u16> = x_f32
+        .iter()
+        .map(|&v| vyom_core::quantizer::f32_to_bf16_bits(v))
+        .collect();
+    let res_init_f32: Vec<f32> = (0..n)
+        .map(|r| (((r * 3 + 1) % 17) as f32 - 8.0) * 0.1)
+        .collect();
+    let res_init_bf16: Vec<u16> = res_init_f32
+        .iter()
+        .map(|&v| vyom_core::quantizer::f32_to_bf16_bits(v))
+        .collect();
+
+    let w_buf =
+        device.new_buffer_with_data(w_bytes.as_ptr() as *const _, w_bytes.len() as u64, shared);
+    let sb_buf =
+        device.new_buffer_with_data(sb_bytes.as_ptr() as *const _, sb_bytes.len() as u64, shared);
+    let up_buf =
+        device.new_buffer_with_data(up_bytes.as_ptr() as *const _, up_bytes.len() as u64, shared);
+    let up_sb_buf = device.new_buffer_with_data(
+        up_sb_bytes.as_ptr() as *const _,
+        up_sb_bytes.len() as u64,
+        shared,
+    );
+    let x_buf = device.new_buffer_with_data(
+        x_bf16.as_ptr() as *const _,
+        (x_bf16.len() * 2) as u64,
+        shared,
+    );
+
+    // 1. q8_aligned_decode_gemv_sub8_4row
+    let out_buf = device.new_buffer((n * 2) as u64, shared);
+    let gemm_params = vyom_metal::encoder::GemmParams {
+        m: 1,
+        n: n as u32,
+        k: k as u32,
+        num_k_blocks: k_blocks as u32,
+    };
+    let pso_4row = pipelines
+        .get_or_compile("q8_aligned_decode_gemv_sub8_4row")
+        .unwrap();
+    let cmd = queue.new_command_buffer();
+    let enc = cmd.new_compute_command_encoder();
+    enc.set_compute_pipeline_state(&pso_4row);
+    enc.set_buffer(0, Some(&w_buf), 0);
+    enc.set_buffer(1, Some(&sb_buf), 0);
+    enc.set_buffer(2, Some(&x_buf), 0);
+    enc.set_buffer(3, Some(&out_buf), 0);
+    enc.set_bytes(
+        4,
+        std::mem::size_of_val(&gemm_params) as u64,
+        &gemm_params as *const _ as *const _,
+    );
+    enc.dispatch_thread_groups(
+        MTLSize::new(n.div_ceil(16) as u64, 1, 1),
+        MTLSize::new(128, 1, 1),
+    );
+    enc.end_encoding();
+    cmd.commit();
+    cmd.wait_until_completed();
+
+    let cpu_gemv: Vec<f32> = (0..n)
+        .map(|r| {
+            (0..k)
+                .map(|c| w_deq[r * k + c] * vyom_core::quantizer::bf16_bits_to_f32(x_bf16[c]))
+                .sum::<f32>()
+        })
+        .collect();
+    let gpu_gemv: Vec<f32> =
+        unsafe { std::slice::from_raw_parts(out_buf.contents() as *const u16, n) }
+            .iter()
+            .map(|&b| vyom_core::quantizer::bf16_bits_to_f32(b))
+            .collect();
+    let cos_gemv = cosine_similarity_f32(&cpu_gemv, &gpu_gemv);
+    assert!(cos_gemv > 0.9999, "q8_4row cosine={cos_gemv}");
+
+    // 2. q8_aligned_decode_gemv_sub8_accumulate_4row
+    let acc_buf = device.new_buffer_with_data(
+        res_init_bf16.as_ptr() as *const _,
+        (res_init_bf16.len() * 2) as u64,
+        shared,
+    );
+    let pso_acc = pipelines
+        .get_or_compile("q8_aligned_decode_gemv_sub8_accumulate_4row")
+        .unwrap();
+    let cmd = queue.new_command_buffer();
+    let enc = cmd.new_compute_command_encoder();
+    enc.set_compute_pipeline_state(&pso_acc);
+    enc.set_buffer(0, Some(&w_buf), 0);
+    enc.set_buffer(1, Some(&sb_buf), 0);
+    enc.set_buffer(2, Some(&x_buf), 0);
+    enc.set_buffer(3, Some(&acc_buf), 0);
+    enc.set_bytes(
+        4,
+        std::mem::size_of_val(&gemm_params) as u64,
+        &gemm_params as *const _ as *const _,
+    );
+    enc.dispatch_thread_groups(
+        MTLSize::new(n.div_ceil(16) as u64, 1, 1),
+        MTLSize::new(128, 1, 1),
+    );
+    enc.end_encoding();
+    cmd.commit();
+    cmd.wait_until_completed();
+
+    let cpu_acc: Vec<f32> = cpu_gemv
+        .iter()
+        .zip(res_init_bf16.iter())
+        .map(|(&g, &r)| g + vyom_core::quantizer::bf16_bits_to_f32(r))
+        .collect();
+    let gpu_acc: Vec<f32> =
+        unsafe { std::slice::from_raw_parts(acc_buf.contents() as *const u16, n) }
+            .iter()
+            .map(|&b| vyom_core::quantizer::bf16_bits_to_f32(b))
+            .collect();
+    let cos_acc = cosine_similarity_f32(&cpu_acc, &gpu_acc);
+    assert!(cos_acc > 0.9999, "q8_accumulate_4row cosine={cos_acc}");
+
+    // 3. q8_aligned_decode_gate_up_swiglu_gemv_sub8_2chan (odd intermediate_size = 129)
+    let inter = 129usize;
+    let mlp_out_buf = device.new_buffer((inter * 2) as u64, shared);
+    let gate_params = vyom_metal::encoder::GateUpSwigluGemmParams {
+        m: 1,
+        intermediate_size: inter as u32,
+        k: k as u32,
+        num_k_blocks: k_blocks as u32,
+        activation_variant: 0,
+        _pad0: 0,
+        _pad1: 0,
+        _pad2: 0,
+    };
+    let pso_gate = pipelines
+        .get_or_compile("q8_aligned_decode_gate_up_swiglu_gemv_sub8_2chan")
+        .unwrap();
+    let cmd = queue.new_command_buffer();
+    let enc = cmd.new_compute_command_encoder();
+    enc.set_compute_pipeline_state(&pso_gate);
+    enc.set_buffer(0, Some(&w_buf), 0);
+    enc.set_buffer(1, Some(&sb_buf), 0);
+    enc.set_buffer(2, Some(&up_buf), 0);
+    enc.set_buffer(3, Some(&up_sb_buf), 0);
+    enc.set_buffer(4, Some(&x_buf), 0);
+    enc.set_buffer(5, Some(&mlp_out_buf), 0);
+    enc.set_bytes(
+        6,
+        std::mem::size_of_val(&gate_params) as u64,
+        &gate_params as *const _ as *const _,
+    );
+    enc.dispatch_thread_groups(
+        MTLSize::new(inter.div_ceil(8) as u64, 1, 1),
+        MTLSize::new(128, 1, 1),
+    );
+    enc.end_encoding();
+    cmd.commit();
+    cmd.wait_until_completed();
+
+    let cpu_mlp: Vec<f32> = (0..inter)
+        .map(|r| {
+            let g: f32 = (0..k)
+                .map(|c| w_deq[r * k + c] * vyom_core::quantizer::bf16_bits_to_f32(x_bf16[c]))
+                .sum();
+            let u: f32 = (0..k)
+                .map(|c| up_deq[r * k + c] * vyom_core::quantizer::bf16_bits_to_f32(x_bf16[c]))
+                .sum();
+            (g / (1.0 + (-g).exp())) * u
+        })
+        .collect();
+    let gpu_mlp: Vec<f32> =
+        unsafe { std::slice::from_raw_parts(mlp_out_buf.contents() as *const u16, inter) }
+            .iter()
+            .map(|&b| vyom_core::quantizer::bf16_bits_to_f32(b))
+            .collect();
+    let cos_mlp = cosine_similarity_f32(&cpu_mlp, &gpu_mlp);
+    assert!(cos_mlp > 0.9999, "q8_gate_up_swiglu cosine={cos_mlp}");
+}
+
+#[test]
+fn test_int8_kv_decode_and_prefill_parity_d64_d128_d256() {
+    let Some(device) = require_metal_device() else {
+        return;
+    };
+    let shared = MTLResourceOptions::StorageModeShared;
+    let queue = device.new_command_queue();
+    let mut pipelines = vyom_metal::encoder::MetalPipelineCache::from_shader_dir(
+        device.clone(),
+        workspace_kernels_dir(),
+    )
+    .unwrap();
+
+    let pso_rope_bf16 = pipelines
+        .get_or_compile("fused_qknorm_rope_and_kv_append")
+        .unwrap();
+    let pso_rope_i8 = pipelines
+        .get_or_compile("fused_qknorm_rope_and_kv_append_int8")
+        .unwrap();
+    let pso_dec_bf16 = pipelines
+        .get_or_compile("bsr_paged_gqa_decode_stage1")
+        .unwrap();
+    let pso_dec_i8 = pipelines
+        .get_or_compile("bsr_paged_gqa_decode_stage1_int8")
+        .unwrap();
+    let pso_pref_i8 = pipelines
+        .get_or_compile("bsr_paged_gqa_prefill_stage1_int8")
+        .unwrap();
+    let pso_pref_d256 = pipelines
+        .get_or_compile("bsr_paged_gqa_prefill_d256")
+        .unwrap();
+    let pso_pref_bq8 = pipelines
+        .get_or_compile("bsr_paged_gqa_prefill_stage1_bq8")
+        .unwrap();
+    let pso_split_reduce = pipelines
+        .get_or_compile("bsr_paged_gqa_split_k_reduce")
+        .unwrap();
+
+    let num_q_heads = 8usize;
+    let num_kv_heads = 2usize;
+    let gqa_ratio = num_q_heads / num_kv_heads;
+    let blk_sz = 16usize;
+    let seq_len = 22usize; // Spans 2 physical blocks (16 + 6)
+    let phys_blocks = [3i32, 1i32];
+
+    for &d in &[64usize, 128usize, 256usize] {
+        for &(sliding_window, logit_softcap) in &[(0u32, 0.0f32), (5u32, 30.0f32)] {
+            let mut q_bf16 = Vec::with_capacity(seq_len * num_q_heads * d);
+            let mut k_bf16 = Vec::with_capacity(seq_len * num_kv_heads * d);
+            let mut v_bf16 = Vec::with_capacity(seq_len * num_kv_heads * d);
+            for t in 0..seq_len {
+                for h in 0..num_q_heads {
+                    for i in 0..d {
+                        let val = (((t * 17 + h * 11 + i * 7) % 37) as f32 - 18.0) * 0.06;
+                        q_bf16.push(vyom_core::quantizer::f32_to_bf16_bits(val));
+                    }
+                }
+                for h in 0..num_kv_heads {
+                    for i in 0..d {
+                        let kv = (((t * 13 + h * 19 + i * 5) % 31) as f32 - 15.0) * 0.07;
+                        let vv = (((t * 23 + h * 7 + i * 3) % 29) as f32 - 14.0) * 0.07;
+                        k_bf16.push(vyom_core::quantizer::f32_to_bf16_bits(kv));
+                        v_bf16.push(vyom_core::quantizer::f32_to_bf16_bits(vv));
+                    }
+                }
+            }
+
+            let q_buf_bf16 = device.new_buffer_with_data(
+                q_bf16.as_ptr() as *const _,
+                (q_bf16.len() * 2) as u64,
+                shared,
+            );
+            let q_buf_i8 = device.new_buffer_with_data(
+                q_bf16.as_ptr() as *const _,
+                (q_bf16.len() * 2) as u64,
+                shared,
+            );
+            let k_buf = device.new_buffer_with_data(
+                k_bf16.as_ptr() as *const _,
+                (k_bf16.len() * 2) as u64,
+                shared,
+            );
+            let v_buf = device.new_buffer_with_data(
+                v_bf16.as_ptr() as *const _,
+                (v_bf16.len() * 2) as u64,
+                shared,
+            );
+            let dummy_norm = device.new_buffer((d * 2) as u64, shared);
+            let dummy_table = device.new_buffer(64, shared);
+
+            // Build legacy cumulative prefill layout across phys_blocks [3, 1]
+            let total_kv_blocks = 4usize;
+            let mut indptr = Vec::with_capacity(seq_len + 1);
+            let mut indices = Vec::new();
+            let mut last_len = Vec::with_capacity(seq_len);
+            let mut positions = Vec::with_capacity(seq_len);
+            indptr.push(0i32);
+            for t in 0..seq_len {
+                let nblks = (t / blk_sz) + 1;
+                for &b in phys_blocks.iter().take(nblks) {
+                    indices.push(b);
+                }
+                indptr.push(indices.len() as i32);
+                last_len.push(((t % blk_sz) + 1) as i32);
+                positions.push(t as u32);
+            }
+
+            let indptr_buf = device.new_buffer_with_data(
+                indptr.as_ptr() as *const _,
+                (indptr.len() * 4) as u64,
+                shared,
+            );
+            let indices_buf = device.new_buffer_with_data(
+                indices.as_ptr() as *const _,
+                (indices.len() * 4) as u64,
+                shared,
+            );
+            let last_len_buf = device.new_buffer_with_data(
+                last_len.as_ptr() as *const _,
+                (last_len.len() * 4) as u64,
+                shared,
+            );
+            let pos_buf = device.new_buffer_with_data(
+                positions.as_ptr() as *const _,
+                (positions.len() * 4) as u64,
+                shared,
+            );
+
+            let kv_bf16_bytes = (total_kv_blocks * blk_sz * num_kv_heads * d * 2) as u64;
+            let kv_k_bf16 = device.new_buffer(kv_bf16_bytes, shared);
+            let kv_v_bf16 = device.new_buffer(kv_bf16_bytes, shared);
+
+            let kv_i8_bytes = (total_kv_blocks * blk_sz * num_kv_heads * d) as u64;
+            let kv_scales_bytes = (total_kv_blocks * blk_sz * num_kv_heads * 2) as u64;
+            let kv_k_i8 = device.new_buffer(kv_i8_bytes, shared);
+            let kv_v_i8 = device.new_buffer(kv_i8_bytes, shared);
+            let kv_k_scales = device.new_buffer(kv_scales_bytes, shared);
+            let kv_v_scales = device.new_buffer(kv_scales_bytes, shared);
+
+            let rope_params = vyom_metal::encoder::RopeKvWriteParams {
+                num_q_heads: num_q_heads as u32,
+                num_kv_heads: num_kv_heads as u32,
+                head_dim: d as u32,
+                rotary_dim: d as u32,
+                block_size_tokens: blk_sz as u32,
+                apply_qk_norm: 0,
+                rms_eps: 1e-6,
+                rope_theta: 10_000.0,
+                max_seq_len: 32,
+                has_table: 0,
+                _pad0: 0,
+                _pad1: 0,
+            };
+
+            let out_pref_bf16 = device.new_buffer((seq_len * num_q_heads * d * 2) as u64, shared);
+            let out_pref_i8 = device.new_buffer((seq_len * num_q_heads * d * 2) as u64, shared);
+            let dummy_cta = device.new_buffer(32, shared);
+            let dummy_u32 = device.new_buffer(16, shared);
+            let dummy_f32 = device.new_buffer(16, shared);
+
+            let gqa_pref_params = vyom_metal::encoder::BsrGqaParams {
+                num_q_heads: num_q_heads as u32,
+                num_kv_heads: num_kv_heads as u32,
+                head_dim: d as u32,
+                block_size_tokens: blk_sz as u32,
+                max_split_k_tiles: 4,
+                max_query_tokens: seq_len as u32,
+                sm_scale: 1.0 / (d as f32).sqrt(),
+                logit_softcap,
+                sliding_window,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+
+            // Run BF16 reference prefill and INT8 prefill
+            let cmd = queue.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+
+            // 1a. BF16 RoPE + KV append
+            enc.set_compute_pipeline_state(&pso_rope_bf16);
+            enc.set_buffer(0, Some(&q_buf_bf16), 0);
+            enc.set_buffer(1, Some(&k_buf), 0);
+            enc.set_buffer(2, Some(&v_buf), 0);
+            enc.set_buffer(3, Some(&dummy_norm), 0);
+            enc.set_buffer(4, Some(&dummy_norm), 0);
+            enc.set_buffer(5, Some(&kv_k_bf16), 0);
+            enc.set_buffer(6, Some(&kv_v_bf16), 0);
+            enc.set_buffer(7, Some(&indptr_buf), 0);
+            enc.set_buffer(8, Some(&indices_buf), 0);
+            enc.set_buffer(9, Some(&last_len_buf), 0);
+            enc.set_buffer(10, Some(&pos_buf), 0);
+            enc.set_bytes(
+                11,
+                std::mem::size_of_val(&rope_params) as u64,
+                &rope_params as *const _ as *const _,
+            );
+            enc.set_buffer(12, Some(&dummy_table), 0);
+            enc.dispatch_thread_groups(
+                MTLSize::new((num_q_heads + num_kv_heads) as u64, seq_len as u64, 1),
+                MTLSize::new(32, 1, 1),
+            );
+
+            // 1b. BF16 Prefill attention
+            let (bf16_pref_pso, bf16_bq) = if d == 256 {
+                (&pso_pref_d256, 4usize)
+            } else {
+                (&pso_pref_bq8, 8usize)
+            };
+            enc.set_compute_pipeline_state(bf16_pref_pso);
+            enc.set_buffer(0, Some(&q_buf_bf16), 0);
+            enc.set_buffer(1, Some(&kv_k_bf16), 0);
+            enc.set_buffer(2, Some(&kv_v_bf16), 0);
+            enc.set_buffer(3, Some(&indptr_buf), 0);
+            enc.set_buffer(4, Some(&indices_buf), 0);
+            enc.set_buffer(5, Some(&last_len_buf), 0);
+            enc.set_buffer(6, Some(&dummy_cta), 0);
+            enc.set_buffer(7, Some(&dummy_u32), 0);
+            enc.set_buffer(8, Some(&out_pref_bf16), 0);
+            enc.set_buffer(9, Some(&dummy_f32), 0);
+            enc.set_buffer(10, Some(&dummy_f32), 0);
+            enc.set_bytes(
+                11,
+                std::mem::size_of_val(&gqa_pref_params) as u64,
+                &gqa_pref_params as *const _ as *const _,
+            );
+            enc.dispatch_thread_groups(
+                MTLSize::new(seq_len.div_ceil(bf16_bq) as u64, num_kv_heads as u64, 1),
+                MTLSize::new((32 * gqa_ratio) as u64, 1, 1),
+            );
+
+            // 2a. INT8 RoPE + KV append
+            enc.set_compute_pipeline_state(&pso_rope_i8);
+            enc.set_buffer(0, Some(&q_buf_i8), 0);
+            enc.set_buffer(1, Some(&k_buf), 0);
+            enc.set_buffer(2, Some(&v_buf), 0);
+            enc.set_buffer(3, Some(&dummy_norm), 0);
+            enc.set_buffer(4, Some(&dummy_norm), 0);
+            enc.set_buffer(5, Some(&kv_k_i8), 0);
+            enc.set_buffer(6, Some(&kv_v_i8), 0);
+            enc.set_buffer(7, Some(&kv_k_scales), 0);
+            enc.set_buffer(8, Some(&kv_v_scales), 0);
+            enc.set_buffer(9, Some(&indptr_buf), 0);
+            enc.set_buffer(10, Some(&indices_buf), 0);
+            enc.set_buffer(11, Some(&last_len_buf), 0);
+            enc.set_buffer(12, Some(&pos_buf), 0);
+            enc.set_bytes(
+                13,
+                std::mem::size_of_val(&rope_params) as u64,
+                &rope_params as *const _ as *const _,
+            );
+            enc.set_buffer(14, Some(&dummy_table), 0);
+            enc.dispatch_thread_groups(
+                MTLSize::new((num_q_heads + num_kv_heads) as u64, seq_len as u64, 1),
+                MTLSize::new(32, 1, 1),
+            );
+
+            // 2b. INT8 Tiled 2D GQA-shared prefill attention
+            let i8_bq = if d == 64 || d == 128 { 8usize } else { 4usize };
+            enc.set_compute_pipeline_state(&pso_pref_i8);
+            enc.set_buffer(0, Some(&q_buf_i8), 0);
+            enc.set_buffer(1, Some(&kv_k_i8), 0);
+            enc.set_buffer(2, Some(&kv_v_i8), 0);
+            enc.set_buffer(3, Some(&kv_k_scales), 0);
+            enc.set_buffer(4, Some(&kv_v_scales), 0);
+            enc.set_buffer(5, Some(&indptr_buf), 0);
+            enc.set_buffer(6, Some(&indices_buf), 0);
+            enc.set_buffer(7, Some(&last_len_buf), 0);
+            enc.set_buffer(8, Some(&out_pref_i8), 0);
+            enc.set_bytes(
+                9,
+                std::mem::size_of_val(&gqa_pref_params) as u64,
+                &gqa_pref_params as *const _ as *const _,
+            );
+            enc.dispatch_thread_groups(
+                MTLSize::new(seq_len.div_ceil(i8_bq) as u64, num_kv_heads as u64, 1),
+                MTLSize::new((32 * gqa_ratio) as u64, 1, 1),
+            );
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+
+            let pref_bf16_vec: Vec<f32> = unsafe {
+                std::slice::from_raw_parts(
+                    out_pref_bf16.contents() as *const u16,
+                    seq_len * num_q_heads * d,
+                )
+            }
+            .iter()
+            .map(|&b| vyom_core::quantizer::bf16_bits_to_f32(b))
+            .collect();
+            let pref_i8_vec: Vec<f32> = unsafe {
+                std::slice::from_raw_parts(
+                    out_pref_i8.contents() as *const u16,
+                    seq_len * num_q_heads * d,
+                )
+            }
+            .iter()
+            .map(|&b| vyom_core::quantizer::bf16_bits_to_f32(b))
+            .collect();
+            let pref_cos = cosine_similarity_f32(&pref_bf16_vec, &pref_i8_vec);
+            assert!(
+                pref_cos > 0.999,
+                "prefill int8 D={d} window={sliding_window} softcap={logit_softcap}: cos={pref_cos}"
+            );
+
+            // 3. Test Decode Stage 1 (both non-Split-K and Split-K=2) using last query token
+            let dec_q_slice = &unsafe {
+                std::slice::from_raw_parts(
+                    q_buf_bf16.contents() as *const u16,
+                    seq_len * num_q_heads * d,
+                )
+            }[(seq_len - 1) * num_q_heads * d..];
+            let dec_q_buf = device.new_buffer_with_data(
+                dec_q_slice.as_ptr() as *const _,
+                (dec_q_slice.len() * 2) as u64,
+                shared,
+            );
+            let dec_indptr = [0i32, 2i32];
+            let dec_indices = [phys_blocks[0], phys_blocks[1]];
+            let dec_last_len = [(seq_len - blk_sz) as i32];
+            let dec_indptr_buf =
+                device.new_buffer_with_data(dec_indptr.as_ptr() as *const _, 8, shared);
+            let dec_indices_buf =
+                device.new_buffer_with_data(dec_indices.as_ptr() as *const _, 8, shared);
+            let dec_last_len_buf =
+                device.new_buffer_with_data(dec_last_len.as_ptr() as *const _, 4, shared);
+
+            // 3a. Non-Split-K
+            let tile_nosplit = [vyom_kv::bsr_paged::CtaWorkTile {
+                request_idx: 0,
+                kv_block_start: 0,
+                kv_block_count: 2,
+                is_split_k: 0,
+            }];
+            let tile_buf = device.new_buffer_with_data(
+                tile_nosplit.as_ptr() as *const _,
+                std::mem::size_of_val(&tile_nosplit) as u64,
+                shared,
+            );
+            let split_idx_buf = device.new_buffer_with_data([0u32].as_ptr() as *const _, 4, shared);
+            let dec_out_bf16 = device.new_buffer((num_q_heads * d * 2) as u64, shared);
+            let dec_out_i8 = device.new_buffer((num_q_heads * d * 2) as u64, shared);
+            let gqa_dec_params = vyom_metal::encoder::BsrGqaParams {
+                num_q_heads: num_q_heads as u32,
+                num_kv_heads: num_kv_heads as u32,
+                head_dim: d as u32,
+                block_size_tokens: blk_sz as u32,
+                max_split_k_tiles: 4,
+                max_query_tokens: 1,
+                sm_scale: 1.0 / (d as f32).sqrt(),
+                logit_softcap,
+                sliding_window,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+
+            let cmd = queue.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&pso_dec_bf16);
+            enc.set_buffer(0, Some(&dec_q_buf), 0);
+            enc.set_buffer(1, Some(&kv_k_bf16), 0);
+            enc.set_buffer(2, Some(&kv_v_bf16), 0);
+            enc.set_buffer(3, Some(&dec_indptr_buf), 0);
+            enc.set_buffer(4, Some(&dec_indices_buf), 0);
+            enc.set_buffer(5, Some(&dec_last_len_buf), 0);
+            enc.set_buffer(6, Some(&tile_buf), 0);
+            enc.set_buffer(7, Some(&split_idx_buf), 0);
+            enc.set_buffer(8, Some(&dec_out_bf16), 0);
+            enc.set_buffer(9, Some(&dummy_f32), 0);
+            enc.set_buffer(10, Some(&dummy_f32), 0);
+            enc.set_bytes(
+                11,
+                std::mem::size_of_val(&gqa_dec_params) as u64,
+                &gqa_dec_params as *const _ as *const _,
+            );
+            enc.dispatch_thread_groups(
+                MTLSize::new(1, num_q_heads as u64, 1),
+                MTLSize::new(32, 1, 1),
+            );
+
+            enc.set_compute_pipeline_state(&pso_dec_i8);
+            enc.set_buffer(0, Some(&dec_q_buf), 0);
+            enc.set_buffer(1, Some(&kv_k_i8), 0);
+            enc.set_buffer(2, Some(&kv_v_i8), 0);
+            enc.set_buffer(3, Some(&kv_k_scales), 0);
+            enc.set_buffer(4, Some(&kv_v_scales), 0);
+            enc.set_buffer(5, Some(&dec_indptr_buf), 0);
+            enc.set_buffer(6, Some(&dec_indices_buf), 0);
+            enc.set_buffer(7, Some(&dec_last_len_buf), 0);
+            enc.set_buffer(8, Some(&tile_buf), 0);
+            enc.set_buffer(9, Some(&split_idx_buf), 0);
+            enc.set_buffer(10, Some(&dec_out_i8), 0);
+            enc.set_buffer(11, Some(&dummy_f32), 0);
+            enc.set_buffer(12, Some(&dummy_f32), 0);
+            enc.set_bytes(
+                13,
+                std::mem::size_of_val(&gqa_dec_params) as u64,
+                &gqa_dec_params as *const _ as *const _,
+            );
+            enc.dispatch_thread_groups(
+                MTLSize::new(1, num_kv_heads as u64, 1),
+                MTLSize::new((32 * gqa_ratio) as u64, 1, 1),
+            );
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+
+            let dec_bf16_vec: Vec<f32> = unsafe {
+                std::slice::from_raw_parts(dec_out_bf16.contents() as *const u16, num_q_heads * d)
+            }
+            .iter()
+            .map(|&b| vyom_core::quantizer::bf16_bits_to_f32(b))
+            .collect();
+            let dec_i8_vec: Vec<f32> = unsafe {
+                std::slice::from_raw_parts(dec_out_i8.contents() as *const u16, num_q_heads * d)
+            }
+            .iter()
+            .map(|&b| vyom_core::quantizer::bf16_bits_to_f32(b))
+            .collect();
+            let dec_cos = cosine_similarity_f32(&dec_bf16_vec, &dec_i8_vec);
+            assert!(
+                dec_cos > 0.999,
+                "decode int8 D={d} window={sliding_window} softcap={logit_softcap}: cos={dec_cos}"
+            );
+
+            // 3b. Split-K=2 verification
+            let tiles_split = [
+                vyom_kv::bsr_paged::CtaWorkTile {
+                    request_idx: 0,
+                    kv_block_start: 0,
+                    kv_block_count: 1,
+                    is_split_k: 1,
+                },
+                vyom_kv::bsr_paged::CtaWorkTile {
+                    request_idx: 0,
+                    kv_block_start: 1,
+                    kv_block_count: 1,
+                    is_split_k: 1,
+                },
+            ];
+            let tiles_split_buf = device.new_buffer_with_data(
+                tiles_split.as_ptr() as *const _,
+                std::mem::size_of_val(&tiles_split) as u64,
+                shared,
+            );
+            let split_idxs_buf =
+                device.new_buffer_with_data([0u32, 1u32].as_ptr() as *const _, 8, shared);
+            let partial_out_buf = device.new_buffer((num_q_heads * 4 * d * 4) as u64, shared);
+            let partial_lse_buf = device.new_buffer((num_q_heads * 4 * 4) as u64, shared);
+            let splits_per_req_buf =
+                device.new_buffer_with_data([2u32].as_ptr() as *const _, 4, shared);
+            let dec_split_out_i8 = device.new_buffer((num_q_heads * d * 2) as u64, shared);
+
+            let cmd = queue.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            enc.set_compute_pipeline_state(&pso_dec_i8);
+            enc.set_buffer(0, Some(&dec_q_buf), 0);
+            enc.set_buffer(1, Some(&kv_k_i8), 0);
+            enc.set_buffer(2, Some(&kv_v_i8), 0);
+            enc.set_buffer(3, Some(&kv_k_scales), 0);
+            enc.set_buffer(4, Some(&kv_v_scales), 0);
+            enc.set_buffer(5, Some(&dec_indptr_buf), 0);
+            enc.set_buffer(6, Some(&dec_indices_buf), 0);
+            enc.set_buffer(7, Some(&dec_last_len_buf), 0);
+            enc.set_buffer(8, Some(&tiles_split_buf), 0);
+            enc.set_buffer(9, Some(&split_idxs_buf), 0);
+            enc.set_buffer(10, Some(&dec_split_out_i8), 0);
+            enc.set_buffer(11, Some(&partial_out_buf), 0);
+            enc.set_buffer(12, Some(&partial_lse_buf), 0);
+            enc.set_bytes(
+                13,
+                std::mem::size_of_val(&gqa_dec_params) as u64,
+                &gqa_dec_params as *const _ as *const _,
+            );
+            enc.dispatch_thread_groups(
+                MTLSize::new(2, num_kv_heads as u64, 1),
+                MTLSize::new((32 * gqa_ratio) as u64, 1, 1),
+            );
+
+            enc.set_compute_pipeline_state(&pso_split_reduce);
+            enc.set_buffer(0, Some(&partial_out_buf), 0);
+            enc.set_buffer(1, Some(&partial_lse_buf), 0);
+            enc.set_buffer(2, Some(&splits_per_req_buf), 0);
+            enc.set_buffer(3, Some(&dec_split_out_i8), 0);
+            enc.set_bytes(
+                4,
+                std::mem::size_of_val(&gqa_dec_params) as u64,
+                &gqa_dec_params as *const _ as *const _,
+            );
+            enc.dispatch_thread_groups(
+                MTLSize::new(num_q_heads as u64, 1, 1),
+                MTLSize::new(32, 1, 1),
+            );
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+
+            let dec_split_i8_vec: Vec<f32> = unsafe {
+                std::slice::from_raw_parts(
+                    dec_split_out_i8.contents() as *const u16,
+                    num_q_heads * d,
+                )
+            }
+            .iter()
+            .map(|&b| vyom_core::quantizer::bf16_bits_to_f32(b))
+            .collect();
+            let split_cos = cosine_similarity_f32(&dec_bf16_vec, &dec_split_i8_vec);
+            assert!(
+                split_cos > 0.999,
+                "decode split-k int8 D={d} window={sliding_window} softcap={logit_softcap}: cos={split_cos}"
+            );
+        }
+    }
+}

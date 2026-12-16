@@ -5379,21 +5379,11 @@ kernel void q4_aligned_batched_simdgroup_qkv_gemm_m32_n64(
 // 11. Aligned Split Q8_G64 Kernels (Lossless 8-Bit OptiQ Weights)
 // ============================================================================
 
-inline void q8_sub8_dot_1row(
-    uint2        w_pair,
-    uint4        x_vec,
-    thread float& sum_qx,
-    thread float& sum_x
+inline float q8_sub8_dot_unpacked(
+    uint2 w_pair,
+    float x0, float x1, float x2, float x3,
+    float x4, float x5, float x6, float x7
 ) {
-    float x0 = as_type<float>((x_vec.x & 0xFFFFu) << 16u);
-    float x1 = as_type<float>(x_vec.x & 0xFFFF0000u);
-    float x2 = as_type<float>((x_vec.y & 0xFFFFu) << 16u);
-    float x3 = as_type<float>(x_vec.y & 0xFFFF0000u);
-    float x4 = as_type<float>((x_vec.z & 0xFFFFu) << 16u);
-    float x5 = as_type<float>(x_vec.z & 0xFFFF0000u);
-    float x6 = as_type<float>((x_vec.w & 0xFFFFu) << 16u);
-    float x7 = as_type<float>(x_vec.w & 0xFFFF0000u);
-    sum_x = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
     float a = fma(float(w_pair.x & 0xFFu), x0,
               fma(float((w_pair.x >> 8u) & 0xFFu), x1,
               fma(float((w_pair.x >> 16u) & 0xFFu), x2,
@@ -5402,7 +5392,35 @@ inline void q8_sub8_dot_1row(
               fma(float((w_pair.y >> 8u) & 0xFFu), x5,
               fma(float((w_pair.y >> 16u) & 0xFFu), x6,
                   float((w_pair.y >> 24u) & 0xFFu) * x7)));
-    sum_qx = a + b;
+    return a + b;
+}
+
+inline void q8_unpack_x_vec(
+    uint4         x_vec,
+    thread float& x0, thread float& x1, thread float& x2, thread float& x3,
+    thread float& x4, thread float& x5, thread float& x6, thread float& x7,
+    thread float& sum_x
+) {
+    x0 = as_type<float>((x_vec.x & 0xFFFFu) << 16u);
+    x1 = as_type<float>(x_vec.x & 0xFFFF0000u);
+    x2 = as_type<float>((x_vec.y & 0xFFFFu) << 16u);
+    x3 = as_type<float>(x_vec.y & 0xFFFF0000u);
+    x4 = as_type<float>((x_vec.z & 0xFFFFu) << 16u);
+    x5 = as_type<float>(x_vec.z & 0xFFFF0000u);
+    x6 = as_type<float>((x_vec.w & 0xFFFFu) << 16u);
+    x7 = as_type<float>(x_vec.w & 0xFFFF0000u);
+    sum_x = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+}
+
+inline void q8_sub8_dot_1row(
+    uint2        w_pair,
+    uint4        x_vec,
+    thread float& sum_qx,
+    thread float& sum_x
+) {
+    float x0, x1, x2, x3, x4, x5, x6, x7;
+    q8_unpack_x_vec(x_vec, x0, x1, x2, x3, x4, x5, x6, x7, sum_x);
+    sum_qx = q8_sub8_dot_unpacked(w_pair, x0, x1, x2, x3, x4, x5, x6, x7);
 }
 
 kernel void q8_aligned_decode_gemv_sub8_4row(
@@ -5449,47 +5467,50 @@ kernel void q8_aligned_decode_gemv_sub8_4row(
         if (has_r3) {
             for (uint blk_idx = blk_in_step; blk_idx < num_blocks; blk_idx += 4u) {
                 uint4 x_vec = *reinterpret_cast<device const uint4*>(input_x + (blk_idx * 64u + sub_lane * 8u));
-                float sum_qx, sum_x;
+                float x0, x1, x2, x3, x4, x5, x6, x7, sum_x;
+                q8_unpack_x_vec(x_vec, x0, x1, x2, x3, x4, x5, x6, x7, sum_x);
 
                 uint2 w0 = reinterpret_cast<device const uint2*>(r0_w + blk_idx)[sub_lane];
-                q8_sub8_dot_1row(w0, x_vec, sum_qx, sum_x);
-                ushort2 sb0 = r0_sb[blk_idx];
-                acc0 += fma(sum_qx, bf16_to_f32(sb0.x), sum_x * bf16_to_f32(sb0.y));
-
                 uint2 w1 = reinterpret_cast<device const uint2*>(r1_w + blk_idx)[sub_lane];
-                q8_sub8_dot_1row(w1, x_vec, sum_qx, sum_x);
-                ushort2 sb1 = r1_sb[blk_idx];
-                acc1 += fma(sum_qx, bf16_to_f32(sb1.x), sum_x * bf16_to_f32(sb1.y));
-
                 uint2 w2 = reinterpret_cast<device const uint2*>(r2_w + blk_idx)[sub_lane];
-                q8_sub8_dot_1row(w2, x_vec, sum_qx, sum_x);
-                ushort2 sb2 = r2_sb[blk_idx];
-                acc2 += fma(sum_qx, bf16_to_f32(sb2.x), sum_x * bf16_to_f32(sb2.y));
-
                 uint2 w3 = reinterpret_cast<device const uint2*>(r3_w + blk_idx)[sub_lane];
-                q8_sub8_dot_1row(w3, x_vec, sum_qx, sum_x);
+
+                ushort2 sb0 = r0_sb[blk_idx];
+                ushort2 sb1 = r1_sb[blk_idx];
+                ushort2 sb2 = r2_sb[blk_idx];
                 ushort2 sb3 = r3_sb[blk_idx];
-                acc3 += fma(sum_qx, bf16_to_f32(sb3.x), sum_x * bf16_to_f32(sb3.y));
+
+                float qx0 = q8_sub8_dot_unpacked(w0, x0, x1, x2, x3, x4, x5, x6, x7);
+                float qx1 = q8_sub8_dot_unpacked(w1, x0, x1, x2, x3, x4, x5, x6, x7);
+                float qx2 = q8_sub8_dot_unpacked(w2, x0, x1, x2, x3, x4, x5, x6, x7);
+                float qx3 = q8_sub8_dot_unpacked(w3, x0, x1, x2, x3, x4, x5, x6, x7);
+
+                acc0 += fma(qx0, bf16_to_f32(sb0.x), sum_x * bf16_to_f32(sb0.y));
+                acc1 += fma(qx1, bf16_to_f32(sb1.x), sum_x * bf16_to_f32(sb1.y));
+                acc2 += fma(qx2, bf16_to_f32(sb2.x), sum_x * bf16_to_f32(sb2.y));
+                acc3 += fma(qx3, bf16_to_f32(sb3.x), sum_x * bf16_to_f32(sb3.y));
             }
         } else {
             for (uint blk_idx = blk_in_step; blk_idx < num_blocks; blk_idx += 4u) {
                 uint4 x_vec = *reinterpret_cast<device const uint4*>(input_x + (blk_idx * 64u + sub_lane * 8u));
-                float sum_qx, sum_x;
+                float x0, x1, x2, x3, x4, x5, x6, x7, sum_x;
+                q8_unpack_x_vec(x_vec, x0, x1, x2, x3, x4, x5, x6, x7, sum_x);
+
                 uint2 w0 = reinterpret_cast<device const uint2*>(r0_w + blk_idx)[sub_lane];
-                q8_sub8_dot_1row(w0, x_vec, sum_qx, sum_x);
                 ushort2 sb0 = r0_sb[blk_idx];
-                acc0 += fma(sum_qx, bf16_to_f32(sb0.x), sum_x * bf16_to_f32(sb0.y));
+                float qx0 = q8_sub8_dot_unpacked(w0, x0, x1, x2, x3, x4, x5, x6, x7);
+                acc0 += fma(qx0, bf16_to_f32(sb0.x), sum_x * bf16_to_f32(sb0.y));
                 if (has_r1) {
                     uint2 w1 = reinterpret_cast<device const uint2*>(r1_w + blk_idx)[sub_lane];
-                    q8_sub8_dot_1row(w1, x_vec, sum_qx, sum_x);
                     ushort2 sb1 = r1_sb[blk_idx];
-                    acc1 += fma(sum_qx, bf16_to_f32(sb1.x), sum_x * bf16_to_f32(sb1.y));
+                    float qx1 = q8_sub8_dot_unpacked(w1, x0, x1, x2, x3, x4, x5, x6, x7);
+                    acc1 += fma(qx1, bf16_to_f32(sb1.x), sum_x * bf16_to_f32(sb1.y));
                 }
                 if (has_r2) {
                     uint2 w2 = reinterpret_cast<device const uint2*>(r2_w + blk_idx)[sub_lane];
-                    q8_sub8_dot_1row(w2, x_vec, sum_qx, sum_x);
                     ushort2 sb2 = r2_sb[blk_idx];
-                    acc2 += fma(sum_qx, bf16_to_f32(sb2.x), sum_x * bf16_to_f32(sb2.y));
+                    float qx2 = q8_sub8_dot_unpacked(w2, x0, x1, x2, x3, x4, x5, x6, x7);
+                    acc2 += fma(qx2, bf16_to_f32(sb2.x), sum_x * bf16_to_f32(sb2.y));
                 }
             }
         }
@@ -5552,47 +5573,50 @@ kernel void q8_aligned_decode_gemv_sub8_accumulate_4row(
         if (has_r3) {
             for (uint blk_idx = blk_in_step; blk_idx < num_blocks; blk_idx += 4u) {
                 uint4 x_vec = *reinterpret_cast<device const uint4*>(input_x + (blk_idx * 64u + sub_lane * 8u));
-                float sum_qx, sum_x;
+                float x0, x1, x2, x3, x4, x5, x6, x7, sum_x;
+                q8_unpack_x_vec(x_vec, x0, x1, x2, x3, x4, x5, x6, x7, sum_x);
 
                 uint2 w0 = reinterpret_cast<device const uint2*>(r0_w + blk_idx)[sub_lane];
-                q8_sub8_dot_1row(w0, x_vec, sum_qx, sum_x);
-                ushort2 sb0 = r0_sb[blk_idx];
-                acc0 += fma(sum_qx, bf16_to_f32(sb0.x), sum_x * bf16_to_f32(sb0.y));
-
                 uint2 w1 = reinterpret_cast<device const uint2*>(r1_w + blk_idx)[sub_lane];
-                q8_sub8_dot_1row(w1, x_vec, sum_qx, sum_x);
-                ushort2 sb1 = r1_sb[blk_idx];
-                acc1 += fma(sum_qx, bf16_to_f32(sb1.x), sum_x * bf16_to_f32(sb1.y));
-
                 uint2 w2 = reinterpret_cast<device const uint2*>(r2_w + blk_idx)[sub_lane];
-                q8_sub8_dot_1row(w2, x_vec, sum_qx, sum_x);
-                ushort2 sb2 = r2_sb[blk_idx];
-                acc2 += fma(sum_qx, bf16_to_f32(sb2.x), sum_x * bf16_to_f32(sb2.y));
-
                 uint2 w3 = reinterpret_cast<device const uint2*>(r3_w + blk_idx)[sub_lane];
-                q8_sub8_dot_1row(w3, x_vec, sum_qx, sum_x);
+
+                ushort2 sb0 = r0_sb[blk_idx];
+                ushort2 sb1 = r1_sb[blk_idx];
+                ushort2 sb2 = r2_sb[blk_idx];
                 ushort2 sb3 = r3_sb[blk_idx];
-                acc3 += fma(sum_qx, bf16_to_f32(sb3.x), sum_x * bf16_to_f32(sb3.y));
+
+                float qx0 = q8_sub8_dot_unpacked(w0, x0, x1, x2, x3, x4, x5, x6, x7);
+                float qx1 = q8_sub8_dot_unpacked(w1, x0, x1, x2, x3, x4, x5, x6, x7);
+                float qx2 = q8_sub8_dot_unpacked(w2, x0, x1, x2, x3, x4, x5, x6, x7);
+                float qx3 = q8_sub8_dot_unpacked(w3, x0, x1, x2, x3, x4, x5, x6, x7);
+
+                acc0 += fma(qx0, bf16_to_f32(sb0.x), sum_x * bf16_to_f32(sb0.y));
+                acc1 += fma(qx1, bf16_to_f32(sb1.x), sum_x * bf16_to_f32(sb1.y));
+                acc2 += fma(qx2, bf16_to_f32(sb2.x), sum_x * bf16_to_f32(sb2.y));
+                acc3 += fma(qx3, bf16_to_f32(sb3.x), sum_x * bf16_to_f32(sb3.y));
             }
         } else {
             for (uint blk_idx = blk_in_step; blk_idx < num_blocks; blk_idx += 4u) {
                 uint4 x_vec = *reinterpret_cast<device const uint4*>(input_x + (blk_idx * 64u + sub_lane * 8u));
-                float sum_qx, sum_x;
+                float x0, x1, x2, x3, x4, x5, x6, x7, sum_x;
+                q8_unpack_x_vec(x_vec, x0, x1, x2, x3, x4, x5, x6, x7, sum_x);
+
                 uint2 w0 = reinterpret_cast<device const uint2*>(r0_w + blk_idx)[sub_lane];
-                q8_sub8_dot_1row(w0, x_vec, sum_qx, sum_x);
                 ushort2 sb0 = r0_sb[blk_idx];
-                acc0 += fma(sum_qx, bf16_to_f32(sb0.x), sum_x * bf16_to_f32(sb0.y));
+                float qx0 = q8_sub8_dot_unpacked(w0, x0, x1, x2, x3, x4, x5, x6, x7);
+                acc0 += fma(qx0, bf16_to_f32(sb0.x), sum_x * bf16_to_f32(sb0.y));
                 if (has_r1) {
                     uint2 w1 = reinterpret_cast<device const uint2*>(r1_w + blk_idx)[sub_lane];
-                    q8_sub8_dot_1row(w1, x_vec, sum_qx, sum_x);
                     ushort2 sb1 = r1_sb[blk_idx];
-                    acc1 += fma(sum_qx, bf16_to_f32(sb1.x), sum_x * bf16_to_f32(sb1.y));
+                    float qx1 = q8_sub8_dot_unpacked(w1, x0, x1, x2, x3, x4, x5, x6, x7);
+                    acc1 += fma(qx1, bf16_to_f32(sb1.x), sum_x * bf16_to_f32(sb1.y));
                 }
                 if (has_r2) {
                     uint2 w2 = reinterpret_cast<device const uint2*>(r2_w + blk_idx)[sub_lane];
-                    q8_sub8_dot_1row(w2, x_vec, sum_qx, sum_x);
                     ushort2 sb2 = r2_sb[blk_idx];
-                    acc2 += fma(sum_qx, bf16_to_f32(sb2.x), sum_x * bf16_to_f32(sb2.y));
+                    float qx2 = q8_sub8_dot_unpacked(w2, x0, x1, x2, x3, x4, x5, x6, x7);
+                    acc2 += fma(qx2, bf16_to_f32(sb2.x), sum_x * bf16_to_f32(sb2.y));
                 }
             }
         }
@@ -5650,18 +5674,19 @@ kernel void q8_aligned_decode_qkv_gemv_2row(
 
         for (uint blk_idx = blk_in_step; blk_idx < num_blocks; blk_idx += 4u) {
             uint4 x_vec = *reinterpret_cast<device const uint4*>(input_x + (blk_idx * 64u + sub_lane * 8u));
-            float sum_qx, sum_x;
+            float x0, x1, x2, x3, x4, x5, x6, x7, sum_x;
+            q8_unpack_x_vec(x_vec, x0, x1, x2, x3, x4, x5, x6, x7, sum_x);
 
             uint2 w0 = reinterpret_cast<device const uint2*>(row0_w + blk_idx)[sub_lane];
-            q8_sub8_dot_1row(w0, x_vec, sum_qx, sum_x);
             ushort2 sb0 = row0_sb[blk_idx];
-            acc0 += fma(sum_qx, bf16_to_f32(sb0.x), sum_x * bf16_to_f32(sb0.y));
+            float qx0 = q8_sub8_dot_unpacked(w0, x0, x1, x2, x3, x4, x5, x6, x7);
+            acc0 += fma(qx0, bf16_to_f32(sb0.x), sum_x * bf16_to_f32(sb0.y));
 
             if (has_row1) {
                 uint2 w1 = reinterpret_cast<device const uint2*>(row1_w + blk_idx)[sub_lane];
-                q8_sub8_dot_1row(w1, x_vec, sum_qx, sum_x);
                 ushort2 sb1 = row1_sb[blk_idx];
-                acc1 += fma(sum_qx, bf16_to_f32(sb1.x), sum_x * bf16_to_f32(sb1.y));
+                float qx1 = q8_sub8_dot_unpacked(w1, x0, x1, x2, x3, x4, x5, x6, x7);
+                acc1 += fma(qx1, bf16_to_f32(sb1.x), sum_x * bf16_to_f32(sb1.y));
             }
         }
 
@@ -5736,30 +5761,48 @@ kernel void q8_aligned_decode_gate_up_swiglu_gemv_sub8_2chan(
         float acc_g0 = 0.0f, acc_u0 = 0.0f;
         float acc_g1 = 0.0f, acc_u1 = 0.0f;
 
-        for (uint blk_idx = blk_in_step; blk_idx < num_blocks; blk_idx += 4u) {
-            uint4 x_vec = *reinterpret_cast<device const uint4*>(input_x + (blk_idx * 64u + sub_lane * 8u));
-            float sum_qx, sum_x;
+        if (has_chan1) {
+            for (uint blk_idx = blk_in_step; blk_idx < num_blocks; blk_idx += 4u) {
+                uint4 x_vec = *reinterpret_cast<device const uint4*>(input_x + (blk_idx * 64u + sub_lane * 8u));
+                float x0, x1, x2, x3, x4, x5, x6, x7, sum_x;
+                q8_unpack_x_vec(x_vec, x0, x1, x2, x3, x4, x5, x6, x7, sum_x);
 
-            uint2 wg0 = reinterpret_cast<device const uint2*>(g0_w + blk_idx)[sub_lane];
-            q8_sub8_dot_1row(wg0, x_vec, sum_qx, sum_x);
-            ushort2 sbg0 = g0_sb[blk_idx];
-            acc_g0 += fma(sum_qx, bf16_to_f32(sbg0.x), sum_x * bf16_to_f32(sbg0.y));
-
-            uint2 wu0 = reinterpret_cast<device const uint2*>(u0_w + blk_idx)[sub_lane];
-            q8_sub8_dot_1row(wu0, x_vec, sum_qx, sum_x);
-            ushort2 sbu0 = u0_sb[blk_idx];
-            acc_u0 += fma(sum_qx, bf16_to_f32(sbu0.x), sum_x * bf16_to_f32(sbu0.y));
-
-            if (has_chan1) {
+                uint2 wg0 = reinterpret_cast<device const uint2*>(g0_w + blk_idx)[sub_lane];
+                uint2 wu0 = reinterpret_cast<device const uint2*>(u0_w + blk_idx)[sub_lane];
                 uint2 wg1 = reinterpret_cast<device const uint2*>(g1_w + blk_idx)[sub_lane];
-                q8_sub8_dot_1row(wg1, x_vec, sum_qx, sum_x);
-                ushort2 sbg1 = g1_sb[blk_idx];
-                acc_g1 += fma(sum_qx, bf16_to_f32(sbg1.x), sum_x * bf16_to_f32(sbg1.y));
-
                 uint2 wu1 = reinterpret_cast<device const uint2*>(u1_w + blk_idx)[sub_lane];
-                q8_sub8_dot_1row(wu1, x_vec, sum_qx, sum_x);
+
+                ushort2 sbg0 = g0_sb[blk_idx];
+                ushort2 sbu0 = u0_sb[blk_idx];
+                ushort2 sbg1 = g1_sb[blk_idx];
                 ushort2 sbu1 = u1_sb[blk_idx];
-                acc_u1 += fma(sum_qx, bf16_to_f32(sbu1.x), sum_x * bf16_to_f32(sbu1.y));
+
+                float qxg0 = q8_sub8_dot_unpacked(wg0, x0, x1, x2, x3, x4, x5, x6, x7);
+                float qxu0 = q8_sub8_dot_unpacked(wu0, x0, x1, x2, x3, x4, x5, x6, x7);
+                float qxg1 = q8_sub8_dot_unpacked(wg1, x0, x1, x2, x3, x4, x5, x6, x7);
+                float qxu1 = q8_sub8_dot_unpacked(wu1, x0, x1, x2, x3, x4, x5, x6, x7);
+
+                acc_g0 += fma(qxg0, bf16_to_f32(sbg0.x), sum_x * bf16_to_f32(sbg0.y));
+                acc_u0 += fma(qxu0, bf16_to_f32(sbu0.x), sum_x * bf16_to_f32(sbu0.y));
+                acc_g1 += fma(qxg1, bf16_to_f32(sbg1.x), sum_x * bf16_to_f32(sbg1.y));
+                acc_u1 += fma(qxu1, bf16_to_f32(sbu1.x), sum_x * bf16_to_f32(sbu1.y));
+            }
+        } else {
+            for (uint blk_idx = blk_in_step; blk_idx < num_blocks; blk_idx += 4u) {
+                uint4 x_vec = *reinterpret_cast<device const uint4*>(input_x + (blk_idx * 64u + sub_lane * 8u));
+                float x0, x1, x2, x3, x4, x5, x6, x7, sum_x;
+                q8_unpack_x_vec(x_vec, x0, x1, x2, x3, x4, x5, x6, x7, sum_x);
+
+                uint2 wg0 = reinterpret_cast<device const uint2*>(g0_w + blk_idx)[sub_lane];
+                uint2 wu0 = reinterpret_cast<device const uint2*>(u0_w + blk_idx)[sub_lane];
+                ushort2 sbg0 = g0_sb[blk_idx];
+                ushort2 sbu0 = u0_sb[blk_idx];
+
+                float qxg0 = q8_sub8_dot_unpacked(wg0, x0, x1, x2, x3, x4, x5, x6, x7);
+                float qxu0 = q8_sub8_dot_unpacked(wu0, x0, x1, x2, x3, x4, x5, x6, x7);
+
+                acc_g0 += fma(qxg0, bf16_to_f32(sbg0.x), sum_x * bf16_to_f32(sbg0.y));
+                acc_u0 += fma(qxu0, bf16_to_f32(sbu0.x), sum_x * bf16_to_f32(sbu0.y));
             }
         }
 
