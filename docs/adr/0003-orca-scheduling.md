@@ -4,7 +4,7 @@
 Traditional static request batching requires waiting for all requests in a batch to finish generation, causing high tail latency (P99) and GPU under-utilization when requests have varying prompt lengths and generation budgets.
 
 ## Decision
-KriyaRT implements an **ORCA continuous iteration-level scheduler** (`crates/kriya-scheduler`):
+Vyom implements an **ORCA continuous iteration-level scheduler** (`crates/vyom-scheduler`):
 - New requests enter the batch immediately at the start of any iteration tick.
 - Completed requests immediately release their KV cache pages without waiting for slower requests in the batch.
 - Decode steps across all active requests are coalesced into a single batched GPU forward pass, streaming model parameters from memory once per tick.

@@ -1,13 +1,13 @@
-# KriyaRT — Ultra-Lightweight Native Metal Inference Engine for Apple Silicon
+# Vyom — Ultra-Lightweight Native Metal Inference Engine for Apple Silicon
 
 <div align="center">
 
-[![CI](https://github.com/RISHI5991/kriya-rt/actions/workflows/ci.yml/badge.svg)](https://github.com/RISHI5991/kriya-rt/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v0.3.0-emerald.svg)](https://github.com/RISHI5991/kriya-rt/releases)
+[![CI](https://github.com/RISHI5991/vyom-rt/actions/workflows/ci.yml/badge.svg)](https://github.com/RISHI5991/vyom-rt/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/Release-v0.3.0-emerald.svg)](https://github.com/RISHI5991/vyom-rt/releases)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Apple%20Silicon%20(M1--M4)-black.svg)](#hardware-requirements)
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B%20(Edition%202024)-orange.svg)](https://www.rust-lang.org/)
-[![Homebrew](https://img.shields.io/badge/Homebrew-RISHI5991%2Ftap%2Fkriya-yellow.svg)](packaging/homebrew/kriya.rb)
+[![Homebrew](https://img.shields.io/badge/Homebrew-RISHI5991%2Ftap%2Fvyom-yellow.svg)](packaging/homebrew/vyom.rb)
 
 **Native Rust and Metal inference runtime for Apple Silicon.**  
 *Engineered for zero-dependency local model execution, memory-aware serving, and low-latency decode without Python or PyTorch overhead. Boots in 30ms. Single ~20MB static binary.*
@@ -28,11 +28,11 @@
 
 ---
 
-## ⚡ Why KriyaRT?
+## ⚡ Why Vyom?
 
 Apple's **MLX** is an extraordinary general research and array computing framework, but production edge inference on Mac hardware shouldn't require a Python interpreter, heavy virtual environments, PyTorch/NumPy dependencies, and 2-second startup times.
 
-**KriyaRT** is built from first principles for one mission: **delivering maximum memory-bandwidth decode throughput and minimal resident memory footprint on physical Apple Silicon Macs.**
+**Vyom** is built from first principles for one mission: **delivering maximum memory-bandwidth decode throughput and minimal resident memory footprint on physical Apple Silicon Macs.**
 
 ```
 =============================================================================================
@@ -41,9 +41,9 @@ Apple's **MLX** is an extraordinary general research and array computing framewo
 Model: Qwen 2.5 1.5B / 3B Instruct (4-bit Group-64) on Apple M1 (8 GB Unified Memory)
 
 Qwen2.5-1.5B  | Apple MLX (0.29.3) [===========================] 48.8–49.5 tok/s
-Qwen2.5-1.5B  | KriyaRT v0.3.0     [=============================] 51.2–51.3 tok/s (+5%)
+Qwen2.5-1.5B  | Vyom v0.3.0     [=============================] 51.2–51.3 tok/s (+5%)
 Qwen2.5-3B    | Apple MLX (0.29.3) [======================]      26.7–28.1 tok/s
-Qwen2.5-3B    | KriyaRT v0.3.0     [=======================]     27.3–28.8 tok/s (Parity+)
+Qwen2.5-3B    | Vyom v0.3.0     [=======================]     27.3–28.8 tok/s (Parity+)
 =============================================================================================
 ```
 
@@ -100,7 +100,7 @@ Post-optimization `--bench-only` (`--release`) measurements on a physical **Appl
 
 ### 1. Autoregressive Decode Throughput (Time Per Output Token — TPOT)
 
-| Model | Context Length | Apple MLX (0.29.3 Ref) | KriyaRT v0.3.0 (Live M1) | Delta |
+| Model | Context Length | Apple MLX (0.29.3 Ref) | Vyom v0.3.0 (Live M1) | Delta |
 | :--- | :---: | :---: | :---: | :---: |
 | **Qwen 2.5 3B Instruct** *(MLX Q4)* | 69 tokens *(vs 64 MLX)* | 27.5 tok/s (36.4 ms) | **27.3–28.3 tok/s** (35.3–36.6 ms) | **Parity / +2.9%** |
 | **Qwen 2.5 3B Instruct** *(MLX Q4)* | 208 tokens *(vs 255 MLX)* | 28.1 tok/s (35.6 ms) | **25.0–28.8 tok/s** (34.7–40.0 ms) | **Parity** |
@@ -111,7 +111,7 @@ Post-optimization `--bench-only` (`--release`) measurements on a physical **Appl
 
 ### 2. Prompt Prefill Throughput & Latency (Time To First Token — TTFT)
 
-| Model | Context Length | KriyaRT Prior Prefill | KriyaRT v0.3.0 (Live M1) | Apple MLX (0.29.3 Ref) |
+| Model | Context Length | Vyom Prior Prefill | Vyom v0.3.0 (Live M1) | Apple MLX (0.29.3 Ref) |
 | :--- | :---: | :---: | :---: | :---: |
 | **Qwen 2.5 3B Instruct** | 69 tok *(vs 64 MLX)* | 921.9 ms (74.8 tok/s) | **613.5 ms (112.5 tok/s)** | 188.8 tok/s *(338.9 ms)* |
 | **Qwen 2.5 3B Instruct** | 208 tok *(vs 255 MLX)* | 1687.7 ms (123.2 tok/s) | **1189.9 ms (174.8 tok/s)** | 287.0 tok/s *(888.6 ms)* |
@@ -138,7 +138,7 @@ Post-optimization `--bench-only` (`--release`) measurements on a physical **Appl
 ## 🚀 Key Architectural Innovations
 
 ### 1. In-Register Fused Gate+Up SwiGLU Kernel
-Standard inference frameworks materialize intermediate Gate and Up tensors in DRAM before launching a separate binary elementwise multiplication kernel. KriyaRT dispatches `q4_g64_decode_fused_gate_up_swiglu_sub16`:
+Standard inference frameworks materialize intermediate Gate and Up tensors in DRAM before launching a separate binary elementwise multiplication kernel. Vyom dispatches `q4_g64_decode_fused_gate_up_swiglu_sub16`:
 * Lane 0..15 computes the Gate projection; Lane 16..31 computes the Up projection in the **same SIMDgroup**.
 * `simd_shuffle_down(acc, 16u)` performs the cross-lane activation transfer directly through register interconnects, applying `x / (1 + exp(-x))` with **zero global memory round-trips**.
 
@@ -150,9 +150,9 @@ Standard inference frameworks materialize intermediate Gate and Up tensors in DR
 ### 3. Direct Hub Checkpoint Ingestion
 No separate offline conversion utility is required:
 ```bash
-./kriya-server --model ~/.cache/huggingface/hub/models--mlx-community--Qwen2.5-3B-Instruct-4bit/snapshots/...
+./vyom --model ~/.cache/huggingface/hub/models--mlx-community--Qwen2.5-3B-Instruct-4bit/snapshots/...
 ```
-KriyaRT automatically detects MLX `.weight` + `.scales` + `.biases` triplets and repacks them into contiguous GPU buffers at load time, while pre-packed unified `Q4_G64` checkpoints bind directly. Layer normalizations are dynamically cast to native BF16 with zero CPU conversion latency.
+Vyom automatically detects MLX `.weight` + `.scales` + `.biases` triplets and repacks them into contiguous GPU buffers at load time, while pre-packed unified `Q4_G64` checkpoints bind directly. Layer normalizations are dynamically cast to native BF16 with zero CPU conversion latency.
 
 ---
 
@@ -160,27 +160,27 @@ KriyaRT automatically detects MLX `.weight` + `.scales` + `.biases` triplets and
 
 ### Option A: Install via Homebrew
 
-*(Note: Homebrew formula is tracked at `packaging/homebrew/kriya.rb`. Public tap configuration `RISHI5991/tap` is being provisioned alongside v0.3.0 release artifacts).*
+*(Note: Homebrew formula is tracked at `packaging/homebrew/vyom.rb`. Public tap configuration `RISHI5991/tap` is being provisioned alongside v0.3.0 release artifacts).*
 
 ```bash
 # Add tap and install precompiled release binary
-brew install RISHI5991/tap/kriya
+brew install RISHI5991/tap/vyom
 
 # Check installation
-kriya-server --version
+vyom --version
 ```
 
 ### Option B: Download Standalone Release Tarball
 
-Precompiled Apple Silicon release binaries (`aarch64-apple-darwin` with SHA-256 verification) are available on the [Releases](https://github.com/RISHI5991/kriya-rt/releases) page:
+Precompiled Apple Silicon release binaries (`aarch64-apple-darwin` with SHA-256 verification) are available on the [Releases](https://github.com/RISHI5991/vyom-rt/releases) page:
 
 ```bash
 # Download and unpack
-curl -L -O https://github.com/RISHI5991/kriya-rt/releases/download/v0.3.0/kriya-rt-v0.3.0-aarch64-apple-darwin.tar.gz
-tar -xvf kriya-rt-v0.3.0-aarch64-apple-darwin.tar.gz
-cd kriya-rt-v0.3.0-aarch64-apple-darwin/bin
+curl -L -O https://github.com/RISHI5991/vyom-rt/releases/download/v0.3.0/vyom-rt-v0.3.0-aarch64-apple-darwin.tar.gz
+tar -xvf vyom-rt-v0.3.0-aarch64-apple-darwin.tar.gz
+cd vyom-rt-v0.3.0-aarch64-apple-darwin/bin
 
-./kriya-server --help
+./vyom --help
 ```
 
 ### Option C: Build from Source
@@ -188,11 +188,11 @@ cd kriya-rt-v0.3.0-aarch64-apple-darwin/bin
 **Prerequisites:** macOS on Apple Silicon, Xcode Command Line Tools (`xcode-select --install`), and Rust 1.85+ (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`).
 
 ```bash
-git clone https://github.com/RISHI5991/kriya-rt.git
-cd kriya-rt
+git clone https://github.com/RISHI5991/vyom-rt.git
+cd vyom-rt
 
 # Build optimized release binary
-cargo build --release --target aarch64-apple-darwin -p kriya-server
+cargo build --release --target aarch64-apple-darwin -p vyom
 ```
 
 ---
@@ -202,7 +202,7 @@ cargo build --release --target aarch64-apple-darwin -p kriya-server
 ### 1. Interactive CLI Text Generation
 
 ```bash
-./target/aarch64-apple-darwin/release/kriya-server \
+./target/aarch64-apple-darwin/release/vyom \
   --model ~/.cache/huggingface/hub/models--mlx-community--Qwen2.5-3B-Instruct-4bit/snapshots/... \
   --prompt "Explain why Apple Silicon unified memory is fast in two sentences." \
   --max-tokens 64 \
@@ -214,7 +214,7 @@ cargo build --release --target aarch64-apple-darwin -p kriya-server
 Launch the high-performance local server:
 
 ```bash
-./target/aarch64-apple-darwin/release/kriya-server \
+./target/aarch64-apple-darwin/release/vyom \
   --model ~/.cache/huggingface/hub/models--mlx-community--Qwen2.5-3B-Instruct-4bit/snapshots/... \
   --host 127.0.0.1 \
   --port 8080
@@ -242,7 +242,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="kriya-local")
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="vyom-local")
 
 stream = client.chat.completions.create(
     model="qwen2.5-3b-instruct",
@@ -264,7 +264,7 @@ import OpenAI from "openai";
 
 const openai = new OpenAI({
   baseURL: "http://127.0.0.1:8080/v1",
-  apiKey: "kriya-local",
+  apiKey: "vyom-local",
 });
 
 async function main() {
@@ -305,20 +305,20 @@ main();
 Verify all numbers independently on your machine:
 
 ```bash
-# 1. Built-in KriyaRT hardware benchmark (no Python dependencies required)
-./target/aarch64-apple-darwin/release/kriya-server \
+# 1. Built-in Vyom hardware benchmark (no Python dependencies required)
+./target/aarch64-apple-darwin/release/vyom \
   --model models/qwen2.5-3b-instruct-mlx-q4 \
   --bench-only
 
 # 2. Run with 2x KV-cache compression (--kv-quant int8)
-./target/aarch64-apple-darwin/release/kriya-server \
+./target/aarch64-apple-darwin/release/vyom \
   --model models/qwen2.5-3b-instruct-mlx-q4 \
   --kv-quant int8 \
   --prompt "Explain unified memory on Apple Silicon in two sentences."
 
 # 3. Side-by-side comparison vs MLX-LM (requires `pip install mlx mlx-lm`)
 python3 scripts/bench_vs_mlx.py \
-  --kriya-model models/qwen2.5-3b-instruct-mlx-q4 \
+  --vyom-model models/qwen2.5-3b-instruct-mlx-q4 \
   --mlx-model mlx-community/Qwen2.5-3B-Instruct-4bit
 ```
 
@@ -330,7 +330,7 @@ We welcome contributors from around the globe!
 
 * Read our [Contributing Guide](CONTRIBUTING.md) to set up your local development environment.
 * Explore our [Roadmap](ROADMAP.md) to pick up milestone targets (MPSGraph prefill, AMX integration, new model kernels).
-* Join [Discussions](https://github.com/RISHI5991/kriya-rt/discussions) to propose RFCs, ask questions, or share benchmarks on your Mac hardware.
+* Join [Discussions](https://github.com/RISHI5991/vyom-rt/discussions) to propose RFCs, ask questions, or share benchmarks on your Mac hardware.
 * Adhere to our [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ---

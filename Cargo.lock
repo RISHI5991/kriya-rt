@@ -1012,92 +1012,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kriya-backend-metal"
-version = "0.3.0"
-dependencies = [
- "block",
- "bytemuck",
- "futures",
- "kriya-core",
- "kriya-kv",
- "kriya-scheduler",
- "kriya-speculate",
- "metal",
- "objc",
- "serde_json",
- "tempfile",
- "thiserror 1.0.69",
- "tokio",
-]
-
-[[package]]
-name = "kriya-core"
-version = "0.3.0"
-dependencies = [
- "bytemuck",
- "memmap2",
- "ring",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 1.0.69",
- "tokenizers",
-]
-
-[[package]]
-name = "kriya-kv"
-version = "0.3.0"
-dependencies = [
- "bytemuck",
- "kriya-core",
- "serde",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "kriya-scheduler"
-version = "0.3.0"
-dependencies = [
- "bytemuck",
- "kriya-core",
- "kriya-kv",
- "serde",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "kriya-server"
-version = "0.3.0"
-dependencies = [
- "axum",
- "bytemuck",
- "futures-util",
- "hf-hub",
- "kriya-backend-metal",
- "kriya-core",
- "kriya-kv",
- "kriya-scheduler",
- "kriya-speculate",
- "rand 0.8.8",
- "ring",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "tower",
- "tower-http",
-]
-
-[[package]]
-name = "kriya-speculate"
-version = "0.3.0"
-dependencies = [
- "kriya-core",
- "serde",
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2328,6 +2242,92 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vyom-core"
+version = "0.3.0"
+dependencies = [
+ "bytemuck",
+ "memmap2",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokenizers",
+]
+
+[[package]]
+name = "vyom-kv"
+version = "0.3.0"
+dependencies = [
+ "bytemuck",
+ "serde",
+ "thiserror 1.0.69",
+ "vyom-core",
+]
+
+[[package]]
+name = "vyom-metal"
+version = "0.3.0"
+dependencies = [
+ "block",
+ "bytemuck",
+ "futures",
+ "metal",
+ "objc",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "vyom-core",
+ "vyom-kv",
+ "vyom-scheduler",
+ "vyom-speculate",
+]
+
+[[package]]
+name = "vyom-scheduler"
+version = "0.3.0"
+dependencies = [
+ "bytemuck",
+ "serde",
+ "thiserror 1.0.69",
+ "vyom-core",
+ "vyom-kv",
+]
+
+[[package]]
+name = "vyom-server"
+version = "0.3.0"
+dependencies = [
+ "axum",
+ "bytemuck",
+ "futures-util",
+ "hf-hub",
+ "rand 0.8.8",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tower",
+ "tower-http",
+ "vyom-core",
+ "vyom-kv",
+ "vyom-metal",
+ "vyom-scheduler",
+ "vyom-speculate",
+]
+
+[[package]]
+name = "vyom-speculate"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "thiserror 1.0.69",
+ "vyom-core",
+]
 
 [[package]]
 name = "want"

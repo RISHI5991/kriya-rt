@@ -1,6 +1,6 @@
-# KriyaRT Engineering Roadmap
+# Vyom Engineering Roadmap
 
-This document outlines the architectural milestones and engineering priorities for **KriyaRT**. We welcome community contributions, architectural proposals (RFCs), and collaborative benchmarking across all phases!
+This document outlines the architectural milestones and engineering priorities for **Vyom**. We welcome community contributions, architectural proposals (RFCs), and collaborative benchmarking across all phases!
 
 ---
 
@@ -54,9 +54,9 @@ This document outlines the architectural milestones and engineering priorities f
 **Goal:** Provide first-class bindings for developers building on macOS and iOS.
 
 - [ ] **Swift Package & C-FFI:**
-  - Native Swift package (`KriyaKit`) allowing iOS and macOS SwiftUI applications to embed KriyaRT directly with 0 subprocess overhead.
+  - Native Swift package (`VyomKit`) allowing iOS and macOS SwiftUI applications to embed Vyom directly with 0 subprocess overhead.
 - [ ] **Zero-Overhead Python Bindings:**
-  - `pip install kriya-rt` via PyO3, providing a drop-in drop replacement for `mlx_lm.load` and `mlx_lm.generate`.
+  - `pip install vyom-rt` via PyO3, providing a drop-in drop replacement for `mlx_lm.load` and `mlx_lm.generate`.
 - [ ] **Speculative Draft Head Zoo:**
   - Pre-trained EAGLE / Medusa draft heads distributed directly on Hugging Face for instant 1.5x–2.0x speculative speedup out of the box.
 - [ ] **Hardware Metric Telemetry:**
@@ -67,6 +67,6 @@ This document outlines the architectural milestones and engineering priorities f
 ## How to Get Involved
 
 Want to tackle one of these roadmap items?
-1. Check the [Issues](https://github.com/RISHI5991/kriya-rt/issues) tab for items tagged `good first issue` or `help wanted`.
-2. Open an RFC in [Discussions](https://github.com/RISHI5991/kriya-rt/discussions) to propose your implementation approach.
+1. Check the [Issues](https://github.com/RISHI5991/vyom-rt/issues) tab for items tagged `good first issue` or `help wanted`.
+2. Open an RFC in [Discussions](https://github.com/RISHI5991/vyom-rt/discussions) to propose your implementation approach.
 3. Read our [Contributing Guide](CONTRIBUTING.md) to set up your environment!

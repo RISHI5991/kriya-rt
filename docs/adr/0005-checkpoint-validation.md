@@ -4,7 +4,7 @@
 Previous iterations of local inference engines silently fell back to unquantized weights, synthetic tensors, or permissive `.ok()` unwrap conversions when optional layers or tensors were missing. This created severe silent failures in production, such as output degradation or hidden NaN propagation.
 
 ## Decision
-KriyaRT enforces **descriptor-driven fail-closed checkpoint loading**:
+Vyom enforces **descriptor-driven fail-closed checkpoint loading**:
 - `ModelArchDescriptor` is the sole source of truth for all tensor requirements.
 - `from_checkpoint_dir_strict` automatically executes `validate_production_checkpoint` upon entry.
 - If any required layer normalization (such as Gemma's `post_feedforward_layernorm` or Qwen's Q/K norms) is specified in the descriptor, the corresponding tensor must exist with the exact shape and data type on disk, or the entire loader aborts with an actionable diagnostic.

@@ -1,5 +1,5 @@
 name: 🐛 Bug Report
-description: File a bug report to help us improve KriyaRT
+description: File a bug report to help us improve Vyom
 title: "[Bug]: "
 labels: ["bug", "triage"]
 body:
@@ -51,7 +51,7 @@ body:
     attributes:
       label: Reproduction Steps
       description: Provide the exact command line invocation used.
-      placeholder: "./target/release/kriya-server --model <path> --prompt 'Hello'"
+      placeholder: "./target/release/vyom --model <path> --prompt 'Hello'"
     validations:
       required: true
   - type: textarea
