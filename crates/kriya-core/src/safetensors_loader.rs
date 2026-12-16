@@ -331,10 +331,10 @@ impl ShardedCheckpointLoader {
     pub fn prefetch_layer(&self, layer_idx: usize) {
         let prefix = format!("model.layers.{layer_idx}.");
         for (name, shard_name) in &self.tensor_to_shard {
-            if name.starts_with(&prefix) {
-                if let Some(archive) = self.shards.get(shard_name) {
-                    let _ = archive.prefetch_tensor(name);
-                }
+            if name.starts_with(&prefix)
+                && let Some(archive) = self.shards.get(shard_name)
+            {
+                let _ = archive.prefetch_tensor(name);
             }
         }
     }
@@ -343,10 +343,10 @@ impl ShardedCheckpointLoader {
     pub fn release_layer(&self, layer_idx: usize) {
         let prefix = format!("model.layers.{layer_idx}.");
         for (name, shard_name) in &self.tensor_to_shard {
-            if name.starts_with(&prefix) {
-                if let Some(archive) = self.shards.get(shard_name) {
-                    let _ = archive.release_tensor(name);
-                }
+            if name.starts_with(&prefix)
+                && let Some(archive) = self.shards.get(shard_name)
+            {
+                let _ = archive.release_tensor(name);
             }
         }
     }

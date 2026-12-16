@@ -257,6 +257,7 @@ unsafe impl Sync for SendCommandBuffer {}
 /// Handle for an in-flight asynchronous Metal decode batch (Depth-2 overlap).
 pub struct PendingDecodeBatch {
     cmd_buf: SendCommandBuffer,
+    completion_rx: Option<tokio::sync::oneshot::Receiver<bool>>,
     vocab_size: usize,
     count: usize,
     samplings: Vec<SamplingConfig>,
@@ -1216,14 +1217,32 @@ impl ModelGpuWeights {
                             None,
                         )
                     };
-                (
-                    qp,
-                    kp,
-                    vp,
-                    qkv_proj,
-                    qkv_scales,
-                    QuantizedWeightFormat::Q4G64,
-                )
+                // Free separate q_proj/k_proj/v_proj Metal buffers once consolidated into qkv_proj+qkv_scales
+                // (unless GatedDeltaNetRecurrence still dispatches separate projections).
+                let is_deltanet = matches!(
+                    layer.seq_mixer,
+                    SequenceMixerDescriptor::GatedDeltaNetRecurrence { .. }
+                );
+                if qkv_scales.is_some() && !is_deltanet {
+                    let dummy = device.new_buffer(4, shared);
+                    (
+                        dummy.clone(),
+                        dummy.clone(),
+                        dummy,
+                        qkv_proj,
+                        qkv_scales,
+                        QuantizedWeightFormat::Q4G64,
+                    )
+                } else {
+                    (
+                        qp,
+                        kp,
+                        vp,
+                        qkv_proj,
+                        qkv_scales,
+                        QuantizedWeightFormat::Q4G64,
+                    )
+                }
             };
 
         let (g_proj, g_proj_scales, g_proj_format) = if desc.attn_output_gate.is_some() {
@@ -1982,10 +2001,17 @@ impl MetalExecutor {
             MetalError::DeviceInitFailed("No Apple Silicon Metal GPU found".into())
         })?;
         let command_queue = device.new_command_queue();
-        let hardware_profile = kriya_core::hardware::HardwareProfile::detect_from_chip_name(
+        let detected_mem_bytes = kriya_core::hardware::detect_host_unified_memory_bytes();
+        let mut hardware_profile = kriya_core::hardware::HardwareProfile::detect_from_chip_name(
             device.name(),
-            16 * 1024 * 1024 * 1024,
+            detected_mem_bytes,
         );
+        let metal_working_set = device.recommended_max_working_set_size();
+        if metal_working_set > 0 {
+            hardware_profile.max_working_set_bytes = hardware_profile
+                .max_working_set_bytes
+                .min(metal_working_set);
+        }
         let use_native_fp16 =
             hardware_profile.gpu_family == kriya_core::hardware::AppleGpuFamily::Apple7;
         let mut pipeline_cache = MetalPipelineCache::from_shader_dir(device.clone(), shader_dir)?;
@@ -2624,11 +2650,59 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Waits for a submitted Metal command buffer to complete asynchronously.
-    ///
-    /// Uses cooperative hybrid spin-polling and Tokio task yielding without spawning
-    /// OS pthreads on every wait, eliminating thread creation latency while
-    /// avoiding CPU starvation and thermal throttling.
+    /// Registers an OS Metal completion callback BEFORE committing `cmd_buf` when inside a
+    /// Tokio runtime, returning a oneshot receiver so host waiting consumes ~0% CPU.
+    fn commit_and_prepare_wait(
+        cmd_buf: &CommandBufferRef,
+    ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+            let tx_slot = std::sync::Mutex::new(Some(tx));
+            let handler = block::ConcreteBlock::new(move |cb: &CommandBufferRef| {
+                let ok = cb.status() != MTLCommandBufferStatus::Error;
+                if let Some(sender) = tx_slot.lock().ok().and_then(|mut g| g.take()) {
+                    let _ = sender.send(ok);
+                }
+            })
+            .copy();
+            cmd_buf.add_completed_handler(&handler);
+            cmd_buf.commit();
+            Some(rx)
+        } else {
+            cmd_buf.commit();
+            None
+        }
+    }
+
+    async fn wait_for_committed_gpu(
+        cmd_buf: &CommandBufferRef,
+        completion_rx: Option<tokio::sync::oneshot::Receiver<bool>>,
+    ) -> Result<(), MetalError> {
+        if let Some(rx) = completion_rx {
+            match rx.await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    return Err(MetalError::ExecutionError(
+                        "Metal command buffer failed".into(),
+                    ));
+                }
+                Err(_) => {
+                    // Fallback if handler dropped before signaling.
+                    cmd_buf.wait_until_completed();
+                }
+            }
+        } else {
+            cmd_buf.wait_until_completed();
+        }
+        if cmd_buf.status() == MTLCommandBufferStatus::Error {
+            return Err(MetalError::ExecutionError(
+                "Metal command buffer failed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Waits for an already-committed Metal command buffer to complete without busy-spinning.
     pub async fn wait_for_gpu(&self, cmd_buf: &CommandBufferRef) -> Result<(), MetalError> {
         let status = cmd_buf.status();
         if status == MTLCommandBufferStatus::Completed {
@@ -2640,8 +2714,6 @@ impl MetalExecutor {
             ));
         }
 
-        // Use Metal's kernel-level event wait when outside Tokio (e.g., sync benchmarks),
-        // or cooperative async yielding inside Tokio without spinning 1000x.
         if tokio::runtime::Handle::try_current().is_err() {
             cmd_buf.wait_until_completed();
         } else {
@@ -2651,7 +2723,7 @@ impl MetalExecutor {
                         "Metal command buffer failed".into(),
                     ));
                 }
-                tokio::task::yield_now().await;
+                tokio::time::sleep(std::time::Duration::from_micros(50)).await;
             }
         }
 
@@ -2913,7 +2985,6 @@ impl MetalExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn encode_linear_typed(
         pipeline_cache: &mut MetalPipelineCache,
         encoder: &ComputeCommandEncoderRef,
@@ -3160,7 +3231,6 @@ impl MetalExecutor {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn encode_linear_accumulate_typed(
         pipeline_cache: &mut MetalPipelineCache,
@@ -3887,8 +3957,8 @@ impl MetalExecutor {
             };
             if layers_in_chunk >= max_chunk && !is_last_layer {
                 enc.end_encoding();
-                cmd_buf.commit();
-                self.wait_for_gpu(cmd_buf).await?;
+                let gpu_wait = Self::commit_and_prepare_wait(cmd_buf);
+                Self::wait_for_committed_gpu(cmd_buf, gpu_wait).await?;
                 cmd_buf = self.command_queue.new_command_buffer();
                 enc = cmd_buf.new_compute_command_encoder();
                 layers_in_chunk = 0;
@@ -4457,8 +4527,8 @@ impl MetalExecutor {
         )?;
 
         enc.end_encoding();
-        cmd_buf.commit();
-        self.wait_for_gpu(cmd_buf).await?;
+        let gpu_wait = Self::commit_and_prepare_wait(cmd_buf);
+        Self::wait_for_committed_gpu(cmd_buf, gpu_wait).await?;
 
         // Read back hidden states per tree node (BF16 -> F32) after GPU execution.
         // These are the ACTUAL target model hidden states — needed for correct EAGLE acceptance.
@@ -4760,8 +4830,8 @@ impl MetalExecutor {
         }
 
         enc.end_encoding();
-        cmd_buf.commit();
-        self.wait_for_gpu(cmd_buf).await?;
+        let gpu_wait = Self::commit_and_prepare_wait(cmd_buf);
+        Self::wait_for_committed_gpu(cmd_buf, gpu_wait).await?;
 
         // 7. Read back results
         let next_feat = unsafe {
@@ -5354,12 +5424,29 @@ impl MetalExecutor {
                     h,
                     &layer.ffn_norm,
                 )?;
-            } else {
+            } else if num_tokens > 1
+                || matches!(
+                    layer.seq_mixer,
+                    SequenceMixerDescriptor::GatedDeltaNetRecurrence { .. }
+                )
+            {
                 Self::encode_fused_residual_add_rmsnorm(
                     &mut self.pipeline_cache,
                     enc,
                     &self.residual_buf,
                     &self.proj_out_buf,
+                    &lw.ffn_norm,
+                    &self.norm_out_buf,
+                    num_tokens,
+                    h,
+                    &layer.ffn_norm,
+                )?;
+            } else {
+                Self::encode_rmsnorm(
+                    &mut self.pipeline_cache,
+                    enc,
+                    &self.residual_buf,
+                    0,
                     &lw.ffn_norm,
                     &self.norm_out_buf,
                     num_tokens,
@@ -5616,7 +5703,12 @@ impl MetalExecutor {
                     num_tokens,
                     h,
                 )?;
-            } else {
+            } else if num_tokens > 1
+                || matches!(
+                    layer.channel_mixer,
+                    ChannelMixerDescriptor::SparseMoE { .. }
+                )
+            {
                 Self::encode_residual_add(
                     &mut self.pipeline_cache,
                     enc,
@@ -5638,8 +5730,8 @@ impl MetalExecutor {
             };
             if layers_in_chunk >= max_chunk && !is_last_layer {
                 enc.end_encoding();
-                cmd_buf.commit();
-                self.wait_for_gpu(cmd_buf).await?;
+                let gpu_wait = Self::commit_and_prepare_wait(cmd_buf);
+                Self::wait_for_committed_gpu(cmd_buf, gpu_wait).await?;
                 cmd_buf = self.command_queue.new_command_buffer();
                 enc = cmd_buf.new_compute_command_encoder();
                 layers_in_chunk = 0;
@@ -5717,8 +5809,8 @@ impl MetalExecutor {
         }
 
         enc.end_encoding();
-        cmd_buf.commit();
-        self.wait_for_gpu(cmd_buf).await?;
+        let gpu_wait = Self::commit_and_prepare_wait(cmd_buf);
+        Self::wait_for_committed_gpu(cmd_buf, gpu_wait).await?;
 
         let sampled_token = self.read_u32_from_buffer(&self.sampled_token_buf, 0);
         Ok(sampled_token)
@@ -5804,7 +5896,7 @@ impl MetalExecutor {
         &self,
         pending: PendingDecodeBatch,
     ) -> Result<Vec<u32>, MetalError> {
-        self.wait_for_gpu(&pending.cmd_buf.0).await?;
+        Self::wait_for_committed_gpu(&pending.cmd_buf.0, pending.completion_rx).await?;
 
         let ptr = self.sampled_token_buf.contents() as *const u32;
         let logits_ptr = self.logits_buf.contents() as *const u16;
@@ -6823,11 +6915,12 @@ impl MetalExecutor {
         }
 
         enc.end_encoding();
-        cmd_buf.commit();
+        let completion_rx = Self::commit_and_prepare_wait(cmd_buf);
 
         let count = if sample_all { num_tokens as usize } else { 1 };
         Ok(PendingDecodeBatch {
             cmd_buf: SendCommandBuffer(cmd_buf.to_owned()),
+            completion_rx,
             vocab_size: vocab_capped as usize,
             count,
             samplings: samplings.to_vec(),

@@ -2384,7 +2384,6 @@ kernel void apply_rope_inplace(
     const uint token_idx = tgp_id.y;
     const uint head_idx  = tgp_id.x;
     const uint D = params.head_dim;
-    const uint half_d = D / 2u;
     const uint half_rot = params.rotary_dim / 2u;
     const float pos = float(seq_positions[token_idx]);
 
@@ -2514,7 +2513,6 @@ kernel void fused_qknorm_rope_and_kv_append_int8(
 
     const float pos = float(seq_positions[token_idx]);
     const uint half_rot = (params.rotary_dim > 0u) ? (params.rotary_dim / 2u) : (D / 2u);
-    const uint half_d = D / 2u;
 
     device ushort* target_ptr = is_q_head
         ? (q_inout + (token_idx * params.num_q_heads + local_head) * D)

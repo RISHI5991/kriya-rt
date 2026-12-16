@@ -3,6 +3,41 @@
 //! Dynamically configures SIMD matrix paths, Split-K thresholds, ANE offload,
 //! and PowerInfer hot/cold expert budgets based on exact chip capabilities.
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn sysctlbyname(
+        name: *const std::os::raw::c_char,
+        oldp: *mut std::ffi::c_void,
+        oldlenp: *mut usize,
+        newp: *const std::ffi::c_void,
+        newlen: usize,
+    ) -> std::os::raw::c_int;
+}
+
+/// Queries actual macOS Unified Memory (`hw.memsize` via `sysctlbyname`) in bytes.
+/// Falls back to 16 GiB only if `sysctlbyname` fails or on non-macOS targets.
+pub fn detect_host_unified_memory_bytes() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        let mut mem_bytes: u64 = 0;
+        let mut size = std::mem::size_of::<u64>();
+        let key = b"hw.memsize\0";
+        let rc = unsafe {
+            sysctlbyname(
+                key.as_ptr() as *const std::os::raw::c_char,
+                (&mut mem_bytes as *mut u64).cast(),
+                &mut size,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if rc == 0 && size == std::mem::size_of::<u64>() && mem_bytes > 0 {
+            return mem_bytes;
+        }
+    }
+    16 * 1024 * 1024 * 1024
+}
+
 /// Apple GPU family classification spanning M1 through M5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AppleGpuFamily {
@@ -263,5 +298,14 @@ mod tests {
         assert_eq!(profile.gpu_family, AppleGpuFamily::Apple9);
         assert_eq!(profile.gpu_core_count, 40);
         assert!(profile.supports_native_bf16);
+    }
+
+    #[test]
+    fn test_detect_host_unified_memory_bytes_reasonable() {
+        let mem = super::detect_host_unified_memory_bytes();
+        assert!(
+            mem >= 4 * 1024 * 1024 * 1024,
+            "Expected >= 4 GB unified memory, got {mem}"
+        );
     }
 }

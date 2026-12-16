@@ -126,10 +126,10 @@ impl DoubleBufferedLayerStreamer {
 
     fn load_slot(&mut self, slot: usize, l_idx: usize) -> Result<(), MetalError> {
         // Evict previous layer from slot: release physical pages back to OS
-        if let Some(old_idx) = self.slot_layer_indices[slot] {
-            if old_idx != l_idx {
-                self.advise_layer(old_idx, POSIX_MADV_DONTNEED);
-            }
+        if let Some(old_idx) = self.slot_layer_indices[slot]
+            && old_idx != l_idx
+        {
+            self.advise_layer(old_idx, POSIX_MADV_DONTNEED);
         }
 
         // Advise OS to readahead incoming layer

@@ -48,14 +48,23 @@ jobs:
   test-workspace:
     name: Workspace Tests (Apple Silicon)
     runs-on: macos-latest
-    env:
-      KRIYA_REQUIRE_METAL: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Detect Metal GPU availability
+        id: metal
+        run: |
+          system_profiler SPDisplaysDataType || true
+          if swift -e 'import Metal; exit(MTLCreateSystemDefaultDevice() == nil ? 1 : 0)' 2>/dev/null; then
+            echo "KRIYA_REQUIRE_METAL=1" >> "$GITHUB_ENV"
+            echo "Metal GPU detected: enforcing KRIYA_REQUIRE_METAL=1"
+          else
+            echo "::warning::No Metal GPU exposed on this runner; non-Metal tests remain fail-closed."
+          fi
 
       - name: Run all workspace unit and integration tests
         run: cargo test --workspace --locked
@@ -73,12 +82,16 @@ jobs:
           targets: aarch64-apple-darwin
 
       - name: Verify release build and packaging
-        run: bash packaging/build_release_package.sh 0.1.0
+        id: pkg
+        run: |
+          PKG_VER="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
+          echo "version=${PKG_VER}" >> "$GITHUB_OUTPUT"
+          bash packaging/build_release_package.sh "${PKG_VER}"
 
       - name: Upload Release Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: kriya-rt-v0.1.0-aarch64-apple-darwin
+          name: kriya-rt-v${{ steps.pkg.outputs.version }}-aarch64-apple-darwin
           path: |
             dist/*.tar.gz
             dist/*.sha256

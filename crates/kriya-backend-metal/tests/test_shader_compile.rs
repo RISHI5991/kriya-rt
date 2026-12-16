@@ -4922,3 +4922,148 @@ fn test_spark_executor_new_compiles() {
         exec.err()
     );
 }
+
+#[test]
+fn test_pipeline_constants_hybrid_finds_gqa_layer() {
+    use kriya_core::descriptor::{
+        ActivationVariant, AttentionMaskVariant, ChannelMixerDescriptor, LayerDescriptor,
+        NormVariant, PositionalEncoding, SequenceMixerDescriptor,
+    };
+
+    let mut desc = miniature_dense_gqa_descriptor();
+    desc.layers = vec![
+        LayerDescriptor {
+            layer_idx: 0,
+            attn_norm: NormVariant::RmsNorm {
+                eps: 1e-6,
+                zero_centered_unit_offset: false,
+            },
+            post_attn_norm: None,
+            seq_mixer: SequenceMixerDescriptor::GatedDeltaNetRecurrence {
+                num_heads: 8,
+                head_key_dim: 64,
+                head_val_dim: 64,
+                short_conv_kernel_size: 4,
+            },
+            ffn_norm: NormVariant::RmsNorm {
+                eps: 1e-6,
+                zero_centered_unit_offset: false,
+            },
+            post_ffn_norm: None,
+            channel_mixer: ChannelMixerDescriptor::DenseMlp {
+                intermediate_size: 256,
+                activation: ActivationVariant::SwiGLU,
+                use_bias: false,
+            },
+        },
+        LayerDescriptor {
+            layer_idx: 1,
+            attn_norm: NormVariant::RmsNorm {
+                eps: 1e-6,
+                zero_centered_unit_offset: false,
+            },
+            post_attn_norm: None,
+            seq_mixer: SequenceMixerDescriptor::GroupedQueryAttention {
+                num_q_heads: 16,
+                num_kv_heads: 4,
+                head_dim: 128,
+                pos_encoding: PositionalEncoding::RoPE {
+                    theta: 10000.0,
+                    rotary_dim: 128,
+                    interleaved: false,
+                    scaling_factor: 1.0,
+                },
+                mask_variant: AttentionMaskVariant::Causal,
+                qk_norm: Some(NormVariant::RmsNorm {
+                    eps: 1e-6,
+                    zero_centered_unit_offset: false,
+                }),
+                qkv_bias: true,
+                attn_logit_softcap: None,
+                split_k_decode_threshold: 128,
+            },
+            ffn_norm: NormVariant::RmsNorm {
+                eps: 1e-6,
+                zero_centered_unit_offset: false,
+            },
+            post_ffn_norm: None,
+            channel_mixer: ChannelMixerDescriptor::DenseMlp {
+                intermediate_size: 256,
+                activation: ActivationVariant::GeGLU,
+                use_bias: false,
+            },
+        },
+    ];
+
+    let cfg = kriya_backend_metal::pipeline_cache::PipelineConstantsConfig::from_descriptor(&desc);
+    assert_eq!(cfg.head_dim, 128);
+    assert_eq!(cfg.gqa_ratio, 4);
+    assert!(cfg.apply_qk_norm);
+    assert!(cfg.has_qkv_bias);
+    assert_eq!(cfg.activation_variant, 0);
+}
+
+#[test]
+fn test_forward_prefill_batch_single_token_matches_decode_and_tokio_wait() {
+    let Some(_) = require_metal_device() else {
+        return;
+    };
+
+    let desc = miniature_dense_gqa_descriptor();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let mut exec_decode = kriya_backend_metal::encoder::MetalExecutor::new(
+            &desc,
+            workspace_kernels_dir(),
+            None,
+            16,
+            16,
+        )
+        .unwrap();
+        let mut exec_prefill1 = kriya_backend_metal::encoder::MetalExecutor::new(
+            &desc,
+            workspace_kernels_dir(),
+            None,
+            16,
+            16,
+        )
+        .unwrap();
+
+        let mut kv_decode = kriya_kv::bsr_paged::PagedKvCacheManager::new(16, 0, 16);
+        let mut kv_prefill1 = kriya_kv::bsr_paged::PagedKvCacheManager::new(16, 0, 16);
+        kv_decode.allocate_sequence(1, &[7]).unwrap();
+        kv_prefill1.allocate_sequence(1, &[7]).unwrap();
+
+        let decode_plan = kv_decode.build_schedule_plan(&[1], 16).unwrap();
+        let prefill_plan = kv_prefill1
+            .build_parallel_prefill_layout(1, 0, 1, 16)
+            .unwrap();
+
+        let samp = kriya_backend_metal::encoder::SamplingConfig {
+            vocab_size: desc.vocab_size,
+            greedy: 1,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 50,
+            rng_seed: 42,
+        };
+
+        let tok_decode = exec_decode
+            .forward_and_sample(&desc, &decode_plan, &[7], &[0], samp)
+            .await
+            .unwrap();
+        let tok_prefill1 = exec_prefill1
+            .forward_prefill_batch(&desc, &[7], &[0], &prefill_plan, samp)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            tok_prefill1, tok_decode,
+            "num_tokens=1 prefill must match decode output without double residual add"
+        );
+    });
+}

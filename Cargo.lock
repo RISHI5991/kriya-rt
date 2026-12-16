@@ -1015,6 +1015,7 @@ dependencies = [
 name = "kriya-backend-metal"
 version = "0.3.0"
 dependencies = [
+ "block",
  "bytemuck",
  "futures",
  "kriya-core",
