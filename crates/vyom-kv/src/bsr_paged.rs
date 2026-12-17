@@ -303,6 +303,9 @@ pub struct FlashInferSchedulePlan {
     pub bsr_layout: BsrKvLayout,
     pub cta_work_tiles: Vec<CtaWorkTile>,
     pub max_blocks_per_cta: u32,
+    /// `true` when `bsr_layout` uses the deduplicated single-sequence prefill layout
+    /// (`page_indptr[i + 1]` = total visible blocks from index 0 in `page_indices`).
+    pub layout_dedup: bool,
 }
 
 impl FlashInferSchedulePlan {
@@ -316,6 +319,7 @@ impl FlashInferSchedulePlan {
             },
             cta_work_tiles: Vec::new(),
             max_blocks_per_cta: 1,
+            layout_dedup: false,
         }
     }
 }
@@ -533,6 +537,7 @@ impl PagedKvCacheManager {
         plan.bsr_layout.last_page_len.clear();
         plan.cta_work_tiles.clear();
         plan.max_blocks_per_cta = max_blk_cta;
+        plan.layout_dedup = false;
         plan.bsr_layout.page_indptr.push(0);
 
         for (req_idx, &seq_id) in active_seq_ids.iter().enumerate() {
@@ -552,9 +557,10 @@ impl PagedKvCacheManager {
                 .push(seq.last_page_len(blk_sz) as i32);
 
             let num_blocks = seq.logical_blocks.len() as u32;
-            let is_split_k = u32::from(num_blocks > max_blk_cta);
-            for start_blk in (0..num_blocks).step_by(max_blk_cta as usize) {
-                let count = (num_blocks - start_blk).min(max_blk_cta);
+            let eff_blk_cta = max_blk_cta.max(num_blocks.div_ceil(16));
+            let is_split_k = u32::from(num_blocks > eff_blk_cta);
+            for start_blk in (0..num_blocks).step_by(eff_blk_cta as usize) {
+                let count = (num_blocks - start_blk).min(eff_blk_cta);
                 plan.cta_work_tiles.push(CtaWorkTile {
                     request_idx: req_idx as u32,
                     kv_block_start: start_blk,
@@ -600,13 +606,14 @@ impl PagedKvCacheManager {
         let num_blocks = prefix_tokens.div_ceil(blk_sz) as usize;
         let max_blk_cta = max_blocks_per_cta.max(1);
         let block_count = num_blocks as u32;
-        let is_split_k = u32::from(block_count > max_blk_cta);
+        let eff_blk_cta = max_blk_cta.max(block_count.div_ceil(16));
+        let is_split_k = u32::from(block_count > eff_blk_cta);
         let cta_work_tiles = (0..block_count)
-            .step_by(max_blk_cta as usize)
+            .step_by(eff_blk_cta as usize)
             .map(|start_blk| CtaWorkTile {
                 request_idx: 0,
                 kv_block_start: start_blk,
-                kv_block_count: (block_count - start_blk).min(max_blk_cta),
+                kv_block_count: (block_count - start_blk).min(eff_blk_cta),
                 is_split_k,
             })
             .collect();
@@ -625,6 +632,7 @@ impl PagedKvCacheManager {
             },
             cta_work_tiles,
             max_blocks_per_cta: max_blk_cta,
+            layout_dedup: false,
         })
     }
 
@@ -698,6 +706,7 @@ impl PagedKvCacheManager {
             },
             cta_work_tiles,
             max_blocks_per_cta,
+            layout_dedup: false,
         })
     }
 
@@ -763,6 +772,7 @@ impl PagedKvCacheManager {
             },
             cta_work_tiles,
             max_blocks_per_cta,
+            layout_dedup: true,
         })
     }
 }

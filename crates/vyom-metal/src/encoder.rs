@@ -181,7 +181,7 @@ pub struct BsrGqaParams {
     pub sm_scale: f32,
     pub logit_softcap: f32,
     pub sliding_window: u32,
-    pub _pad0: u32,
+    pub layout_dedup: u32,
     pub _pad1: u32,
     pub _pad2: u32,
 }
@@ -2031,6 +2031,7 @@ impl MetalExecutor {
             "q4_aligned_batched_simdgroup_gemm_m64_n64",
             "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m16",
             "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64",
+            "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m64_n32",
             "q4_aligned_batched_simdgroup_qkv_gemm_m32_n64",
             "q4_aligned_batched_simdgroup_qkv_gemm_m64_n64",
             "q4_g64_batched_simdgroup_qkv_gemm_m16",
@@ -2041,6 +2042,8 @@ impl MetalExecutor {
             "q8_aligned_decode_skinny_gemm",
             "q8_aligned_batched_simdgroup_gemm_m32_n64",
             "q8_aligned_batched_simdgroup_gemm_m64_n64",
+            "q8_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64",
+            "q8_aligned_batched_simdgroup_gate_up_swiglu_gemm_m64_n32",
             "q8_aligned_batched_simdgroup_qkv_gemm_m32_n64",
             "q8_aligned_batched_simdgroup_qkv_gemm_m64_n64",
             "fused_qknorm_rope_and_kv_append",
@@ -2296,10 +2299,10 @@ impl MetalExecutor {
             weights,
             input_tokens_buf: alloc(max_batch_toks * 4),
             seq_positions_buf: alloc(max_batch_toks * 4),
-            indptr_buf: alloc(2048 * 4),
+            indptr_buf: alloc((max_batch_toks + 1).max(2048) * 4),
             indices_buf: alloc(65536 * 4),
-            last_len_buf: alloc(2048 * 4),
-            cta_tiles_buf: alloc(4096 * std::mem::size_of::<CtaWorkTile>()),
+            last_len_buf: alloc(max_batch_toks.max(2048) * 4),
+            cta_tiles_buf: alloc(max_batch_toks.max(4096) * std::mem::size_of::<CtaWorkTile>()),
             tree_mask_buf: alloc(64 * 64),
             residual_buf: alloc(max_batch_toks * h * 2),
             norm_out_buf: alloc(max_batch_toks * h * 2),
@@ -3634,9 +3637,7 @@ impl MetalExecutor {
             let grid = MTLSize::new(persistent_tgs, 1, 1);
             encoder.dispatch_thread_groups(grid, MTLSize::new(128, 1, 1));
         } else if m > 1
-            && m <= 32
-            && gate_format == QuantizedWeightFormat::Q4G64
-            && up_format == QuantizedWeightFormat::Q4G64
+            && gate_format == up_format
             && let (Some(gs), Some(us)) = (gate_scales, up_scales)
         {
             let params = GateUpSwigluGemmParams {
@@ -3649,16 +3650,40 @@ impl MetalExecutor {
                 _pad1: 0,
                 _pad2: 0,
             };
-            let (kernel_name, grid) = if m <= 16 {
-                (
+            let (kernel_name, grid, threads) = match (gate_format, m) {
+                (QuantizedWeightFormat::Q4G64, 2..=16) => (
                     "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m16",
                     MTLSize::new(intermediate_size.div_ceil(32) as u64, 1, 1),
-                )
-            } else {
-                (
+                    MTLSize::new(128, 1, 1),
+                ),
+                (QuantizedWeightFormat::Q4G64, 17..=32) => (
                     "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64",
                     MTLSize::new(intermediate_size.div_ceil(64) as u64, 1, 1),
-                )
+                    MTLSize::new(128, 1, 1),
+                ),
+                (QuantizedWeightFormat::Q4G64, _) => (
+                    "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m64_n32",
+                    MTLSize::new(
+                        intermediate_size.div_ceil(32) as u64,
+                        m.div_ceil(64) as u64,
+                        1,
+                    ),
+                    MTLSize::new(128, 1, 1),
+                ),
+                (QuantizedWeightFormat::Q8G64, 2..=32) => (
+                    "q8_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64",
+                    MTLSize::new(intermediate_size.div_ceil(64) as u64, 1, 1),
+                    MTLSize::new(128, 1, 1),
+                ),
+                (QuantizedWeightFormat::Q8G64, _) => (
+                    "q8_aligned_batched_simdgroup_gate_up_swiglu_gemm_m64_n32",
+                    MTLSize::new(
+                        intermediate_size.div_ceil(32) as u64,
+                        m.div_ceil(64) as u64,
+                        1,
+                    ),
+                    MTLSize::new(128, 1, 1),
+                ),
             };
             let pso = pipeline_cache.get_or_compile(kernel_name)?;
             encoder.set_compute_pipeline_state(&pso);
@@ -3673,7 +3698,7 @@ impl MetalExecutor {
                 std::mem::size_of::<GateUpSwigluGemmParams>() as u64,
                 &params as *const _ as *const _,
             );
-            encoder.dispatch_thread_groups(grid, MTLSize::new(128, 1, 1));
+            encoder.dispatch_thread_groups(grid, threads);
             return Ok(());
         } else if gate_scales.is_some() || up_scales.is_some() {
             Self::encode_linear_typed(
@@ -5244,11 +5269,17 @@ impl MetalExecutor {
                         sm_scale: 1.0 / (head_dim as f32).sqrt(),
                         logit_softcap: attn_logit_softcap.unwrap_or(0.0),
                         sliding_window,
-                        _pad0: 0,
+                        layout_dedup: u32::from(prefix_plan.layout_dedup),
                         _pad1: 0,
                         _pad2: 0,
                     };
                     if self.kv_quant_int8 {
+                        let gqa_ratio = (num_q_heads / num_kv_heads).max(1) as u64;
+                        let b_q: u32 = if head_dim == 64 || head_dim == 128 {
+                            8
+                        } else {
+                            4
+                        };
                         let gqa_pso = self
                             .pipeline_cache
                             .get_or_compile("bsr_paged_gqa_prefill_stage1_int8")?;
@@ -5276,8 +5307,8 @@ impl MetalExecutor {
                             &gqa_params as *const _ as *const _,
                         );
                         enc.dispatch_thread_groups(
-                            MTLSize::new(num_tokens as u64, num_q_heads as u64, 1),
-                            MTLSize::new(32, 1, 1),
+                            MTLSize::new(num_tokens.div_ceil(b_q) as u64, num_kv_heads as u64, 1),
+                            MTLSize::new(32 * gqa_ratio, 1, 1),
                         );
                     } else {
                         let gqa_ratio = (num_q_heads / num_kv_heads).max(1) as u64;
@@ -6117,6 +6148,38 @@ impl MetalExecutor {
                     self.cta_tiles_buf.contents() as *mut CtaWorkTile,
                     schedule_plan.cta_work_tiles.len(),
                 );
+                let batch_sz = input_tokens.len();
+                let mut splits_per_req = vec![0u32; batch_sz];
+                let mut tile_split_idxs = Vec::with_capacity(schedule_plan.cta_work_tiles.len());
+                for tile in &schedule_plan.cta_work_tiles {
+                    let r = tile.request_idx as usize;
+                    if r < batch_sz {
+                        tile_split_idxs.push(splits_per_req[r]);
+                        splits_per_req[r] += 1;
+                    } else {
+                        tile_split_idxs.push(0);
+                    }
+                }
+                let copy_tiles = tile_split_idxs
+                    .len()
+                    .min(self.tile_split_idx_buf.length() as usize / std::mem::size_of::<u32>());
+                if copy_tiles > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        tile_split_idxs.as_ptr(),
+                        self.tile_split_idx_buf.contents() as *mut u32,
+                        copy_tiles,
+                    );
+                }
+                let copy_splits = splits_per_req
+                    .len()
+                    .min(self.split_k_splits_buf.length() as usize / std::mem::size_of::<u32>());
+                if copy_splits > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        splits_per_req.as_ptr(),
+                        self.split_k_splits_buf.contents() as *mut u32,
+                        copy_splits,
+                    );
+                }
             }
         }
 
@@ -6264,11 +6327,13 @@ impl MetalExecutor {
                         sm_scale: 1.0 / (head_dim as f32).sqrt(),
                         logit_softcap: attn_logit_softcap.unwrap_or(0.0),
                         sliding_window,
-                        _pad0: 0,
+                        layout_dedup: 0,
                         _pad1: 0,
                         _pad2: 0,
                     };
+                    let num_tiles = schedule_plan.cta_work_tiles.len().max(1) as u64;
                     if self.kv_quant_int8 {
+                        let gqa_ratio = (num_q_heads / num_kv_heads).max(1) as u64;
                         let gqa_pso = self
                             .pipeline_cache
                             .get_or_compile("bsr_paged_gqa_decode_stage1_int8")?;
@@ -6299,6 +6364,10 @@ impl MetalExecutor {
                             std::mem::size_of::<BsrGqaParams>() as u64,
                             &gqa_params as *const _ as *const _,
                         );
+                        enc.dispatch_thread_groups(
+                            MTLSize::new(num_tiles, num_kv_heads as u64, 1),
+                            MTLSize::new(32 * gqa_ratio, 1, 1),
+                        );
                     } else {
                         let gqa_pso = self
                             .pipeline_cache
@@ -6320,12 +6389,11 @@ impl MetalExecutor {
                             std::mem::size_of::<BsrGqaParams>() as u64,
                             &gqa_params as *const _ as *const _,
                         );
+                        enc.dispatch_thread_groups(
+                            MTLSize::new(num_tiles, num_q_heads as u64, 1),
+                            MTLSize::new(32, 1, 1),
+                        );
                     }
-                    let num_tiles = schedule_plan.cta_work_tiles.len().max(1) as u64;
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(num_tiles, num_q_heads as u64, 1),
-                        MTLSize::new(32, 1, 1),
-                    );
 
                     // If any CTA tile used Split-K, run bsr_paged_gqa_split_k_reduce into final attn_out_buf
                     if schedule_plan
@@ -6333,14 +6401,6 @@ impl MetalExecutor {
                         .iter()
                         .any(|t| t.is_split_k != 0)
                     {
-                        let splits_per_req = [num_tiles as u32; 16];
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                splits_per_req.as_ptr(),
-                                self.split_k_splits_buf.contents() as *mut u32,
-                                splits_per_req.len(),
-                            );
-                        }
                         let reduce_pso = self
                             .pipeline_cache
                             .get_or_compile("bsr_paged_gqa_split_k_reduce")?;
@@ -6355,7 +6415,7 @@ impl MetalExecutor {
                             &gqa_params as *const _ as *const _,
                         );
                         enc.dispatch_thread_groups(
-                            MTLSize::new(num_q_heads as u64, 1, 1),
+                            MTLSize::new(num_q_heads as u64, num_tokens as u64, 1),
                             MTLSize::new(32, 1, 1),
                         );
                     }
