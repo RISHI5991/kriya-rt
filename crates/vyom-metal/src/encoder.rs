@@ -2031,6 +2031,7 @@ impl MetalExecutor {
             "q4_aligned_batched_simdgroup_gemm_m64_n64",
             "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m16",
             "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64",
+            "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m64_n32",
             "q4_aligned_batched_simdgroup_qkv_gemm_m32_n64",
             "q4_aligned_batched_simdgroup_qkv_gemm_m64_n64",
             "q4_g64_batched_simdgroup_qkv_gemm_m16",
@@ -2041,6 +2042,8 @@ impl MetalExecutor {
             "q8_aligned_decode_skinny_gemm",
             "q8_aligned_batched_simdgroup_gemm_m32_n64",
             "q8_aligned_batched_simdgroup_gemm_m64_n64",
+            "q8_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64",
+            "q8_aligned_batched_simdgroup_gate_up_swiglu_gemm_m64_n32",
             "q8_aligned_batched_simdgroup_qkv_gemm_m32_n64",
             "q8_aligned_batched_simdgroup_qkv_gemm_m64_n64",
             "fused_qknorm_rope_and_kv_append",
@@ -3634,9 +3637,7 @@ impl MetalExecutor {
             let grid = MTLSize::new(persistent_tgs, 1, 1);
             encoder.dispatch_thread_groups(grid, MTLSize::new(128, 1, 1));
         } else if m > 1
-            && m <= 32
-            && gate_format == QuantizedWeightFormat::Q4G64
-            && up_format == QuantizedWeightFormat::Q4G64
+            && gate_format == up_format
             && let (Some(gs), Some(us)) = (gate_scales, up_scales)
         {
             let params = GateUpSwigluGemmParams {
@@ -3649,16 +3650,40 @@ impl MetalExecutor {
                 _pad1: 0,
                 _pad2: 0,
             };
-            let (kernel_name, grid) = if m <= 16 {
-                (
+            let (kernel_name, grid, threads) = match (gate_format, m) {
+                (QuantizedWeightFormat::Q4G64, 2..=16) => (
                     "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m16",
                     MTLSize::new(intermediate_size.div_ceil(32) as u64, 1, 1),
-                )
-            } else {
-                (
+                    MTLSize::new(128, 1, 1),
+                ),
+                (QuantizedWeightFormat::Q4G64, 17..=32) => (
                     "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64",
                     MTLSize::new(intermediate_size.div_ceil(64) as u64, 1, 1),
-                )
+                    MTLSize::new(128, 1, 1),
+                ),
+                (QuantizedWeightFormat::Q4G64, _) => (
+                    "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m64_n32",
+                    MTLSize::new(
+                        intermediate_size.div_ceil(32) as u64,
+                        m.div_ceil(64) as u64,
+                        1,
+                    ),
+                    MTLSize::new(128, 1, 1),
+                ),
+                (QuantizedWeightFormat::Q8G64, 2..=32) => (
+                    "q8_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64",
+                    MTLSize::new(intermediate_size.div_ceil(64) as u64, 1, 1),
+                    MTLSize::new(128, 1, 1),
+                ),
+                (QuantizedWeightFormat::Q8G64, _) => (
+                    "q8_aligned_batched_simdgroup_gate_up_swiglu_gemm_m64_n32",
+                    MTLSize::new(
+                        intermediate_size.div_ceil(32) as u64,
+                        m.div_ceil(64) as u64,
+                        1,
+                    ),
+                    MTLSize::new(128, 1, 1),
+                ),
             };
             let pso = pipeline_cache.get_or_compile(kernel_name)?;
             encoder.set_compute_pipeline_state(&pso);
@@ -3673,7 +3698,7 @@ impl MetalExecutor {
                 std::mem::size_of::<GateUpSwigluGemmParams>() as u64,
                 &params as *const _ as *const _,
             );
-            encoder.dispatch_thread_groups(grid, MTLSize::new(128, 1, 1));
+            encoder.dispatch_thread_groups(grid, threads);
             return Ok(());
         } else if gate_scales.is_some() || up_scales.is_some() {
             Self::encode_linear_typed(

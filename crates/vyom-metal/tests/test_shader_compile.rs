@@ -6157,3 +6157,546 @@ fn test_dedup_multichunk_600tok_prefill_bf16_int8_and_mma4warp_parity() {
         assert!(cos > 0.9999, "{kernel_name} chunk2 dedup cosine={cos}");
     }
 }
+
+#[test]
+fn test_step3c_fused_gate_up_and_upgraded_gemms_parity() {
+    let Some(device) = require_metal_device() else {
+        return;
+    };
+    let queue = device.new_command_queue();
+    let shared = MTLResourceOptions::StorageModeShared;
+    let mut pipelines = vyom_metal::encoder::MetalPipelineCache::from_shader_dir(
+        device.clone(),
+        workspace_kernels_dir(),
+    )
+    .unwrap();
+
+    let assert_parity = |label: &str, cpu: &[f32], gpu_bf16: &[u16]| {
+        assert_eq!(cpu.len(), gpu_bf16.len(), "{label}: length mismatch");
+        let gpu: Vec<f32> = gpu_bf16
+            .iter()
+            .map(|&b| vyom_core::quantizer::bf16_bits_to_f32(b))
+            .collect();
+        let cos = cosine_similarity_f32(cpu, &gpu);
+        let max_err = cpu
+            .iter()
+            .zip(gpu.iter())
+            .map(|(a, b)| {
+                assert!(b.is_finite(), "{label}: non-finite gpu output {b}");
+                (a - b).abs()
+            })
+            .fold(0.0f32, f32::max);
+        assert!(
+            cos > 0.9999 && max_err < 5e-2,
+            "{label}: cos={cos:.6}, max_abs_err={max_err:.6}"
+        );
+    };
+
+    let make_q4 = |n: usize, k: usize, seed: usize| -> (Vec<u8>, Vec<u16>, Vec<f32>) {
+        let k_blocks = k / 64;
+        let mut blocks = Vec::with_capacity(n * k_blocks);
+        let mut deq = Vec::with_capacity(n * k);
+        for r in 0..n {
+            for blk in 0..k_blocks {
+                let raw_s = 0.004 * (1 + ((r * 3 + blk + seed) % 4)) as f32;
+                let sb = vyom_core::quantizer::f32_to_bf16_bits(raw_s);
+                let bb = vyom_core::quantizer::f32_to_bf16_bits(-7.5 * raw_s);
+                let s = vyom_core::quantizer::bf16_bits_to_f32(sb);
+                let b = vyom_core::quantizer::bf16_bits_to_f32(bb);
+                let mut qs = [0u8; 32];
+                for (pair_idx, q_byte) in qs.iter_mut().enumerate() {
+                    let c0 = pair_idx * 2;
+                    let c1 = pair_idx * 2 + 1;
+                    let q0 = ((r * 5 + blk * 3 + c0 * 7 + seed) % 16) as u8;
+                    let q1 = ((r * 11 + blk * 5 + c1 * 3 + seed) % 16) as u8;
+                    *q_byte = q0 | (q1 << 4);
+                    deq.push(f32::from(q0) * s + b);
+                    deq.push(f32::from(q1) * s + b);
+                }
+                blocks.push(vyom_core::tensor::BlockQ4Group64 {
+                    scale_bf16: sb,
+                    bias_bf16: bb,
+                    qs,
+                });
+            }
+        }
+        let (split_qs, split_sb) = vyom_core::tensor::BlockQ4Group64::split_slice(&blocks);
+        (
+            bytemuck::cast_slice(&split_qs).to_vec(),
+            bytemuck::cast_slice(&split_sb).to_vec(),
+            deq,
+        )
+    };
+
+    let make_q8 = |n: usize, k: usize, seed: usize, s_mul: f32| -> (Vec<u8>, Vec<u8>, Vec<f32>) {
+        let k_blocks = k / 64;
+        let mut q8_bytes = Vec::with_capacity(n * k);
+        let mut sb_vec = Vec::with_capacity(n * k_blocks);
+        let mut deq = Vec::with_capacity(n * k);
+        for r in 0..n {
+            for blk in 0..k_blocks {
+                let raw_s = s_mul * (1 + ((r * 3 + blk + seed) % 4)) as f32;
+                let sb = vyom_core::quantizer::f32_to_bf16_bits(raw_s);
+                let bb = vyom_core::quantizer::f32_to_bf16_bits(-127.5 * raw_s);
+                let s = vyom_core::quantizer::bf16_bits_to_f32(sb);
+                let b = vyom_core::quantizer::bf16_bits_to_f32(bb);
+                sb_vec.push(vyom_core::tensor::BlockQ4ScaleBias {
+                    scale_bf16: sb,
+                    bias_bf16: bb,
+                });
+                for c in 0..64usize {
+                    let q = ((r * 17 + blk * 31 + c * 7 + seed * 13) % 256) as u8;
+                    q8_bytes.push(q);
+                    deq.push(f32::from(q) * s + b);
+                }
+            }
+        }
+        (q8_bytes, bytemuck::cast_slice(&sb_vec).to_vec(), deq)
+    };
+
+    let make_x = |m: usize, k: usize| -> (Vec<u16>, Vec<f32>) {
+        let mut x_bf16 = Vec::with_capacity(m * k);
+        let mut x_f32 = Vec::with_capacity(m * k);
+        for mi in 0..m {
+            for c in 0..k {
+                let raw = (((mi * 7 + c * 5) % 23) as f32 - 11.0) * 0.025;
+                let bits = vyom_core::quantizer::f32_to_bf16_bits(raw);
+                x_bf16.push(bits);
+                x_f32.push(vyom_core::quantizer::bf16_bits_to_f32(bits));
+            }
+        }
+        (x_bf16, x_f32)
+    };
+
+    // 1. Upgraded Q4 & Q8 standard GEMMs across multi-strip m64_n64 (M=130, N=196) & m32_n64 (M=25, N=196)
+    // Exercises BOTH coalesced uint2 interior stores (cols 0..192) and scalar tail (cols 192..196),
+    // plus swizzle_tgp_m64_n64 with partial N-strip remainder.
+    for &(m, tgp_m, threads, is_q8) in &[
+        (130usize, 64usize, 256u64, false),
+        (25usize, 32usize, 128u64, false),
+        (130usize, 64usize, 256u64, true),
+        (25usize, 32usize, 128u64, true),
+    ] {
+        let n = 196usize;
+        let k = 128usize;
+        let kernel_name = match (is_q8, tgp_m) {
+            (false, 64) => "q4_aligned_batched_simdgroup_gemm_m64_n64",
+            (false, _) => "q4_aligned_batched_simdgroup_gemm_m32_n64",
+            (true, 64) => "q8_aligned_batched_simdgroup_gemm_m64_n64",
+            (true, _) => "q8_aligned_batched_simdgroup_gemm_m32_n64",
+        };
+        let (x_bf16, x_f32) = make_x(m, k);
+        let (w_bytes, sb_bytes, deq) = if is_q8 {
+            make_q8(n, k, 3, 0.0005)
+        } else {
+            let (q, s, d) = make_q4(n, k, 3);
+            (q, bytemuck::cast_slice(&s).to_vec(), d)
+        };
+        let w_buf =
+            device.new_buffer_with_data(w_bytes.as_ptr() as *const _, w_bytes.len() as u64, shared);
+        let s_buf = device.new_buffer_with_data(
+            sb_bytes.as_ptr() as *const _,
+            sb_bytes.len() as u64,
+            shared,
+        );
+        let x_buf = device.new_buffer_with_data(
+            x_bf16.as_ptr() as *const _,
+            (x_bf16.len() * 2) as u64,
+            shared,
+        );
+        let y_buf = device.new_buffer((m * n * 2) as u64, shared);
+        let params = vyom_metal::encoder::GemmParams {
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+            num_k_blocks: (k / 64) as u32,
+        };
+        let pso = pipelines.get_or_compile(kernel_name).unwrap();
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(&w_buf), 0);
+        enc.set_buffer(1, Some(&s_buf), 0);
+        enc.set_buffer(2, Some(&x_buf), 0);
+        enc.set_buffer(3, Some(&y_buf), 0);
+        enc.set_bytes(
+            4,
+            std::mem::size_of_val(&params) as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(tgp_m) as u64, 1),
+            MTLSize::new(threads, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let mut cpu = vec![0.0f32; m * n];
+        for mi in 0..m {
+            for col in 0..n {
+                let mut acc = 0.0f32;
+                for c in 0..k {
+                    acc += deq[col * k + c] * x_f32[mi * k + c];
+                }
+                cpu[mi * n + col] = acc;
+            }
+        }
+        let gpu_out = unsafe { std::slice::from_raw_parts(y_buf.contents() as *const u16, m * n) };
+        assert_parity(kernel_name, &cpu, gpu_out);
+    }
+
+    // 2. Upgraded Q4 & Q8 QKV GEMMs (q=128, k=64, v=64 -> interior uint2 path for Q, K, and V, plus seam test)
+    for &(m, tgp_m, threads, is_q8, q_dim, kv_dim, has_bias) in &[
+        (129usize, 64usize, 256u64, false, 128usize, 64usize, true),
+        (23usize, 32usize, 128u64, false, 128usize, 64usize, false),
+        (129usize, 64usize, 256u64, true, 128usize, 64usize, true),
+        (23usize, 32usize, 128u64, true, 64usize, 96usize, true),
+    ] {
+        let total_n = q_dim + kv_dim + kv_dim;
+        let k = 128usize;
+        let kernel_name = match (is_q8, tgp_m) {
+            (false, 64) => "q4_aligned_batched_simdgroup_qkv_gemm_m64_n64",
+            (false, _) => "q4_aligned_batched_simdgroup_qkv_gemm_m32_n64",
+            (true, 64) => "q8_aligned_batched_simdgroup_qkv_gemm_m64_n64",
+            (true, _) => "q8_aligned_batched_simdgroup_qkv_gemm_m32_n64",
+        };
+        let (x_bf16, x_f32) = make_x(m, k);
+        let (w_bytes, sb_bytes, deq) = if is_q8 {
+            make_q8(total_n, k, 9, 0.0005)
+        } else {
+            let (q, s, d) = make_q4(total_n, k, 9);
+            (q, bytemuck::cast_slice(&s).to_vec(), d)
+        };
+        let bias_bf16: Vec<u16> = (0..total_n)
+            .map(|i| vyom_core::quantizer::f32_to_bf16_bits(((i % 7) as f32 - 3.0) * 0.05))
+            .collect();
+        let w_buf =
+            device.new_buffer_with_data(w_bytes.as_ptr() as *const _, w_bytes.len() as u64, shared);
+        let s_buf = device.new_buffer_with_data(
+            sb_bytes.as_ptr() as *const _,
+            sb_bytes.len() as u64,
+            shared,
+        );
+        let x_buf = device.new_buffer_with_data(
+            x_bf16.as_ptr() as *const _,
+            (x_bf16.len() * 2) as u64,
+            shared,
+        );
+        let bias_buf = device.new_buffer_with_data(
+            bias_bf16.as_ptr() as *const _,
+            (bias_bf16.len() * 2) as u64,
+            shared,
+        );
+        let q_buf = device.new_buffer((m * q_dim * 2) as u64, shared);
+        let k_buf = device.new_buffer((m * kv_dim * 2) as u64, shared);
+        let v_buf = device.new_buffer((m * kv_dim * 2) as u64, shared);
+        let params = vyom_metal::encoder::QkvGemmParams {
+            m: m as u32,
+            k: k as u32,
+            num_k_blocks: (k / 64) as u32,
+            q_dim: q_dim as u32,
+            k_dim: kv_dim as u32,
+            v_dim: kv_dim as u32,
+            has_bias: u32::from(has_bias),
+            _pad: 0,
+        };
+        let pso = pipelines.get_or_compile(kernel_name).unwrap();
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(&w_buf), 0);
+        enc.set_buffer(1, Some(&s_buf), 0);
+        enc.set_buffer(2, Some(&x_buf), 0);
+        enc.set_buffer(3, Some(&q_buf), 0);
+        enc.set_buffer(4, Some(&k_buf), 0);
+        enc.set_buffer(5, Some(&v_buf), 0);
+        enc.set_buffer(6, Some(&bias_buf), 0);
+        enc.set_bytes(
+            7,
+            std::mem::size_of_val(&params) as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(total_n.div_ceil(64) as u64, m.div_ceil(tgp_m) as u64, 1),
+            MTLSize::new(threads, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let mut cpu_q = vec![0.0f32; m * q_dim];
+        let mut cpu_k = vec![0.0f32; m * kv_dim];
+        let mut cpu_v = vec![0.0f32; m * kv_dim];
+        for mi in 0..m {
+            for col in 0..total_n {
+                let mut acc = if has_bias {
+                    vyom_core::quantizer::bf16_bits_to_f32(bias_bf16[col])
+                } else {
+                    0.0
+                };
+                for c in 0..k {
+                    acc += deq[col * k + c] * x_f32[mi * k + c];
+                }
+                if col < q_dim {
+                    cpu_q[mi * q_dim + col] = acc;
+                } else if col < q_dim + kv_dim {
+                    cpu_k[mi * kv_dim + (col - q_dim)] = acc;
+                } else {
+                    cpu_v[mi * kv_dim + (col - q_dim - kv_dim)] = acc;
+                }
+            }
+        }
+        let gpu_q =
+            unsafe { std::slice::from_raw_parts(q_buf.contents() as *const u16, m * q_dim) };
+        let gpu_k =
+            unsafe { std::slice::from_raw_parts(k_buf.contents() as *const u16, m * kv_dim) };
+        let gpu_v =
+            unsafe { std::slice::from_raw_parts(v_buf.contents() as *const u16, m * kv_dim) };
+        assert_parity(&format!("{kernel_name}:Q"), &cpu_q, gpu_q);
+        assert_parity(&format!("{kernel_name}:K"), &cpu_k, gpu_k);
+        assert_parity(&format!("{kernel_name}:V"), &cpu_v, gpu_v);
+    }
+
+    // 3. Fused Gate+Up+Activation kernels (Q4 & Q8, m64_n32 & m32_n64, SwiGLU=0 & GeGLU=1, interior & edge N)
+    for &(kernel_name, m, inter, tgp_m, tgp_n, threads, is_q8, act_var) in &[
+        (
+            "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m64_n32",
+            130usize,
+            256usize,
+            64usize,
+            32usize,
+            128u64,
+            false,
+            0u32,
+        ),
+        (
+            "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m64_n32",
+            70usize,
+            131usize,
+            64usize,
+            32usize,
+            128u64,
+            false,
+            1u32,
+        ),
+        (
+            "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m64_n32",
+            70usize,
+            132usize,
+            64usize,
+            32usize,
+            128u64,
+            false,
+            0u32,
+        ),
+        (
+            "q8_aligned_batched_simdgroup_gate_up_swiglu_gemm_m64_n32",
+            130usize,
+            256usize,
+            64usize,
+            32usize,
+            128u64,
+            true,
+            0u32,
+        ),
+        (
+            "q8_aligned_batched_simdgroup_gate_up_swiglu_gemm_m64_n32",
+            70usize,
+            131usize,
+            64usize,
+            32usize,
+            128u64,
+            true,
+            1u32,
+        ),
+        (
+            "q8_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64",
+            27usize,
+            192usize,
+            32usize,
+            64usize,
+            128u64,
+            true,
+            0u32,
+        ),
+        (
+            "q8_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64",
+            27usize,
+            131usize,
+            32usize,
+            64usize,
+            128u64,
+            true,
+            1u32,
+        ),
+        (
+            "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64",
+            27usize,
+            192usize,
+            32usize,
+            64usize,
+            128u64,
+            false,
+            1u32,
+        ),
+    ] {
+        let k = 128usize;
+        let (x_bf16, x_f32) = make_x(m, k);
+        let (gw, gs, g_deq) = if is_q8 {
+            make_q8(inter, k, 11, 0.0005)
+        } else {
+            let (q, s, d) = make_q4(inter, k, 11);
+            (q, bytemuck::cast_slice(&s).to_vec(), d)
+        };
+        let (uw, us, u_deq) = if is_q8 {
+            make_q8(inter, k, 19, 0.0005)
+        } else {
+            let (q, s, d) = make_q4(inter, k, 19);
+            (q, bytemuck::cast_slice(&s).to_vec(), d)
+        };
+
+        let gw_buf = device.new_buffer_with_data(gw.as_ptr() as *const _, gw.len() as u64, shared);
+        let gs_buf = device.new_buffer_with_data(gs.as_ptr() as *const _, gs.len() as u64, shared);
+        let uw_buf = device.new_buffer_with_data(uw.as_ptr() as *const _, uw.len() as u64, shared);
+        let us_buf = device.new_buffer_with_data(us.as_ptr() as *const _, us.len() as u64, shared);
+        let x_buf = device.new_buffer_with_data(
+            x_bf16.as_ptr() as *const _,
+            (x_bf16.len() * 2) as u64,
+            shared,
+        );
+        let out_buf = device.new_buffer((m * inter * 2) as u64, shared);
+        let params = vyom_metal::encoder::GateUpSwigluGemmParams {
+            m: m as u32,
+            k: k as u32,
+            num_k_blocks: (k / 64) as u32,
+            intermediate_size: inter as u32,
+            activation_variant: act_var,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let pso = pipelines.get_or_compile(kernel_name).unwrap();
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(&gw_buf), 0);
+        enc.set_buffer(1, Some(&gs_buf), 0);
+        enc.set_buffer(2, Some(&uw_buf), 0);
+        enc.set_buffer(3, Some(&us_buf), 0);
+        enc.set_buffer(4, Some(&x_buf), 0);
+        enc.set_buffer(5, Some(&out_buf), 0);
+        enc.set_bytes(
+            6,
+            std::mem::size_of_val(&params) as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(inter.div_ceil(tgp_n) as u64, m.div_ceil(tgp_m) as u64, 1),
+            MTLSize::new(threads, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let mut cpu = vec![0.0f32; m * inter];
+        for mi in 0..m {
+            for col in 0..inter {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                for c in 0..k {
+                    let xv = x_f32[mi * k + c];
+                    g += g_deq[col * k + c] * xv;
+                    u += u_deq[col * k + c] * xv;
+                }
+                let act_g = match act_var {
+                    0 => g / (1.0 + (-g).exp()),
+                    1 => {
+                        let cubic = 0.044715f32.mul_add(g * g * g, g);
+                        0.5 * g * (1.0 + (0.797_884_6_f32 * cubic).clamp(-15.0, 15.0).tanh())
+                    }
+                    _ => g.max(0.0),
+                };
+                cpu[mi * inter + col] = act_g * u;
+            }
+        }
+        let gpu_out =
+            unsafe { std::slice::from_raw_parts(out_buf.contents() as *const u16, m * inter) };
+        assert_parity(
+            &format!("{kernel_name}(act={act_var},m={m},inter={inter})"),
+            &cpu,
+            gpu_out,
+        );
+    }
+
+    // 4. GeGLU large-|g| overflow-clamp regression check (ensures |cubic * sqrt(2/pi)| > 44 never NaNs)
+    {
+        let m = 65usize;
+        let inter = 64usize;
+        let k = 64usize;
+        let x_bf16 = vec![vyom_core::quantizer::f32_to_bf16_bits(0.5); m * k];
+        let mut gw = vec![0u8; inter * 32];
+        let mut gs = Vec::with_capacity(inter * 2);
+        let uw = vec![0x88u8; inter * 32];
+        let mut us = Vec::with_capacity(inter * 2);
+        for _ in 0..inter {
+            gs.push(vyom_core::quantizer::f32_to_bf16_bits(0.05));
+            gs.push(vyom_core::quantizer::f32_to_bf16_bits(0.0));
+            us.push(vyom_core::quantizer::f32_to_bf16_bits(0.0002));
+            us.push(vyom_core::quantizer::f32_to_bf16_bits(0.0));
+        }
+        gw.fill(0xFFu8); // q=15 -> g = 64 * 0.5 * 0.75 = 24.0 -> cubic*0.798 = 514 >> 44!
+        let gw_buf = device.new_buffer_with_data(gw.as_ptr() as *const _, gw.len() as u64, shared);
+        let gs_buf =
+            device.new_buffer_with_data(gs.as_ptr() as *const _, (gs.len() * 2) as u64, shared);
+        let uw_buf = device.new_buffer_with_data(uw.as_ptr() as *const _, uw.len() as u64, shared);
+        let us_buf =
+            device.new_buffer_with_data(us.as_ptr() as *const _, (us.len() * 2) as u64, shared);
+        let x_buf = device.new_buffer_with_data(
+            x_bf16.as_ptr() as *const _,
+            (x_bf16.len() * 2) as u64,
+            shared,
+        );
+        let out_buf = device.new_buffer((m * inter * 2) as u64, shared);
+        let params = vyom_metal::encoder::GateUpSwigluGemmParams {
+            m: m as u32,
+            k: k as u32,
+            num_k_blocks: 1,
+            intermediate_size: inter as u32,
+            activation_variant: 1,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let pso = pipelines
+            .get_or_compile("q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m64_n32")
+            .unwrap();
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(&gw_buf), 0);
+        enc.set_buffer(1, Some(&gs_buf), 0);
+        enc.set_buffer(2, Some(&uw_buf), 0);
+        enc.set_buffer(3, Some(&us_buf), 0);
+        enc.set_buffer(4, Some(&x_buf), 0);
+        enc.set_buffer(5, Some(&out_buf), 0);
+        enc.set_bytes(
+            6,
+            std::mem::size_of_val(&params) as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(inter.div_ceil(32) as u64, m.div_ceil(64) as u64, 1),
+            MTLSize::new(128, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+        let expected_g = 64.0 * 0.5 * (15.0 * vyom_core::quantizer::bf16_bits_to_f32(gs[0]));
+        let expected_u = 64.0 * 0.5 * (8.0 * vyom_core::quantizer::bf16_bits_to_f32(us[0]));
+        let cpu = vec![expected_g * expected_u; m * inter];
+        let gpu_out =
+            unsafe { std::slice::from_raw_parts(out_buf.contents() as *const u16, m * inter) };
+        assert_parity("geglu_clamp_regression", &cpu, gpu_out);
+    }
+}
