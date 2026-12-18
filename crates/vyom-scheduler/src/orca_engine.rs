@@ -186,6 +186,7 @@ pub struct OrcaMachineScheduler {
     pending_queue: VecDeque<u64>,
     running_requests: Vec<u64>,
     requests: HashMap<u64, InferenceRequest>,
+    newly_committed_prefix_blocks: Vec<(u64, Vec<u32>, u32)>,
 }
 
 impl OrcaMachineScheduler {
@@ -209,7 +210,26 @@ impl OrcaMachineScheduler {
             pending_queue: VecDeque::new(),
             running_requests: Vec::new(),
             requests: HashMap::new(),
+            newly_committed_prefix_blocks: Vec::new(),
         }
+    }
+
+    /// Peeks the prompt token slice of the next pending request that has not yet been
+    /// allocated KV blocks (excluding chunked-prefill continuations).
+    pub fn peek_next_pending_prompt(&self) -> Option<&[u32]> {
+        let &cand_id = self.pending_queue.front()?;
+        if self.kv_manager.contains_sequence(cand_id) {
+            return None;
+        }
+        self.requests
+            .get(&cand_id)
+            .map(|r| r.prompt_tokens.as_slice())
+    }
+
+    /// Drains newly committed `(prefix_hash, block_tokens, phys_blk)` entries from prefill commits
+    /// for asynchronous or synchronous persistence to the SSD prefix cache.
+    pub fn take_newly_committed_prefix_blocks(&mut self) -> Vec<(u64, Vec<u32>, u32)> {
+        std::mem::take(&mut self.newly_committed_prefix_blocks)
     }
 
     /// Submits a new client request into the pending queue (can arrive at any time between iterations).
@@ -412,8 +432,12 @@ impl OrcaMachineScheduler {
                 let commit_len = req.prefill_tokens_processed;
                 let remaining = req.remaining_prefill_tokens();
                 // Insert only GPU-computed full blocks into the Radix prefix tree.
-                self.kv_manager
-                    .commit_computed_prefix(req_id, &req.prompt_tokens, commit_len)?;
+                let newly = self.kv_manager.commit_computed_prefix_returning_new(
+                    req_id,
+                    &req.prompt_tokens,
+                    commit_len,
+                )?;
+                self.newly_committed_prefix_blocks.extend(newly);
 
                 // If more prefill chunks remain, preempt back to front of pending_queue
                 // so ongoing decode requests never wait on the rest of a huge prompt!

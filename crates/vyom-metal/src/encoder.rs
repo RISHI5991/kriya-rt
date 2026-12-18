@@ -1941,6 +1941,7 @@ pub struct MetalExecutor {
     pub kv_cache_v_scales_buf: Buffer,
     pub layer_kv_scales_stride_bytes: u64,
     pub kv_num_layers: usize,
+    pub num_kv_blocks: u32,
     pub raw_layer_kv_elems: usize,
     pub partial_attn_out_buf: Buffer,
     pub partial_attn_lse_buf: Buffer,
@@ -2021,6 +2022,28 @@ impl MetalExecutor {
             block_size_tokens,
             false,
             false,
+            false,
+        )
+    }
+
+    /// Creates a synthetic/test executor directly in BF16 or INT8 KV precision without reallocating.
+    pub fn new_with_kv_quant<P: AsRef<Path>>(
+        descriptor: &ModelArchDescriptor,
+        shader_dir: P,
+        checkpoint_dir: Option<&Path>,
+        num_kv_blocks: u32,
+        block_size_tokens: u32,
+        kv_quant_int8: bool,
+    ) -> Result<Self, MetalError> {
+        Self::new_internal(
+            descriptor,
+            shader_dir,
+            checkpoint_dir,
+            num_kv_blocks,
+            block_size_tokens,
+            false,
+            false,
+            kv_quant_int8,
         )
     }
 
@@ -2042,6 +2065,29 @@ impl MetalExecutor {
             block_size_tokens,
             true,
             false,
+            false,
+        )
+    }
+
+    /// Creates a production executor directly in BF16 or INT8 KV precision without transient
+    /// BF16 KV allocation before switching to INT8.
+    pub fn new_production_with_kv_quant<P: AsRef<Path>>(
+        descriptor: &ModelArchDescriptor,
+        shader_dir: P,
+        checkpoint_dir: &Path,
+        num_kv_blocks: u32,
+        block_size_tokens: u32,
+        kv_quant_int8: bool,
+    ) -> Result<Self, MetalError> {
+        Self::new_internal(
+            descriptor,
+            shader_dir,
+            Some(checkpoint_dir),
+            num_kv_blocks,
+            block_size_tokens,
+            true,
+            false,
+            kv_quant_int8,
         )
     }
 
@@ -2063,9 +2109,210 @@ impl MetalExecutor {
             block_size_tokens,
             true,
             true,
+            false,
         )
     }
 
+    /// Queries Metal's `recommendedMaxWorkingSetSize` on the system default GPU.
+    pub fn recommended_working_set_bytes() -> u64 {
+        Device::system_default()
+            .map(|d| d.recommended_max_working_set_size())
+            .unwrap_or(0)
+    }
+
+    fn executor_dim_bounds(
+        descriptor: &ModelArchDescriptor,
+    ) -> (usize, usize, usize, usize, usize, usize) {
+        let h = descriptor.hidden_size as usize;
+        let (max_q_dim, max_inter_dim, max_k_experts, max_kv_heads, max_head_dim) =
+            descriptor.layers.iter().fold(
+                (h, h, 1usize, 1usize, 0usize),
+                |(q_dim, inter_dim, active_experts, kv_heads, head_dim), layer| {
+                    let layer_q_dim = match layer.seq_mixer {
+                        SequenceMixerDescriptor::GroupedQueryAttention {
+                            num_q_heads,
+                            head_dim: hd,
+                            num_kv_heads,
+                            ..
+                        } => (
+                            (num_q_heads as usize) * (hd as usize),
+                            (hd as usize),
+                            (num_kv_heads as usize),
+                        ),
+                        SequenceMixerDescriptor::GatedDeltaNetRecurrence {
+                            num_heads,
+                            head_key_dim,
+                            head_val_dim,
+                            ..
+                        } => (
+                            (num_heads as usize)
+                                * ((head_key_dim as usize) * 2 + (head_val_dim as usize)),
+                            head_key_dim as usize,
+                            num_heads as usize,
+                        ),
+                    };
+                    let (layer_inter_dim, layer_active_experts) = match layer.channel_mixer {
+                        ChannelMixerDescriptor::DenseMlp {
+                            intermediate_size, ..
+                        } => (intermediate_size as usize, 1),
+                        ChannelMixerDescriptor::SparseMoE {
+                            expert_intermediate_size,
+                            shared_expert_intermediate_size,
+                            num_active_experts,
+                            ..
+                        } => (
+                            (expert_intermediate_size as usize)
+                                .max(shared_expert_intermediate_size.unwrap_or(0) as usize),
+                            num_active_experts as usize,
+                        ),
+                    };
+                    (
+                        q_dim.max(layer_q_dim.0),
+                        inter_dim.max(layer_inter_dim),
+                        active_experts.max(layer_active_experts),
+                        kv_heads.max(layer_q_dim.2),
+                        head_dim.max(layer_q_dim.1),
+                    )
+                },
+            );
+        (
+            h,
+            max_q_dim,
+            max_inter_dim,
+            max_k_experts,
+            max_kv_heads,
+            max_head_dim,
+        )
+    }
+
+    fn collect_rope_specs(descriptor: &ModelArchDescriptor) -> Vec<(f32, u32)> {
+        let mut rope_specs: Vec<(f32, u32)> = Vec::new();
+        for l in &descriptor.layers {
+            if let SequenceMixerDescriptor::GroupedQueryAttention {
+                pos_encoding:
+                    PositionalEncoding::RoPE {
+                        theta, rotary_dim, ..
+                    },
+                head_dim,
+                ..
+            } = &l.seq_mixer
+            {
+                let r_dim = if *rotary_dim > 0 {
+                    *rotary_dim
+                } else {
+                    *head_dim
+                };
+                if !rope_specs
+                    .iter()
+                    .any(|(t, d)| (t - *theta).abs() < 1e-2 && *d == r_dim)
+                {
+                    rope_specs.push((*theta, r_dim));
+                }
+            }
+        }
+        if rope_specs.is_empty() {
+            rope_specs.push((10_000.0, 64));
+        }
+        rope_specs
+    }
+
+    /// Estimates the exact pre-allocated activation, BSR, MoE, RoPE, tree-KV, and logits scratch
+    /// memory consumed by [`MetalExecutor`] so [`vyom_core::hardware::MemoryBudgetPlan`] budgets
+    /// KV capacity before allocating GPU buffers.
+    pub fn estimate_scratch_bytes(descriptor: &ModelArchDescriptor, max_context_hint: u32) -> u64 {
+        let max_batch_toks = (descriptor.phase_policy.prefill_chunk_size as usize).max(1);
+        let (h, max_q_dim, max_inter_dim, max_k_experts, max_kv_heads, max_head_dim) =
+            Self::executor_dim_bounds(descriptor);
+        let vocab_capped = descriptor.vocab_size as usize;
+        let num_layers = descriptor.layers.len().max(1);
+        let max_kv_dim = (max_kv_heads * max_head_dim.max(64)).max(1);
+        let max_q_heads = (max_q_dim / max_head_dim.max(1)).max(1);
+        let decode_and_logits_max_toks = max_batch_toks.min(64);
+        let deltanet_state_bytes = if descriptor.layers.iter().any(|l| {
+            matches!(
+                l.seq_mixer,
+                SequenceMixerDescriptor::GatedDeltaNetRecurrence { .. }
+            )
+        }) {
+            num_layers * 32 * 128 * 128 * std::mem::size_of::<f32>()
+        } else {
+            256
+        };
+        let rope_max_seq_len = max_context_hint
+            .max(4096)
+            .min(descriptor.max_position_embeddings.max(1));
+        let rope_bytes: usize = Self::collect_rope_specs(descriptor)
+            .into_iter()
+            .take(2)
+            .map(|(_, r_dim)| {
+                let half_rot = (r_dim / 2).max(1) as usize;
+                (rope_max_seq_len as usize) * half_rot * 2 * std::mem::size_of::<f32>()
+            })
+            .sum();
+
+        let sizes = [
+            max_batch_toks * 4,
+            max_batch_toks * 4,
+            (max_batch_toks + 1).max(2048) * 4,
+            65536 * 4,
+            max_batch_toks.max(2048) * 4,
+            max_batch_toks.max(4096) * std::mem::size_of::<CtaWorkTile>(),
+            64 * 64,
+            max_batch_toks * h * 2,
+            max_batch_toks * h * 2,
+            max_batch_toks * max_q_dim * 2,
+            max_batch_toks * max_kv_dim * 2,
+            max_batch_toks * max_kv_dim * 2,
+            max_batch_toks * max_q_dim * 2,
+            max_batch_toks * max_inter_dim * 2,
+            max_batch_toks * max_k_experts * max_inter_dim * 2,
+            max_batch_toks * max_k_experts * max_inter_dim * 2,
+            max_batch_toks * max_k_experts * max_inter_dim * 2,
+            max_batch_toks * 256 * 4,
+            max_batch_toks * max_k_experts * 4,
+            max_batch_toks * max_k_experts * 4,
+            256 * 4,
+            257 * 4,
+            max_batch_toks * max_k_experts * 4,
+            max_batch_toks * max_k_experts * 4,
+            max_batch_toks * max_k_experts * h * 2,
+            max_batch_toks * h * 2,
+            max_batch_toks.clamp(16, 32) * max_q_heads * 16 * max_head_dim.max(128) * 4,
+            max_batch_toks.clamp(16, 32) * max_q_heads * 16 * 4,
+            max_batch_toks.max(64) * 4,
+            deltanet_state_bytes,
+            decode_and_logits_max_toks * vocab_capped * 2,
+            16 * vocab_capped * 2,
+            (max_batch_toks * 4).max(64),
+            num_layers * 16 * max_kv_dim * 2,
+            num_layers * 16 * max_kv_dim * 2,
+            max_batch_toks * max_q_heads * 2,
+            (vocab_capped * 2).max(1024),
+            rope_bytes,
+        ];
+        sizes.into_iter().map(|b| b.max(256) as u64).sum()
+    }
+
+    fn precompile_int8_kv_kernels(
+        pipeline_cache: &mut MetalPipelineCache,
+    ) -> Result<(), MetalError> {
+        for k in [
+            "fused_qknorm_rope_and_kv_append_int8",
+            "bsr_paged_gqa_decode_stage1_int8",
+            "bsr_paged_gqa_prefill_stage1_int8",
+            "bsr_paged_gqa_verify_small_m_int8",
+            "bsr_paged_gqa_verify_small_m_stage1_int8_d64",
+            "bsr_paged_gqa_verify_small_m_stage1_int8_d128",
+            "bsr_paged_gqa_verify_small_m_stage1_int8_d256",
+            "bsr_paged_gqa_verify_small_m_reduce",
+            "scatter_accepted_kv_int8",
+        ] {
+            let _ = pipeline_cache.get_or_compile(k)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn new_internal<P: AsRef<Path>>(
         descriptor: &ModelArchDescriptor,
         shader_dir: P,
@@ -2074,6 +2321,7 @@ impl MetalExecutor {
         block_size_tokens: u32,
         production_mode: bool,
         streaming_mode: bool,
+        kv_quant_int8: bool,
     ) -> Result<Self, MetalError> {
         let device = Device::system_default().ok_or_else(|| {
             MetalError::DeviceInitFailed("No Apple Silicon Metal GPU found".into())
@@ -2239,58 +2487,8 @@ impl MetalExecutor {
         // model before the first request; that is especially harmful on an 8 GB
         // unified-memory machine.
         let max_batch_toks = (descriptor.phase_policy.prefill_chunk_size as usize).max(1);
-        let h = descriptor.hidden_size as usize;
-        let (max_q_dim, max_inter_dim, max_k_experts, max_kv_heads, max_head_dim) =
-            descriptor.layers.iter().fold(
-                (h, h, 1usize, 1usize, 0usize),
-                |(q_dim, inter_dim, active_experts, kv_heads, head_dim), layer| {
-                    let layer_q_dim = match layer.seq_mixer {
-                        SequenceMixerDescriptor::GroupedQueryAttention {
-                            num_q_heads,
-                            head_dim: hd,
-                            num_kv_heads,
-                            ..
-                        } => (
-                            (num_q_heads as usize) * (hd as usize),
-                            (hd as usize),
-                            (num_kv_heads as usize),
-                        ),
-                        SequenceMixerDescriptor::GatedDeltaNetRecurrence {
-                            num_heads,
-                            head_key_dim,
-                            head_val_dim,
-                            ..
-                        } => (
-                            (num_heads as usize)
-                                * ((head_key_dim as usize) * 2 + (head_val_dim as usize)),
-                            head_key_dim as usize,
-                            num_heads as usize,
-                        ),
-                    };
-                    let (layer_inter_dim, layer_active_experts) = match layer.channel_mixer {
-                        ChannelMixerDescriptor::DenseMlp {
-                            intermediate_size, ..
-                        } => (intermediate_size as usize, 1),
-                        ChannelMixerDescriptor::SparseMoE {
-                            expert_intermediate_size,
-                            shared_expert_intermediate_size,
-                            num_active_experts,
-                            ..
-                        } => (
-                            (expert_intermediate_size as usize)
-                                .max(shared_expert_intermediate_size.unwrap_or(0) as usize),
-                            num_active_experts as usize,
-                        ),
-                    };
-                    (
-                        q_dim.max(layer_q_dim.0),
-                        inter_dim.max(layer_inter_dim),
-                        active_experts.max(layer_active_experts),
-                        kv_heads.max(layer_q_dim.2),
-                        head_dim.max(layer_q_dim.1),
-                    )
-                },
-            );
+        let (h, max_q_dim, max_inter_dim, max_k_experts, max_kv_heads, max_head_dim) =
+            Self::executor_dim_bounds(descriptor);
         let vocab_capped = descriptor.vocab_size as usize;
         let num_layers = descriptor.layers.len().max(1);
 
@@ -2302,12 +2500,19 @@ impl MetalExecutor {
         let max_q_heads = (max_q_dim / max_head_dim.max(1)).max(1);
         let raw_layer_kv_elems =
             (num_kv_blocks as usize) * (block_size_tokens as usize) * max_kv_dim;
-        let raw_layer_kv_bytes = raw_layer_kv_elems * 2;
+        let elem_bytes = if kv_quant_int8 { 1usize } else { 2usize };
+        let raw_layer_kv_bytes = raw_layer_kv_elems * elem_bytes;
         let layer_kv_stride_bytes = (raw_layer_kv_bytes.div_ceil(256) * 256) as u64;
         let total_kv_bytes = (layer_kv_stride_bytes as usize) * num_layers;
         let raw_layer_scales_bytes =
             (num_kv_blocks as usize) * (block_size_tokens as usize) * max_kv_heads * 2;
         let layer_kv_scales_stride_bytes = (raw_layer_scales_bytes.div_ceil(256) * 256) as u64;
+        let initial_scales_bytes = if kv_quant_int8 {
+            Self::precompile_int8_kv_kernels(&mut pipeline_cache)?;
+            (layer_kv_scales_stride_bytes as usize) * num_layers
+        } else {
+            256
+        };
         let deltanet_state_bytes = if descriptor.layers.iter().any(|l| {
             matches!(
                 l.seq_mixer,
@@ -2338,33 +2543,7 @@ impl MetalExecutor {
             shared,
         );
 
-        let mut rope_specs: Vec<(f32, u32)> = Vec::new();
-        for l in &descriptor.layers {
-            if let SequenceMixerDescriptor::GroupedQueryAttention {
-                pos_encoding:
-                    PositionalEncoding::RoPE {
-                        theta, rotary_dim, ..
-                    },
-                head_dim,
-                ..
-            } = &l.seq_mixer
-            {
-                let r_dim = if *rotary_dim > 0 {
-                    *rotary_dim
-                } else {
-                    *head_dim
-                };
-                if !rope_specs
-                    .iter()
-                    .any(|(t, d)| (t - *theta).abs() < 1e-2 && *d == r_dim)
-                {
-                    rope_specs.push((*theta, r_dim));
-                }
-            }
-        }
-        if rope_specs.is_empty() {
-            rope_specs.push((10_000.0, 64));
-        }
+        let rope_specs = Self::collect_rope_specs(descriptor);
 
         // Bound precomputed RoPE tables to KV capacity (at least 4096 tokens, at most model limit).
         // Prevents >1 GB waste on models with 1M `max_position_embeddings` (e.g., Spark-X2.6).
@@ -2436,11 +2615,12 @@ impl MetalExecutor {
             kv_cache_k_buf: alloc(total_kv_bytes),
             kv_cache_v_buf: alloc(total_kv_bytes),
             layer_kv_stride_bytes,
-            kv_quant_int8: false,
-            kv_cache_k_scales_buf: alloc(256),
-            kv_cache_v_scales_buf: alloc(256),
+            kv_quant_int8,
+            kv_cache_k_scales_buf: alloc(initial_scales_bytes),
+            kv_cache_v_scales_buf: alloc(initial_scales_bytes),
             layer_kv_scales_stride_bytes,
             kv_num_layers: num_layers,
+            num_kv_blocks,
             raw_layer_kv_elems,
             partial_attn_out_buf: alloc(
                 max_batch_toks.clamp(16, 32) * max_q_heads * 16 * max_head_dim.max(128) * 4,
@@ -2643,24 +2823,183 @@ impl MetalExecutor {
                 (self.layer_kv_scales_stride_bytes * (self.kv_num_layers as u64)).max(256);
             self.kv_cache_k_scales_buf = self.device.new_buffer(total_scales_bytes, shared);
             self.kv_cache_v_scales_buf = self.device.new_buffer(total_scales_bytes, shared);
-            for k in [
-                "fused_qknorm_rope_and_kv_append_int8",
-                "bsr_paged_gqa_decode_stage1_int8",
-                "bsr_paged_gqa_prefill_stage1_int8",
-                "bsr_paged_gqa_verify_small_m_int8",
-                "bsr_paged_gqa_verify_small_m_stage1_int8_d64",
-                "bsr_paged_gqa_verify_small_m_stage1_int8_d128",
-                "bsr_paged_gqa_verify_small_m_stage1_int8_d256",
-                "bsr_paged_gqa_verify_small_m_reduce",
-                "scatter_accepted_kv_int8",
-            ] {
-                let _ = self.pipeline_cache.get_or_compile(k)?;
-            }
+            Self::precompile_int8_kv_kernels(&mut self.pipeline_cache)?;
         } else {
             self.kv_cache_k_scales_buf = self.device.new_buffer(256, shared);
             self.kv_cache_v_scales_buf = self.device.new_buffer(256, shared);
         }
         self.kv_quant_int8 = enabled;
+        Ok(())
+    }
+
+    /// Returns the exact packed byte size of one physical KV block across all GQA layers
+    /// (K + V, plus `half` K/V scales when `self.kv_quant_int8` is active).
+    pub fn kv_block_payload_bytes(&self, desc: &ModelArchDescriptor) -> usize {
+        vyom_core::hardware::kv_bytes_per_block(desc, self.block_size_tokens, self.kv_quant_int8)
+            as usize
+    }
+
+    fn kv_block_layer_spans(
+        &self,
+        desc: &ModelArchDescriptor,
+        phys_blk: u32,
+    ) -> Result<Vec<(usize, usize, usize, usize)>, MetalError> {
+        if desc.layers.len() > self.kv_num_layers {
+            return Err(MetalError::InvalidExecutionInput(format!(
+                "descriptor has {} layers but executor only allocated {}",
+                desc.layers.len(),
+                self.kv_num_layers
+            )));
+        }
+        if phys_blk >= self.num_kv_blocks {
+            return Err(MetalError::InvalidExecutionInput(format!(
+                "physical KV block {phys_blk} out of bounds (num_kv_blocks={})",
+                self.num_kv_blocks
+            )));
+        }
+
+        let blk_sz = self.block_size_tokens as usize;
+        let elem_bytes = if self.kv_quant_int8 { 1usize } else { 2usize };
+        let k_len = self.kv_cache_k_buf.length() as usize;
+        let v_len = self.kv_cache_v_buf.length() as usize;
+        let ks_len = self.kv_cache_k_scales_buf.length() as usize;
+        let vs_len = self.kv_cache_v_scales_buf.length() as usize;
+
+        let mut spans = Vec::new();
+        for (l_idx, layer) in desc.layers.iter().enumerate() {
+            if let SequenceMixerDescriptor::GroupedQueryAttention {
+                num_kv_heads,
+                head_dim,
+                ..
+            } = layer.seq_mixer
+            {
+                let kv_dim = (num_kv_heads as usize) * (head_dim as usize);
+                let block_kv_bytes = blk_sz * kv_dim * elem_bytes;
+                let kv_offset = (self.layer_kv_byte_offset(l_idx) as usize)
+                    .saturating_add((phys_blk as usize) * block_kv_bytes);
+                if kv_offset + block_kv_bytes > k_len || kv_offset + block_kv_bytes > v_len {
+                    return Err(MetalError::InvalidExecutionInput(format!(
+                        "layer {l_idx} KV block {phys_blk} offset {kv_offset}..{} exceeds buffer length (K={k_len}, V={v_len})",
+                        kv_offset + block_kv_bytes
+                    )));
+                }
+
+                let (scales_offset, block_scales_bytes) = if self.kv_quant_int8 {
+                    let sb = blk_sz * (num_kv_heads as usize) * 2;
+                    let so = (self.layer_kv_scales_byte_offset(l_idx) as usize)
+                        .saturating_add((phys_blk as usize) * sb);
+                    if so + sb > ks_len || so + sb > vs_len {
+                        return Err(MetalError::InvalidExecutionInput(format!(
+                            "layer {l_idx} KV scales block {phys_blk} offset {so}..{} exceeds buffer length (Ks={ks_len}, Vs={vs_len})",
+                            so + sb
+                        )));
+                    }
+                    (so, sb)
+                } else {
+                    (0, 0)
+                };
+                spans.push((kv_offset, block_kv_bytes, scales_offset, block_scales_bytes));
+            }
+        }
+        Ok(spans)
+    }
+
+    /// Exports one physical KV block (`K`, `V`, and INT8 `half` scales when enabled)
+    /// across all GQA layers from unified Metal buffers into a contiguous host payload.
+    pub fn export_kv_block_bytes(
+        &self,
+        desc: &ModelArchDescriptor,
+        phys_blk: u32,
+    ) -> Result<Vec<u8>, MetalError> {
+        let spans = self.kv_block_layer_spans(desc, phys_blk)?;
+        let expected_bytes = self.kv_block_payload_bytes(desc);
+        let mut out = Vec::with_capacity(expected_bytes);
+
+        let k_ptr = self.kv_cache_k_buf.contents() as *const u8;
+        let v_ptr = self.kv_cache_v_buf.contents() as *const u8;
+        let ks_ptr = self.kv_cache_k_scales_buf.contents() as *const u8;
+        let vs_ptr = self.kv_cache_v_scales_buf.contents() as *const u8;
+
+        for (kv_offset, block_kv_bytes, scales_offset, block_scales_bytes) in spans {
+            unsafe {
+                out.extend_from_slice(std::slice::from_raw_parts(
+                    k_ptr.add(kv_offset),
+                    block_kv_bytes,
+                ));
+                out.extend_from_slice(std::slice::from_raw_parts(
+                    v_ptr.add(kv_offset),
+                    block_kv_bytes,
+                ));
+                if block_scales_bytes > 0 {
+                    out.extend_from_slice(std::slice::from_raw_parts(
+                        ks_ptr.add(scales_offset),
+                        block_scales_bytes,
+                    ));
+                    out.extend_from_slice(std::slice::from_raw_parts(
+                        vs_ptr.add(scales_offset),
+                        block_scales_bytes,
+                    ));
+                }
+            }
+        }
+        debug_assert_eq!(out.len(), expected_bytes);
+        Ok(out)
+    }
+
+    /// Imports a serialized KV block payload (`K`, `V`, and INT8 `half` scales when enabled)
+    /// across all GQA layers directly into unified Metal GPU memory at `phys_blk`.
+    pub fn import_kv_block_bytes(
+        &self,
+        desc: &ModelArchDescriptor,
+        phys_blk: u32,
+        payload: &[u8],
+    ) -> Result<(), MetalError> {
+        let expected_bytes = self.kv_block_payload_bytes(desc);
+        if payload.len() != expected_bytes {
+            return Err(MetalError::InvalidExecutionInput(format!(
+                "KV block payload size mismatch: got {} bytes, expected {expected_bytes}",
+                payload.len()
+            )));
+        }
+        let spans = self.kv_block_layer_spans(desc, phys_blk)?;
+
+        let k_ptr = self.kv_cache_k_buf.contents() as *mut u8;
+        let v_ptr = self.kv_cache_v_buf.contents() as *mut u8;
+        let ks_ptr = self.kv_cache_k_scales_buf.contents() as *mut u8;
+        let vs_ptr = self.kv_cache_v_scales_buf.contents() as *mut u8;
+
+        let mut cursor = 0usize;
+        for (kv_offset, block_kv_bytes, scales_offset, block_scales_bytes) in spans {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    payload.as_ptr().add(cursor),
+                    k_ptr.add(kv_offset),
+                    block_kv_bytes,
+                );
+                cursor += block_kv_bytes;
+                std::ptr::copy_nonoverlapping(
+                    payload.as_ptr().add(cursor),
+                    v_ptr.add(kv_offset),
+                    block_kv_bytes,
+                );
+                cursor += block_kv_bytes;
+                if block_scales_bytes > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        payload.as_ptr().add(cursor),
+                        ks_ptr.add(scales_offset),
+                        block_scales_bytes,
+                    );
+                    cursor += block_scales_bytes;
+                    std::ptr::copy_nonoverlapping(
+                        payload.as_ptr().add(cursor),
+                        vs_ptr.add(scales_offset),
+                        block_scales_bytes,
+                    );
+                    cursor += block_scales_bytes;
+                }
+            }
+        }
+        debug_assert_eq!(cursor, payload.len());
         Ok(())
     }
 
@@ -7902,5 +8241,106 @@ impl MetalExecutor {
             repetition_penalties,
             history_tokens,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use vyom_core::descriptor::{
+        ActivationVariant, AttentionMaskVariant, ChannelMixerDescriptor, LayerDescriptor,
+        NormVariant, PhaseRoutingPolicy,
+    };
+
+    fn tiny_gqa_descriptor() -> ModelArchDescriptor {
+        let rms = NormVariant::RmsNorm {
+            eps: 1e-6,
+            zero_centered_unit_offset: false,
+        };
+        let layers = (0..2)
+            .map(|layer_idx| LayerDescriptor {
+                layer_idx,
+                attn_norm: rms,
+                seq_mixer: SequenceMixerDescriptor::GroupedQueryAttention {
+                    num_q_heads: 4,
+                    num_kv_heads: 2,
+                    head_dim: 64,
+                    pos_encoding: PositionalEncoding::RoPE {
+                        theta: 10_000.0,
+                        rotary_dim: 64,
+                        interleaved: false,
+                        scaling_factor: 1.0,
+                    },
+                    mask_variant: AttentionMaskVariant::Causal,
+                    qk_norm: None,
+                    qkv_bias: false,
+                    attn_logit_softcap: None,
+                    split_k_decode_threshold: 128,
+                },
+                post_attn_norm: None,
+                ffn_norm: rms,
+                channel_mixer: ChannelMixerDescriptor::DenseMlp {
+                    intermediate_size: 256,
+                    activation: ActivationVariant::SwiGLU,
+                    use_bias: false,
+                },
+                post_ffn_norm: None,
+            })
+            .collect();
+
+        ModelArchDescriptor {
+            family: "llama".into(),
+            model_name: "tiny-kv-roundtrip".into(),
+            vocab_size: 64,
+            hidden_size: 128,
+            max_position_embeddings: 1024,
+            weight_dtype: vyom_core::tensor::DType::Q4Group64,
+            tie_word_embeddings: true,
+            final_norm: rms,
+            final_logit_softcap: None,
+            attn_output_gate: None,
+            phase_policy: PhaseRoutingPolicy::default(),
+            layers,
+        }
+    }
+
+    #[test]
+    fn test_kv_block_export_import_roundtrip_bf16_and_int8() {
+        let shader_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("kernels")
+            .join("metal");
+        let desc = tiny_gqa_descriptor();
+
+        for kv_quant_int8 in [false, true] {
+            let Ok(exec) =
+                MetalExecutor::new_with_kv_quant(&desc, &shader_dir, None, 8, 16, kv_quant_int8)
+            else {
+                if std::env::var("VYOM_REQUIRE_METAL").is_ok() {
+                    panic!("VYOM_REQUIRE_METAL set without Metal GPU");
+                }
+                return;
+            };
+            assert_eq!(exec.kv_quant_int8, kv_quant_int8);
+            let payload_len = exec.kv_block_payload_bytes(&desc);
+            let pattern: Vec<u8> = (0..payload_len)
+                .map(|i| ((i * 37 + if kv_quant_int8 { 13 } else { 5 }) & 0xFF) as u8)
+                .collect();
+
+            exec.import_kv_block_bytes(&desc, 3, &pattern).unwrap();
+            let exported = exec.export_kv_block_bytes(&desc, 3).unwrap();
+            assert_eq!(exported, pattern);
+
+            // Fail-closed on out-of-bounds block ID or payload size mismatch
+            assert!(exec.export_kv_block_bytes(&desc, 8).is_err());
+            assert!(
+                exec.import_kv_block_bytes(&desc, 3, &pattern[..10])
+                    .is_err()
+            );
+        }
     }
 }

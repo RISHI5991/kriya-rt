@@ -7,10 +7,68 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use vyom_core::descriptor::ModelArchDescriptor;
+use vyom_core::hardware::{
+    DEFAULT_AUTO_MAX_CONTEXT_TOKENS, DEFAULT_KV_BLOCK_TOKENS, MIN_KV_BLOCKS, MemoryBudgetInputs,
+    MemoryBudgetPlan, detect_host_unified_memory_bytes, estimate_checkpoint_weight_bytes,
+    kv_bytes_per_block, parse_byte_size,
+};
 use vyom_core::quantizer::HuggingFaceModelConfig;
+use vyom_kv::ssd_cache::{default_ssd_cache_dir, expand_cache_path};
+use vyom_metal::encoder::MetalExecutor;
 use vyom_server::hub_fetcher;
-use vyom_server::runtime::{EngineRuntime, orca_batch_worker_loop};
+use vyom_server::runtime::{EngineRuntime, EngineRuntimeOptions, orca_batch_worker_loop};
 use vyom_server::server::{ServerHandle, ServerMetrics, create_app};
+
+fn flag_value(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    let Some(idx) = args.iter().position(|a| a == flag) else {
+        return Ok(None);
+    };
+    let val = args
+        .get(idx + 1)
+        .ok_or_else(|| format!("{flag} requires a value"))?;
+    Ok(Some(val.clone()))
+}
+
+fn parse_context_override(args: &[String]) -> Result<Option<u32>, String> {
+    let raw = match flag_value(args, "--max-context")? {
+        Some(v) => Some(v),
+        None => flag_value(args, "--ctx-size")?,
+    };
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let parsed = parse_byte_size(&raw)?;
+    if parsed == 0 {
+        return Err("--max-context / --ctx-size must be greater than 0".into());
+    }
+    Ok(Some(parsed.min(u32::MAX as u64) as u32))
+}
+
+fn parse_kv_quant_int8(args: &[String]) -> Result<bool, String> {
+    let Some(raw) = flag_value(args, "--kv-quant")? else {
+        return Ok(false);
+    };
+    if raw.eq_ignore_ascii_case("int8") {
+        Ok(true)
+    } else if raw.eq_ignore_ascii_case("bf16") {
+        Ok(false)
+    } else {
+        Err(format!(
+            "unsupported --kv-quant '{raw}' (expected 'bf16' or 'int8')"
+        ))
+    }
+}
+
+fn dir_safetensors_bytes(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("safetensors"))
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
 
 #[tokio::main]
 async fn main() {
@@ -31,6 +89,22 @@ async fn main() {
         println!("  --port <port>            Port to bind HTTP/OpenAI server (default: 8080)");
         println!("  --prompt <text>          Run prompt directly via CLI and exit");
         println!("  --kv-quant <bf16|int8>   Select KV cache precision (default: bf16)");
+        println!(
+            "  --max-memory <size>      Cap working-set budget (e.g. 6G, 4096M); fail closed if <64 KV blocks"
+        );
+        println!(
+            "  --max-context <tokens>   Cap KV context capacity (supports K suffix, e.g. 32K)"
+        );
+        println!("  --ctx-size <tokens>      Backward-compatible alias for --max-context");
+        println!(
+            "  --persistent-cache       Enable persistent SSD Radix prefix cache (default: off)"
+        );
+        println!(
+            "  --max-cache-disk <size>  Maximum SSD cache disk usage (default: 8G; 0 disables)"
+        );
+        println!(
+            "  --cache-dir <path>       SSD cache directory (default: ~/.cache/vyom/kv_cache)"
+        );
         println!("  --prompt-lookup          Enable O(1) prompt-lookup speculative decoding");
         println!("  --dflash-draft <path>    Enable DFlash 2 block-diffusion speculative decoding");
         println!("  --draft-weights <path>   Enable EAGLE speculative decoding with draft head");
@@ -135,6 +209,47 @@ async fn main() {
         .join("kernels")
         .join("metal");
 
+    let kv_quant_int8 = parse_kv_quant_int8(&args).unwrap_or_else(|err| {
+        eprintln!("Vyom: {err}");
+        std::process::exit(2);
+    });
+    let max_memory_override = match flag_value(&args, "--max-memory") {
+        Ok(Some(raw)) => Some(parse_byte_size(&raw).unwrap_or_else(|err| {
+            eprintln!("Vyom invalid --max-memory: {err}");
+            std::process::exit(2);
+        })),
+        Ok(None) => None,
+        Err(err) => {
+            eprintln!("Vyom: {err}");
+            std::process::exit(2);
+        }
+    };
+    let max_context_override = parse_context_override(&args).unwrap_or_else(|err| {
+        eprintln!("Vyom: {err}");
+        std::process::exit(2);
+    });
+    let persistent_cache = args.iter().any(|arg| arg == "--persistent-cache");
+    let max_cache_disk_bytes = match flag_value(&args, "--max-cache-disk") {
+        Ok(Some(raw)) => parse_byte_size(&raw).unwrap_or_else(|err| {
+            eprintln!("Vyom invalid --max-cache-disk: {err}");
+            std::process::exit(2);
+        }),
+        Ok(None) => 8 * 1024 * 1024 * 1024,
+        Err(err) => {
+            eprintln!("Vyom: {err}");
+            std::process::exit(2);
+        }
+    };
+    let cache_dir = match flag_value(&args, "--cache-dir") {
+        Ok(Some(raw)) => expand_cache_path(&raw),
+        Ok(None) => default_ssd_cache_dir(),
+        Err(err) => {
+            eprintln!("Vyom: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    let no_speculation = args.iter().any(|arg| arg == "--no-speculation");
     let draft_weights_path = args
         .windows(2)
         .find(|w| w[0] == "--draft-weights")
@@ -146,65 +261,25 @@ async fn main() {
         }
     }
 
-    let ctx_tokens = args
-        .windows(2)
-        .find(|w| w[0] == "--ctx-size")
-        .and_then(|w| w[1].parse::<u32>().ok())
-        .unwrap_or(8192);
+    let draft_model_cfg = if !no_speculation {
+        args.windows(2)
+            .find(|w| w[0] == "--draft-model")
+            .map(|w| PathBuf::from(&w[1]))
+            .and_then(|dir| {
+                HuggingFaceModelConfig::from_config_file(dir.join("config.json"))
+                    .ok()
+                    .map(|draft_desc| (dir, draft_desc))
+            })
+    } else {
+        None
+    };
 
-    let mut runtime = EngineRuntime::new_with_ctx(
-        desc.clone(),
-        &shader_dir,
-        &checkpoint_dir,
-        draft_weights_path.as_deref(),
-        ctx_tokens,
-    )
-    .unwrap_or_else(|err| {
-        eprintln!("Vyom startup failed: {err}");
-        std::process::exit(1);
-    });
-
-    if args
-        .windows(2)
-        .any(|w| w[0] == "--kv-quant" && w[1].eq_ignore_ascii_case("int8"))
+    let resolved_dflash_dir = if !no_speculation
+        && let Some(dflash_path) = args
+            .windows(2)
+            .find(|w| w[0] == "--dflash-draft")
+            .map(|w| PathBuf::from(&w[1]))
     {
-        if let Err(err) = runtime.set_kv_quant_int8(true) {
-            eprintln!("Vyom: failed to enable INT8 KV cache quantization: {err}");
-            std::process::exit(1);
-        }
-        println!("Vyom: INT8 KV-cache quantization ACTIVE (2x KV compression).");
-    }
-
-    if args.iter().any(|arg| arg == "--prompt-lookup") {
-        runtime.prompt_lookup = Some(vyom_speculate::prompt_lookup::PromptLookupDrafter::default());
-    }
-
-    if let Some(draft_model_dir) = args
-        .windows(2)
-        .find(|w| w[0] == "--draft-model")
-        .map(|w| PathBuf::from(&w[1]))
-        && let Ok(draft_desc) =
-            HuggingFaceModelConfig::from_config_file(draft_model_dir.join("config.json"))
-    {
-        if let Err(err) =
-            runtime.enable_draft_model(draft_desc, &shader_dir, &draft_model_dir, ctx_tokens)
-        {
-            eprintln!("Vyom: failed to load --draft-model: {err}");
-        } else {
-            println!("Vyom: Two-model speculative drafting ACTIVE (--draft-model).");
-        }
-    }
-
-    let dflash_draft_arg = args
-        .windows(2)
-        .find(|w| w[0] == "--dflash-draft")
-        .map(|w| PathBuf::from(&w[1]));
-
-    if args.iter().any(|arg| arg == "--no-speculation") {
-        runtime.draft_engine = None;
-        runtime.prompt_lookup = None;
-        runtime.draft_model = None;
-    } else if let Some(dflash_path) = dflash_draft_arg {
         let mut resolved_dir = if dflash_path.exists() {
             dflash_path
         } else {
@@ -245,7 +320,110 @@ async fn main() {
                 }
             }
         }
+        Some(resolved_dir)
+    } else {
+        None
+    };
 
+    let mut draft_weight_bytes = 0u64;
+    let mut draft_scratch_bytes = 0u64;
+    let planning_ctx_hint = max_context_override.unwrap_or_else(|| {
+        desc.max_position_embeddings.clamp(
+            MIN_KV_BLOCKS * DEFAULT_KV_BLOCK_TOKENS,
+            DEFAULT_AUTO_MAX_CONTEXT_TOKENS,
+        )
+    });
+
+    if !no_speculation {
+        if let Some(ref dflash_dir) = resolved_dflash_dir {
+            draft_weight_bytes =
+                draft_weight_bytes.saturating_add(dir_safetensors_bytes(dflash_dir));
+        } else if let Some((ref draft_dir, ref draft_desc)) = draft_model_cfg {
+            draft_weight_bytes = draft_weight_bytes
+                .saturating_add(estimate_checkpoint_weight_bytes(draft_dir, draft_desc));
+            draft_scratch_bytes = draft_scratch_bytes.saturating_add(
+                MetalExecutor::estimate_scratch_bytes(draft_desc, planning_ctx_hint),
+            );
+        } else {
+            let eagle_path = draft_weights_path
+                .clone()
+                .unwrap_or_else(|| checkpoint_dir.join("vyom_eagle_draft_v1.bin"));
+            if let Ok(meta) = std::fs::metadata(&eagle_path) {
+                draft_weight_bytes = draft_weight_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+
+    let model_weight_bytes = estimate_checkpoint_weight_bytes(&checkpoint_dir, &desc);
+    let scratch_bytes = MetalExecutor::estimate_scratch_bytes(&desc, planning_ctx_hint)
+        .saturating_add(draft_scratch_bytes);
+    let kv_bpb = kv_bytes_per_block(&desc, DEFAULT_KV_BLOCK_TOKENS, kv_quant_int8);
+    let budget_plan = MemoryBudgetPlan::plan(&MemoryBudgetInputs {
+        host_unified_memory_bytes: detect_host_unified_memory_bytes(),
+        recommended_working_set_bytes: MetalExecutor::recommended_working_set_bytes(),
+        model_weight_bytes,
+        draft_weight_bytes,
+        scratch_bytes,
+        kv_bytes_per_block: kv_bpb,
+        kv_quant_int8,
+        max_memory_override,
+        max_context_override: Some(planning_ctx_hint),
+    })
+    .unwrap_or_else(|err| {
+        eprintln!("Vyom startup failed: {err}");
+        std::process::exit(1);
+    });
+    println!("{}", budget_plan.summary_line());
+
+    let ctx_tokens = budget_plan.max_context_tokens;
+    let mut runtime = EngineRuntime::new_with_options(
+        desc.clone(),
+        &shader_dir,
+        &checkpoint_dir,
+        draft_weights_path.as_deref(),
+        EngineRuntimeOptions {
+            num_kv_blocks: budget_plan.num_kv_blocks,
+            kv_quant_int8,
+            persistent_cache,
+            cache_dir: Some(cache_dir.clone()),
+            max_cache_disk_bytes,
+        },
+    )
+    .unwrap_or_else(|err| {
+        eprintln!("Vyom startup failed: {err}");
+        std::process::exit(1);
+    });
+
+    if kv_quant_int8 {
+        println!("Vyom: INT8 KV-cache quantization ACTIVE (2x KV compression).");
+    }
+    if persistent_cache && max_cache_disk_bytes > 0 {
+        println!(
+            "[Vyom SSDCache] Persistent Radix prefix cache ACTIVE at {} (max disk: {:.2} GiB).",
+            cache_dir.display(),
+            max_cache_disk_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+    }
+
+    if args.iter().any(|arg| arg == "--prompt-lookup") {
+        runtime.prompt_lookup = Some(vyom_speculate::prompt_lookup::PromptLookupDrafter::default());
+    }
+
+    if let Some((draft_model_dir, draft_desc)) = draft_model_cfg {
+        if let Err(err) =
+            runtime.enable_draft_model(draft_desc, &shader_dir, &draft_model_dir, ctx_tokens)
+        {
+            eprintln!("Vyom: failed to load --draft-model: {err}");
+        } else {
+            println!("Vyom: Two-model speculative drafting ACTIVE (--draft-model).");
+        }
+    }
+
+    if no_speculation {
+        runtime.draft_engine = None;
+        runtime.prompt_lookup = None;
+        runtime.draft_model = None;
+    } else if let Some(resolved_dir) = resolved_dflash_dir {
         if let Err(err) = runtime.enable_dflash2_draft(&shader_dir, &resolved_dir, ctx_tokens) {
             eprintln!("Vyom: failed to load --dflash-draft: {err}");
             std::process::exit(1);
@@ -398,7 +576,7 @@ async fn main() {
         tokenizer,
         model_name: desc.model_name.clone(),
         metrics,
-        max_prompt_tokens: 8192,
+        max_prompt_tokens: ctx_tokens as usize,
         max_completion_tokens: 4096,
         max_concurrent_requests: 128,
     };

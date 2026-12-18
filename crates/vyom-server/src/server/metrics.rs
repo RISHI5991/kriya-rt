@@ -23,6 +23,7 @@ pub struct ServerMetrics {
     pub pipeline_depth2_active: AtomicBool,
     pub radix_prefix_hits_tokens: AtomicU64,
     pub radix_prefix_total_prompt_tokens: AtomicU64,
+    pub ssd_cache_hit_blocks: AtomicU64,
 }
 
 impl Default for ServerMetrics {
@@ -37,6 +38,7 @@ impl Default for ServerMetrics {
             pipeline_depth2_active: AtomicBool::new(true),
             radix_prefix_hits_tokens: AtomicU64::new(0),
             radix_prefix_total_prompt_tokens: AtomicU64::new(0),
+            ssd_cache_hit_blocks: AtomicU64::new(0),
         }
     }
 }

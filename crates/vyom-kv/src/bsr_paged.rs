@@ -178,6 +178,26 @@ impl BlockAllocator {
 
     /// Marks an actively referenced block as pinned in `RadixPrefixCache` and refreshes its LRU tick.
     pub fn pin_in_radix(&mut self, block_id: u32) -> Result<(), KvCacheError> {
+        self.pin_in_radix_internal(block_id, None, 0)
+    }
+
+    /// Marks an actively referenced block as pinned in `RadixPrefixCache`, recording its rolling
+    /// `prefix_hash` and `num_hashed_tokens`.
+    pub fn pin_in_radix_with_hash(
+        &mut self,
+        block_id: u32,
+        prefix_hash: u64,
+        num_hashed_tokens: u32,
+    ) -> Result<(), KvCacheError> {
+        self.pin_in_radix_internal(block_id, Some(prefix_hash), num_hashed_tokens)
+    }
+
+    fn pin_in_radix_internal(
+        &mut self,
+        block_id: u32,
+        prefix_hash: Option<u64>,
+        num_hashed_tokens: u32,
+    ) -> Result<(), KvCacheError> {
         let tick = self.next_tick();
         let blk = self
             .blocks
@@ -187,6 +207,10 @@ impl BlockAllocator {
             return Err(KvCacheError::InvalidBlockId(block_id));
         }
         blk.pinned_in_radix = true;
+        if let Some(h) = prefix_hash {
+            blk.prefix_hash = Some(h);
+            blk.num_hashed_tokens = num_hashed_tokens;
+        }
         blk.last_access_tick = tick;
         Ok(())
     }
@@ -307,6 +331,37 @@ impl RadixPrefixCache {
         }
     }
 
+    /// Read-only traversal returning how many full blocks of `prompt_tokens`
+    /// (`offset + blk_sz < prompt_tokens.len()`) are currently reusable in RAM Radix.
+    pub fn matched_full_blocks(
+        &self,
+        prompt_tokens: &[u32],
+        gpu_allocator: &BlockAllocator,
+    ) -> usize {
+        let blk_sz = self.block_size_tokens as usize;
+        if blk_sz == 0 {
+            return 0;
+        }
+        let mut matched_blocks = 0usize;
+        let mut current = &self.root;
+        let mut offset = 0usize;
+
+        while offset + blk_sz < prompt_tokens.len() {
+            let chunk = &prompt_tokens[offset..offset + blk_sz];
+            if let Some(child) = current.children.get(chunk)
+                && let Some(phys_id) = child.physical_block_id
+                && gpu_allocator.is_radix_reusable(phys_id, child.block_generation)
+            {
+                matched_blocks += 1;
+                current = child;
+                offset += blk_sz;
+                continue;
+            }
+            break;
+        }
+        matched_blocks
+    }
+
     /// Matches the longest sequence of full blocks strictly before the final token
     /// (`offset + blk_sz < prompt_tokens.len()`) and increments their ref counts.
     /// Returns `(matched_physical_blocks, matched_token_count)`.
@@ -344,23 +399,30 @@ impl RadixPrefixCache {
         Ok((matched_blocks, offset))
     }
 
-    /// Inserts GPU-computed full blocks from a sequence into the Radix Tree for future prefix reuse
-    /// and marks newly indexed blocks as `pinned_in_radix`.
-    pub fn insert_prefix(
+    /// Inserts GPU-computed full blocks from a sequence into the Radix Tree for future prefix reuse,
+    /// returning `(prefix_hash, block_tokens, phys_blk)` for each newly indexed physical block.
+    pub fn insert_prefix_returning_new(
         &mut self,
         tokens: &[u32],
         physical_blocks: &[u32],
         gpu_allocator: &mut BlockAllocator,
-    ) {
+    ) -> Vec<(u64, Vec<u32>, u32)> {
         let blk_sz = self.block_size_tokens as usize;
         if blk_sz == 0 {
-            return;
+            return Vec::new();
         }
         let num_full_blocks = (tokens.len() / blk_sz).min(physical_blocks.len());
+        if num_full_blocks == 0 {
+            return Vec::new();
+        }
+        let hashes =
+            crate::ssd_cache::compute_prefix_hashes(&tokens[..num_full_blocks * blk_sz], blk_sz);
+        let mut newly_inserted = Vec::new();
         let mut current = &mut self.root;
 
         for (blk_idx, &phys_id) in physical_blocks.iter().enumerate().take(num_full_blocks) {
             let chunk = &tokens[blk_idx * blk_sz..(blk_idx + 1) * blk_sz];
+            let prefix_hash = hashes[blk_idx];
 
             if current.children.contains_key(chunk) {
                 let child = current
@@ -375,10 +437,13 @@ impl RadixPrefixCache {
                     continue;
                 }
                 if !gpu_allocator.is_pinned(phys_id).unwrap_or(true)
-                    && gpu_allocator.pin_in_radix(phys_id).is_ok()
+                    && gpu_allocator
+                        .pin_in_radix_with_hash(phys_id, prefix_hash, blk_sz as u32)
+                        .is_ok()
                 {
                     child.physical_block_id = Some(phys_id);
                     child.block_generation = gpu_allocator.get_generation(phys_id).unwrap_or(0);
+                    newly_inserted.push((prefix_hash, chunk.to_vec(), phys_id));
                     current = child;
                     continue;
                 }
@@ -386,7 +451,9 @@ impl RadixPrefixCache {
             }
 
             if gpu_allocator.is_pinned(phys_id).unwrap_or(true)
-                || gpu_allocator.pin_in_radix(phys_id).is_err()
+                || gpu_allocator
+                    .pin_in_radix_with_hash(phys_id, prefix_hash, blk_sz as u32)
+                    .is_err()
             {
                 break;
             }
@@ -399,8 +466,82 @@ impl RadixPrefixCache {
                     children: HashMap::new(),
                 },
             );
+            newly_inserted.push((prefix_hash, chunk.to_vec(), phys_id));
             current = current.children.get_mut(chunk).expect("just inserted");
         }
+        newly_inserted
+    }
+
+    /// Inserts GPU-computed full blocks from a sequence into the Radix Tree for future prefix reuse
+    /// and marks newly indexed blocks as `pinned_in_radix`.
+    pub fn insert_prefix(
+        &mut self,
+        tokens: &[u32],
+        physical_blocks: &[u32],
+        gpu_allocator: &mut BlockAllocator,
+    ) {
+        let _ = self.insert_prefix_returning_new(tokens, physical_blocks, gpu_allocator);
+    }
+
+    /// Registers a single SSD-restored physical block into `RadixPrefixCache` after verifying
+    /// every ancestor block along `prefix_tokens` is currently reusable, pinning `phys_blk`
+    /// (`pinned_in_radix = true`).
+    pub fn insert_restored_prefix_block(
+        &mut self,
+        prefix_tokens: &[u32],
+        phys_blk: u32,
+        prefix_hash: u64,
+        gpu_allocator: &mut BlockAllocator,
+    ) -> Result<(), KvCacheError> {
+        let blk_sz = self.block_size_tokens as usize;
+        if blk_sz == 0 || prefix_tokens.is_empty() || prefix_tokens.len() % blk_sz != 0 {
+            return Err(KvCacheError::InvalidBlockId(phys_blk));
+        }
+        let num_blocks = prefix_tokens.len() / blk_sz;
+        let mut current = &mut self.root;
+
+        for blk_idx in 0..(num_blocks - 1) {
+            let chunk = &prefix_tokens[blk_idx * blk_sz..(blk_idx + 1) * blk_sz];
+            let Some(child) = current.children.get_mut(chunk) else {
+                return Err(KvCacheError::InvalidBlockId(phys_blk));
+            };
+            let Some(pid) = child.physical_block_id else {
+                return Err(KvCacheError::InvalidBlockId(phys_blk));
+            };
+            if !gpu_allocator.is_radix_reusable(pid, child.block_generation) {
+                return Err(KvCacheError::InvalidBlockId(phys_blk));
+            }
+            current = child;
+        }
+
+        let leaf_chunk = &prefix_tokens[(num_blocks - 1) * blk_sz..];
+        if gpu_allocator.is_pinned(phys_blk)? {
+            return Err(KvCacheError::InvalidBlockId(phys_blk));
+        }
+
+        if let Some(child) = current.children.get_mut(leaf_chunk) {
+            if let Some(existing_id) = child.physical_block_id
+                && gpu_allocator.is_radix_reusable(existing_id, child.block_generation)
+            {
+                return Err(KvCacheError::InvalidBlockId(phys_blk));
+            }
+            gpu_allocator.pin_in_radix_with_hash(phys_blk, prefix_hash, blk_sz as u32)?;
+            child.physical_block_id = Some(phys_blk);
+            child.block_generation = gpu_allocator.get_generation(phys_blk)?;
+            return Ok(());
+        }
+
+        gpu_allocator.pin_in_radix_with_hash(phys_blk, prefix_hash, blk_sz as u32)?;
+        let blk_gen = gpu_allocator.get_generation(phys_blk)?;
+        current.children.insert(
+            leaf_chunk.to_vec(),
+            RadixNode {
+                physical_block_id: Some(phys_blk),
+                block_generation: blk_gen,
+                children: HashMap::new(),
+            },
+        );
+        Ok(())
     }
 
     fn prune_dead_subtrees(
@@ -591,13 +732,36 @@ impl PagedKvCacheManager {
         }
     }
 
-    fn allocate_block_or_evict(&mut self) -> Result<u32, KvCacheError> {
+    /// Allocates one physical block from `free_list`, or evicts the oldest LRU leaf
+    /// from `RadixPrefixCache` if `free_list` is empty.
+    pub fn allocate_block_or_evict(&mut self) -> Result<u32, KvCacheError> {
         if self.gpu_allocator.num_free_blocks() == 0
             && self.gpu_allocator.num_evictable_blocks() > 0
         {
             self.radix_cache.evict_lru_leaf(&mut self.gpu_allocator)?;
         }
         self.gpu_allocator.allocate_block()
+    }
+
+    /// Read-only count of full blocks in `prompt_tokens` currently reusable in RAM Radix.
+    pub fn ram_matched_full_blocks(&self, prompt_tokens: &[u32]) -> usize {
+        self.radix_cache
+            .matched_full_blocks(prompt_tokens, &self.gpu_allocator)
+    }
+
+    /// Registers a newly restored SSD prefix block into `RadixPrefixCache` (`pinned_in_radix = true`).
+    pub fn insert_restored_prefix_block(
+        &mut self,
+        prefix_tokens: &[u32],
+        phys_blk: u32,
+        prefix_hash: u64,
+    ) -> Result<(), KvCacheError> {
+        self.radix_cache.insert_restored_prefix_block(
+            prefix_tokens,
+            phys_blk,
+            prefix_hash,
+            &mut self.gpu_allocator,
+        )
     }
 
     /// Registers a new request prompt, reusing cached prefix blocks from the Radix Tree
@@ -655,6 +819,37 @@ impl PagedKvCacheManager {
         Ok(matched_tokens)
     }
 
+    /// Commits GPU-computed full blocks of `seq_id` into `RadixPrefixCache`, marks them
+    /// `pinned_in_radix = true`, and returns `(prefix_hash, block_tokens, phys_blk)` for
+    /// each newly indexed block (skipping blocks already present in RAM Radix).
+    pub fn commit_computed_prefix_returning_new(
+        &mut self,
+        seq_id: u64,
+        tokens: &[u32],
+        computed_tokens: usize,
+    ) -> Result<Vec<(u64, Vec<u32>, u32)>, KvCacheError> {
+        let seq = self
+            .sequences
+            .get(&seq_id)
+            .ok_or(KvCacheError::InvalidSequenceId(seq_id))?;
+        let blk_sz = self.gpu_allocator.block_size_tokens() as usize;
+        if blk_sz == 0 {
+            return Ok(Vec::new());
+        }
+        let valid_tokens = computed_tokens
+            .min(tokens.len())
+            .min(seq.total_tokens as usize);
+        let num_full_blocks = (valid_tokens / blk_sz).min(seq.logical_blocks.len());
+        if num_full_blocks == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(self.radix_cache.insert_prefix_returning_new(
+            &tokens[..num_full_blocks * blk_sz],
+            &seq.logical_blocks[..num_full_blocks],
+            &mut self.gpu_allocator,
+        ))
+    }
+
     /// Commits GPU-computed full blocks of `seq_id` into `RadixPrefixCache` and marks them
     /// `pinned_in_radix = true`. Never commits partial tail blocks.
     pub fn commit_computed_prefix(
@@ -663,25 +858,7 @@ impl PagedKvCacheManager {
         tokens: &[u32],
         computed_tokens: usize,
     ) -> Result<(), KvCacheError> {
-        let seq = self
-            .sequences
-            .get(&seq_id)
-            .ok_or(KvCacheError::InvalidSequenceId(seq_id))?;
-        let blk_sz = self.gpu_allocator.block_size_tokens() as usize;
-        if blk_sz == 0 {
-            return Ok(());
-        }
-        let valid_tokens = computed_tokens
-            .min(tokens.len())
-            .min(seq.total_tokens as usize);
-        let num_full_blocks = (valid_tokens / blk_sz).min(seq.logical_blocks.len());
-        if num_full_blocks > 0 {
-            self.radix_cache.insert_prefix(
-                &tokens[..num_full_blocks * blk_sz],
-                &seq.logical_blocks[..num_full_blocks],
-                &mut self.gpu_allocator,
-            );
-        }
+        let _ = self.commit_computed_prefix_returning_new(seq_id, tokens, computed_tokens)?;
         Ok(())
     }
 
@@ -1426,5 +1603,64 @@ mod tests {
         assert_ne!(old_blk, fresh_blk);
         assert!(mgr.gpu_allocator.is_pinned(old_blk).unwrap());
         assert!(!mgr.gpu_allocator.is_pinned(fresh_blk).unwrap());
+    }
+
+    #[test]
+    fn test_ram_matched_full_blocks_commit_returning_new_and_guarded_restore() {
+        let mut mgr = PagedKvCacheManager::new(4, 0, 4); // 4 total blocks, 4 tok/blk
+        let p_a: Vec<u32> = (1..=8).collect(); // 2 blocks: [1..=4, 5..=8]
+        let p_b: Vec<u32> = (101..=108).collect(); // 2 blocks: [101..=104, 105..=108]
+
+        assert_eq!(mgr.allocate_sequence(1, &p_a).unwrap(), 0);
+        let committed_a = mgr
+            .commit_computed_prefix_returning_new(1, &p_a, p_a.len())
+            .unwrap();
+        assert_eq!(committed_a.len(), 2);
+        mgr.free_sequence(1).unwrap();
+
+        assert_eq!(mgr.allocate_sequence(2, &p_b).unwrap(), 0);
+        let committed_b = mgr
+            .commit_computed_prefix_returning_new(2, &p_b, p_b.len())
+            .unwrap();
+        assert_eq!(committed_b.len(), 2);
+        mgr.free_sequence(2).unwrap();
+
+        // free_list is now EMPTY (0 free, 4 evictable)!
+        assert_eq!(mgr.gpu_allocator.num_free_blocks(), 0);
+        assert_eq!(mgr.gpu_allocator.num_evictable_blocks(), 4);
+
+        // Extended prompt shares p_a's 2 blocks in RAM + restores block 2 from SSD + 1 tail token
+        let mut p_ext = p_a.clone();
+        p_ext.extend([9, 10, 11, 12, 13]); // 13 tokens -> 2 RAM blocks + 1 SSD block + 1 tail block
+        assert_eq!(mgr.ram_matched_full_blocks(&p_ext), 2);
+        assert_eq!(mgr.gpu_allocator.num_evictable_blocks(), 4);
+
+        // Guardrail 1: Pin existing RAM prefix blocks BEFORE allocating SSD blocks
+        let (mut pinned_guards, _) = mgr
+            .radix_cache
+            .match_prefix(&p_ext, &mut mgr.gpu_allocator)
+            .unwrap();
+        assert_eq!(pinned_guards.len(), 2);
+
+        // Allocate SSD block 2 via allocate_block_or_evict: MUST evict p_b, NOT p_a!
+        let restored_blk = mgr.allocate_block_or_evict().unwrap();
+        pinned_guards.push(restored_blk);
+        let h2 = crate::ssd_cache::compute_prefix_hashes(&p_ext[..12], 4)[2];
+        mgr.insert_restored_prefix_block(&p_ext[..12], restored_blk, h2)
+            .unwrap();
+
+        // Sequence admission now matches all 3 blocks (12 tokens) and allocates 1 tail block
+        let matched = mgr.allocate_sequence(3, &p_ext).unwrap();
+        assert_eq!(matched, 12);
+        for guard_blk in pinned_guards {
+            let _ = mgr.gpu_allocator.free_block(guard_blk).unwrap();
+        }
+        // Committing computed prefix returns ONLY the newly computed tail block (none, since 13 % 4 != 0)
+        // or 0 for already-indexed prefix blocks!
+        let newly = mgr
+            .commit_computed_prefix_returning_new(3, &p_ext, p_ext.len())
+            .unwrap();
+        assert!(newly.is_empty());
+        mgr.free_sequence(3).unwrap();
     }
 }

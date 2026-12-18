@@ -120,6 +120,7 @@ pub async fn metrics_handler(State(handle): State<ServerHandle>) -> impl IntoRes
     } else {
         (radix_hit_tokens as f64) / (radix_total_prompt_tokens as f64)
     };
+    let ssd_hit_blocks = handle.metrics.ssd_cache_hit_blocks.load(Ordering::Relaxed);
     let metrics_text = format!(
         "# HELP vyom_engine_info Engine metadata\n\
          # TYPE vyom_engine_info gauge\n\
@@ -150,7 +151,10 @@ pub async fn metrics_handler(State(handle): State<ServerHandle>) -> impl IntoRes
          vyom_radix_cache_hit_tokens_total {}\n\
          # HELP vyom_radix_cache_hit_ratio Ratio of prompt tokens served from the Radix prefix cache\n\
          # TYPE vyom_radix_cache_hit_ratio gauge\n\
-         vyom_radix_cache_hit_ratio {:.6}\n",
+         vyom_radix_cache_hit_ratio {:.6}\n\
+         # HELP vyom_ssd_cache_hit_blocks_total Total KV cache blocks restored from persistent SSD prefix cache\n\
+         # TYPE vyom_ssd_cache_hit_blocks_total counter\n\
+         vyom_ssd_cache_hit_blocks_total {}\n",
         uptime,
         active,
         total_reqs,
@@ -159,7 +163,8 @@ pub async fn metrics_handler(State(handle): State<ServerHandle>) -> impl IntoRes
         rejected,
         depth2_active,
         radix_hit_tokens,
-        radix_hit_ratio
+        radix_hit_ratio,
+        ssd_hit_blocks
     );
     (
         [(

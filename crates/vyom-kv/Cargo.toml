@@ -10,3 +10,7 @@ vyom-core = { path = "../vyom-core" }
 bytemuck.workspace = true
 thiserror.workspace = true
 serde.workspace = true
+ring.workspace = true
+
+[dev-dependencies]
+tempfile = "3.10"

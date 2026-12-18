@@ -3,6 +3,7 @@
 use crate::server::admission::{ActiveStreamState, EnqueueRequestCmd};
 use crate::server::metrics::{ServerMetrics, current_timestamp_us};
 use serde::Serialize;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use std::{collections::HashMap, path::Path, sync::Arc};
@@ -10,6 +11,9 @@ use tokio::sync::mpsc;
 use vyom_core::descriptor::ModelArchDescriptor;
 use vyom_core::tokenizer::VyomTokenizer;
 use vyom_kv::bsr_paged::{FlashInferSchedulePlan, PagedKvCacheManager};
+use vyom_kv::ssd_cache::{
+    SsdPrefixCache, compute_model_cache_key, compute_prefix_hashes, default_ssd_cache_dir,
+};
 use vyom_metal::dflash2::MetalDFlash2Drafter;
 use vyom_metal::encoder::{MetalExecutor, SamplingConfig};
 use vyom_scheduler::orca_engine::{
@@ -31,8 +35,12 @@ pub struct EngineRuntime {
     pub draft_rng: DeterministicRng,
     pub decode_plan_workspace: FlashInferSchedulePlan,
     pub metrics: Arc<ServerMetrics>,
+    pub checkpoint_dir: Option<PathBuf>,
+    pub ssd_cache: Option<SsdPrefixCache>,
+    pub ssd_cache_hit_blocks: u64,
     last_synced_radix_hits: u64,
     last_synced_radix_total: u64,
+    last_synced_ssd_hits: u64,
     pub total_tokens_emitted: usize,
     pub spec_steps: u64,
     pub total_drafted: u64,
@@ -90,6 +98,28 @@ pub struct BenchmarkReport {
     pub samples: Vec<BenchmarkSample>,
 }
 
+/// Configuration options for [`EngineRuntime::new_with_options`].
+#[derive(Debug, Clone)]
+pub struct EngineRuntimeOptions {
+    pub num_kv_blocks: u32,
+    pub kv_quant_int8: bool,
+    pub persistent_cache: bool,
+    pub cache_dir: Option<PathBuf>,
+    pub max_cache_disk_bytes: u64,
+}
+
+impl Default for EngineRuntimeOptions {
+    fn default() -> Self {
+        Self {
+            num_kv_blocks: 8192u32.div_ceil(16),
+            kv_quant_int8: false,
+            persistent_cache: false,
+            cache_dir: None,
+            max_cache_disk_bytes: 8 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
 impl EngineRuntime {
     /// Initializes the production runtime with a validated checkpoint and Metal backend.
     pub fn new(
@@ -115,14 +145,37 @@ impl EngineRuntime {
         draft_weights_path: Option<&Path>,
         ctx_tokens: u32,
     ) -> Result<Self, String> {
+        let num_kv_blocks = ctx_tokens.div_ceil(16).max(64);
+        Self::new_with_options(
+            descriptor,
+            shader_dir,
+            checkpoint_dir,
+            draft_weights_path,
+            EngineRuntimeOptions {
+                num_kv_blocks,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Initializes the production runtime with explicit KV block budget, INT8 KV precision,
+    /// and optional persistent SSD prefix cache without transient BF16 allocation.
+    pub fn new_with_options(
+        descriptor: ModelArchDescriptor,
+        shader_dir: &Path,
+        checkpoint_dir: &Path,
+        draft_weights_path: Option<&Path>,
+        options: EngineRuntimeOptions,
+    ) -> Result<Self, String> {
         let block_size_tokens = 16u32;
-        let num_kv_blocks = ctx_tokens.div_ceil(block_size_tokens).max(64);
-        let mut executor = MetalExecutor::new_production(
+        let num_kv_blocks = options.num_kv_blocks.max(64);
+        let mut executor = MetalExecutor::new_production_with_kv_quant(
             &descriptor,
             shader_dir,
             checkpoint_dir,
             num_kv_blocks,
             block_size_tokens,
+            options.kv_quant_int8,
         )
         .map_err(|err| format!("unable to initialize the Metal executor: {err}"))?;
         let tokenizer = Arc::new(
@@ -147,7 +200,7 @@ impl EngineRuntime {
             draft_weights_path,
         );
 
-        Ok(Self {
+        let mut rt = Self {
             descriptor,
             scheduler,
             executor,
@@ -160,15 +213,25 @@ impl EngineRuntime {
             draft_rng: DeterministicRng::new(0xCAFEBABE),
             decode_plan_workspace: FlashInferSchedulePlan::empty(),
             metrics: Arc::new(ServerMetrics::default()),
+            checkpoint_dir: Some(checkpoint_dir.to_path_buf()),
+            ssd_cache: None,
+            ssd_cache_hit_blocks: 0,
             last_synced_radix_hits: 0,
             last_synced_radix_total: 0,
+            last_synced_ssd_hits: 0,
             total_tokens_emitted: 0,
             spec_steps: 0,
             total_drafted: 0,
             total_accepted: 0,
             spec_decode_steps: 0,
             spec_decode_tokens_emitted: 0,
-        })
+        };
+
+        if options.persistent_cache && options.max_cache_disk_bytes > 0 {
+            let cache_root = options.cache_dir.unwrap_or_else(default_ssd_cache_dir);
+            rt.enable_persistent_cache(&cache_root, options.max_cache_disk_bytes)?;
+        }
+        Ok(rt)
     }
 
     /// Creates a test runtime with synthetic GPU weights, allowing E2E execution of
@@ -178,9 +241,28 @@ impl EngineRuntime {
         shader_dir: &Path,
         tokenizer: Arc<VyomTokenizer>,
     ) -> Result<Self, String> {
-        let executor = MetalExecutor::new(&descriptor, shader_dir, None, 512, 16)
-            .map_err(|err| format!("unable to initialize synthetic Metal executor: {err}"))?;
-        let kv_mgr = PagedKvCacheManager::new(512, 128, 16);
+        Self::new_synthetic_with_options(descriptor, shader_dir, tokenizer, 512, false)
+    }
+
+    /// Creates a synthetic test runtime with configurable KV block count and BF16/INT8 KV mode.
+    pub fn new_synthetic_with_options(
+        descriptor: ModelArchDescriptor,
+        shader_dir: &Path,
+        tokenizer: Arc<VyomTokenizer>,
+        num_kv_blocks: u32,
+        kv_quant_int8: bool,
+    ) -> Result<Self, String> {
+        let num_kv_blocks = num_kv_blocks.max(1);
+        let executor = MetalExecutor::new_with_kv_quant(
+            &descriptor,
+            shader_dir,
+            None,
+            num_kv_blocks,
+            16,
+            kv_quant_int8,
+        )
+        .map_err(|err| format!("unable to initialize synthetic Metal executor: {err}"))?;
+        let kv_mgr = PagedKvCacheManager::new(num_kv_blocks, 128, 16);
         let scheduler = OrcaMachineScheduler::new(
             InstanceRole::ColocatedHybrid,
             descriptor.layers.len() as u32,
@@ -203,8 +285,12 @@ impl EngineRuntime {
             draft_rng: DeterministicRng::new(0xCAFEBABE),
             decode_plan_workspace: FlashInferSchedulePlan::empty(),
             metrics: Arc::new(ServerMetrics::default()),
+            checkpoint_dir: None,
+            ssd_cache: None,
+            ssd_cache_hit_blocks: 0,
             last_synced_radix_hits: 0,
             last_synced_radix_total: 0,
+            last_synced_ssd_hits: 0,
             total_tokens_emitted: 0,
             spec_steps: 0,
             total_drafted: 0,
@@ -389,11 +475,12 @@ impl EngineRuntime {
         Ok(())
     }
 
-    /// Attaches a shared `ServerMetrics` instance so Radix cache hit telemetry is exposed via `/metrics`.
+    /// Attaches a shared `ServerMetrics` instance so Radix and SSD cache telemetry is exposed via `/metrics`.
     pub fn attach_metrics(&mut self, metrics: Arc<ServerMetrics>) {
         self.metrics = metrics;
         self.last_synced_radix_hits = 0;
         self.last_synced_radix_total = 0;
+        self.last_synced_ssd_hits = 0;
         self.sync_radix_metrics();
     }
 
@@ -414,13 +501,170 @@ impl EngineRuntime {
                 .fetch_add(delta_total, Ordering::Relaxed);
             self.last_synced_radix_total = total;
         }
+        let ssd_hits = self.ssd_cache_hit_blocks;
+        let delta_ssd = ssd_hits.saturating_sub(self.last_synced_ssd_hits);
+        if delta_ssd > 0 {
+            self.metrics
+                .ssd_cache_hit_blocks
+                .fetch_add(delta_ssd, Ordering::Relaxed);
+            self.last_synced_ssd_hits = ssd_hits;
+        }
     }
 
-    /// Toggles per-head INT8 KV-cache compression on the primary executor (2x KV compression).
+    /// Maximum context tokens configured for this runtime's GPU KV pool.
+    #[inline]
+    pub fn max_context_tokens(&self) -> u32 {
+        self.executor
+            .num_kv_blocks
+            .saturating_mul(self.executor.block_size_tokens)
+    }
+
+    /// Enables persistent content-addressed SSD Radix prefix caching under `cache_root`.
+    pub fn enable_persistent_cache(
+        &mut self,
+        cache_root: &Path,
+        max_disk_bytes: u64,
+    ) -> Result<(), String> {
+        if max_disk_bytes == 0 {
+            self.ssd_cache = None;
+            return Ok(());
+        }
+        let block_size = self.executor.block_size_tokens;
+        let key = compute_model_cache_key(
+            &self.descriptor,
+            block_size,
+            self.executor.kv_quant_int8,
+            self.checkpoint_dir.as_deref(),
+        );
+        let cache = SsdPrefixCache::open(cache_root, key, block_size, max_disk_bytes)
+            .map_err(|e| format!("failed to open SSD prefix cache: {e}"))?;
+        self.ssd_cache = Some(cache);
+        Ok(())
+    }
+
+    /// Toggles per-head INT8 KV-cache compression on the primary executor (2x KV compression),
+    /// re-keying `ssd_cache` automatically if active so BF16 and INT8 entries never collide.
     pub fn set_kv_quant_int8(&mut self, enabled: bool) -> Result<(), String> {
         self.executor
             .set_kv_quant_int8(enabled)
-            .map_err(|e| format!("failed to toggle INT8 KV quantization: {e}"))
+            .map_err(|e| format!("failed to toggle INT8 KV quantization: {e}"))?;
+        if let Some(existing) = self.ssd_cache.take() {
+            let root = existing.cache_root().to_path_buf();
+            let max_disk = existing.max_disk_bytes();
+            self.enable_persistent_cache(&root, max_disk)?;
+        }
+        Ok(())
+    }
+
+    fn persist_newly_committed_blocks(&self, blocks: Vec<(u64, Vec<u32>, u32)>) {
+        let Some(ssd_cache) = self.ssd_cache.as_ref().filter(|c| c.is_enabled()) else {
+            return;
+        };
+        for (prefix_hash, block_tokens, phys_blk) in blocks {
+            if ssd_cache.contains_block(prefix_hash) {
+                continue;
+            }
+            if let Ok(payload) = self
+                .executor
+                .export_kv_block_bytes(&self.descriptor, phys_blk)
+            {
+                let _ = ssd_cache.save_block(prefix_hash, &block_tokens, &payload);
+            }
+        }
+    }
+
+    /// Restores missing prefix KV blocks from SSD into GPU memory right before `schedule_next_iteration()`.
+    /// Pins existing RAM prefix blocks AND newly restored SSD blocks in `pinned_guards` (`ref_count >= 1`)
+    /// so `allocate_block_or_evict()` can never evict an ancestor block mid-restore.
+    fn restore_ssd_prefix_before_schedule(&mut self) -> Vec<u32> {
+        let Some(ssd_enabled) = self.ssd_cache.as_ref().map(|c| c.is_enabled()) else {
+            return Vec::new();
+        };
+        if !ssd_enabled {
+            return Vec::new();
+        }
+        let Some(prompt) = self
+            .scheduler
+            .peek_next_pending_prompt()
+            .map(|p| p.to_vec())
+        else {
+            return Vec::new();
+        };
+        let blk_sz = self.scheduler.kv_manager.gpu_allocator.block_size_tokens() as usize;
+        if blk_sz == 0 || prompt.len() <= blk_sz {
+            return Vec::new();
+        }
+
+        let ram_blocks = self.scheduler.kv_manager.ram_matched_full_blocks(&prompt);
+        if (ram_blocks + 1) * blk_sz >= prompt.len() {
+            return Vec::new();
+        }
+
+        // Guardrail 1: Pin all existing RAM prefix blocks first so empty `free_list` eviction
+        // during SSD restore can never evict `0..ram_blocks`.
+        let (mut pinned_guards, _) = match self
+            .scheduler
+            .kv_manager
+            .radix_cache
+            .match_prefix(&prompt, &mut self.scheduler.kv_manager.gpu_allocator)
+        {
+            Ok(res) => res,
+            Err(_) => return Vec::new(),
+        };
+
+        let hashes = compute_prefix_hashes(&prompt, blk_sz);
+        let total_needed_blocks = prompt.len().div_ceil(blk_sz);
+        let payload_len = self.executor.kv_block_payload_bytes(&self.descriptor);
+
+        for (blk_idx, &prefix_hash) in hashes.iter().enumerate().skip(pinned_guards.len()) {
+            if (blk_idx + 1) * blk_sz >= prompt.len() {
+                break;
+            }
+            let remaining_suffix = total_needed_blocks.saturating_sub(blk_idx + 1);
+            if self
+                .scheduler
+                .kv_manager
+                .gpu_allocator
+                .num_available_blocks()
+                < 1 + remaining_suffix
+            {
+                break;
+            }
+
+            let chunk = &prompt[blk_idx * blk_sz..(blk_idx + 1) * blk_sz];
+            let Some(payload) = self
+                .ssd_cache
+                .as_ref()
+                .and_then(|c| c.load_block(prefix_hash, chunk, payload_len).ok().flatten())
+            else {
+                break;
+            };
+
+            let Ok(phys_blk) = self.scheduler.kv_manager.allocate_block_or_evict() else {
+                break;
+            };
+            pinned_guards.push(phys_blk);
+
+            if self
+                .executor
+                .import_kv_block_bytes(&self.descriptor, phys_blk, &payload)
+                .is_err()
+                || self
+                    .scheduler
+                    .kv_manager
+                    .insert_restored_prefix_block(
+                        &prompt[..(blk_idx + 1) * blk_sz],
+                        phys_blk,
+                        prefix_hash,
+                    )
+                    .is_err()
+            {
+                break;
+            }
+            self.ssd_cache_hit_blocks += 1;
+        }
+
+        pinned_guards
     }
 
     #[inline]
@@ -973,10 +1217,13 @@ impl EngineRuntime {
         } else {
             if let Some(ctx) = self.scheduler.context_tokens(req_id) {
                 let computed_len = pos + 1 + committed_bonus.len();
-                let _ =
-                    self.scheduler
-                        .kv_manager
-                        .commit_computed_prefix(req_id, &ctx, computed_len);
+                if let Ok(newly) = self
+                    .scheduler
+                    .kv_manager
+                    .commit_computed_prefix_returning_new(req_id, &ctx, computed_len)
+                {
+                    self.persist_newly_committed_blocks(newly);
+                }
             }
             if let Some(dflash) = self.dflash_drafter.as_mut() {
                 dflash.record_pending_target_hidden(req_id, pos as u32, 1 + committed_bonus.len());
@@ -1018,7 +1265,17 @@ impl EngineRuntime {
         &mut self,
         active_streams: &mut HashMap<u64, ActiveStreamState>,
     ) -> bool {
-        let Some(batch) = self.scheduler.schedule_next_iteration().ok().flatten() else {
+        let pinned_guards = self.restore_ssd_prefix_before_schedule();
+        let schedule_res = self.scheduler.schedule_next_iteration();
+        for guard_blk in pinned_guards {
+            let _ = self
+                .scheduler
+                .kv_manager
+                .gpu_allocator
+                .free_block(guard_blk);
+        }
+        let Some(batch) = schedule_res.ok().flatten() else {
+            self.sync_radix_metrics();
             return false;
         };
         self.sync_radix_metrics();
@@ -1238,16 +1495,17 @@ impl EngineRuntime {
             }
         }
 
+        let mut newly_committed_ssd = Vec::new();
         for &req_id in &decode_req_ids {
             if let (Some(ctx), Some(seq_len)) = (
                 self.scheduler.context_tokens(req_id),
                 self.scheduler.kv_manager.sequence_len(req_id),
-            ) {
-                let _ = self.scheduler.kv_manager.commit_computed_prefix(
-                    req_id,
-                    &ctx,
-                    seq_len as usize,
-                );
+            ) && let Ok(newly) = self
+                .scheduler
+                .kv_manager
+                .commit_computed_prefix_returning_new(req_id, &ctx, seq_len as usize)
+            {
+                newly_committed_ssd.extend(newly);
             }
         }
 
@@ -1256,6 +1514,8 @@ impl EngineRuntime {
             .scheduler
             .commit_iteration_outputs(&primary_outputs, current_timestamp_us())
         {
+            newly_committed_ssd.extend(self.scheduler.take_newly_committed_prefix_blocks());
+            self.persist_newly_committed_blocks(newly_committed_ssd);
             for &(req_id, primary_tok) in &primary_outputs {
                 if client_visible_tokens.get(&req_id) == Some(&true)
                     && let Some(state) = active_streams.get(&req_id)
