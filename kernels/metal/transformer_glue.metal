@@ -106,6 +106,39 @@ struct TreeKvCopyParams {
     uint _pad;
 };
 
+struct HiddenCaptureParams {
+    uint num_tokens;
+    uint hidden_size;
+    uint src_row_offset;
+    uint slot_idx;
+    uint num_captured_layers;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+struct DFlash2ConvParams {
+    uint num_tokens;
+    uint hidden_size;
+    uint conv_group_size;
+    uint num_groups;
+    uint has_prev_state;
+    uint has_base_kernel;
+    uint k_row_stride; // 0 = broadcast per-group across positions, else [num_tokens, k_row_stride]
+    uint k0_offset;
+    uint k1_offset;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+struct Bf16LinearParams {
+    uint m;
+    uint n;
+    uint k;
+    uint has_bias;
+};
+
 inline float bf16_to_f32(ushort bits) {
     return as_type<float>(uint(bits) << 16);
 }
@@ -1099,4 +1132,114 @@ kernel void copy_tree_kv_layer_bf16(
     const uint dst_idx = node * params.dst_node_stride + col;
     dst_k[dst_idx] = src_k[src_idx];
     dst_v[dst_idx] = src_v[src_idx];
+}
+
+// ============================================================================
+// 9. Target Hidden-State Capture & DFlash 2 Kernels
+// ============================================================================
+
+/// Copies [num_tokens, hidden_size] post-MLP residual rows into an interleaved
+/// [16, num_captured_layers, hidden_size] BF16 buffer so each token's multi-layer
+/// target representation is contiguous along `[num_captured_layers * hidden_size]`.
+/// Grid: (ceil(hidden_size / 256), num_tokens, 1), Threads: (256, 1, 1).
+kernel void copy_hidden_slice_bf16(
+    device const ushort*           src_residual [[buffer(0)]],
+    device ushort*                 dst_captured [[buffer(1)]],
+    constant HiddenCaptureParams&  params       [[buffer(2)]],
+    uint2                          tgp_id       [[threadgroup_position_in_grid]],
+    uint                           tid          [[thread_index_in_threadgroup]]
+) {
+    const uint tok = tgp_id.y;
+    const uint col = tgp_id.x * 256u + tid;
+    if (tok >= params.num_tokens || col >= params.hidden_size) {
+        return;
+    }
+    const uint src_idx = (params.src_row_offset + tok) * params.hidden_size + col;
+    const uint dst_idx = (tok * params.num_captured_layers + params.slot_idx) * params.hidden_size + col;
+    dst_captured[dst_idx] = src_residual[src_idx];
+}
+
+/// DFlash 2 two-tap grouped dynamic causal convolution.
+/// Mixes adjacent positions within a draft block along `conv_group_size` channels:
+///   y[pos, d] = eff_k0 * x[pos, d] + eff_k1 * x_prev[d]
+/// where `pos == 0` reads `prev_state[d]` (if `has_prev_state != 0`, else 0) and
+/// `pos > 0` reads `x[pos - 1, d]`.
+/// Grid: (ceil(hidden_size / 256), num_tokens, 1), Threads: (256, 1, 1).
+kernel void dflash2_two_tap_conv_bf16(
+    device const ushort*        x          [[buffer(0)]],
+    device const ushort*        prev_state [[buffer(1)]],
+    device const ushort*        k0_dyn     [[buffer(2)]],
+    device const ushort*        k1_dyn     [[buffer(3)]],
+    device const ushort*        base_k0    [[buffer(4)]],
+    device const ushort*        base_k1    [[buffer(5)]],
+    device ushort*              y_out      [[buffer(6)]],
+    constant DFlash2ConvParams& params     [[buffer(7)]],
+    uint2                       tgp_id     [[threadgroup_position_in_grid]],
+    uint                        tid        [[thread_index_in_threadgroup]]
+) {
+    const uint pos = tgp_id.y;
+    const uint d   = tgp_id.x * 256u + tid;
+    if (pos >= params.num_tokens || d >= params.hidden_size) {
+        return;
+    }
+    const uint g = min(d / max(params.conv_group_size, 1u), max(params.num_groups, 1u) - 1u);
+    const uint k_base = pos * params.k_row_stride;
+    float eff_k0 = bf16_to_f32(k0_dyn[k_base + params.k0_offset + g]);
+    float eff_k1 = bf16_to_f32(k1_dyn[k_base + params.k1_offset + g]);
+    if (params.has_base_kernel != 0u) {
+        eff_k0 += bf16_to_f32(base_k0[d]);
+        eff_k1 += bf16_to_f32(base_k1[d]);
+    }
+
+    const float x_cur = bf16_to_f32(x[pos * params.hidden_size + d]);
+    float x_prev = 0.0f;
+    if (pos > 0u) {
+        x_prev = bf16_to_f32(x[(pos - 1u) * params.hidden_size + d]);
+    } else if (params.has_prev_state != 0u) {
+        x_prev = bf16_to_f32(prev_state[d]);
+    }
+    y_out[pos * params.hidden_size + d] = f32_to_bf16(fma(eff_k0, x_cur, eff_k1 * x_prev));
+}
+
+/// Unquantized BF16 row-major linear GEMM (`Y[m, n] = X[m, k] @ W[n, k]^T + bias[n]`)
+/// for small DFlash2 unquantized projections (`fc`, `kernel_projection`, narrow BF16 layers).
+/// Grid: (ceil(N / 4), M, 1), Threads: (128, 1, 1) (4 SIMDgroups, 1 output row per SIMDgroup).
+kernel void bf16_linear_gemm(
+    device const ushort*       weights [[buffer(0)]],
+    device const ushort*       input_x [[buffer(1)]],
+    device const ushort*       bias    [[buffer(2)]],
+    device ushort*             output  [[buffer(3)]],
+    constant Bf16LinearParams& params  [[buffer(4)]],
+    uint2                      tgp_id  [[threadgroup_position_in_grid]],
+    uint                       simd_id [[simdgroup_index_in_threadgroup]],
+    uint                       lane_id [[thread_index_in_simdgroup]]
+) {
+    const uint n = tgp_id.x * 4u + simd_id;
+    const uint m = tgp_id.y;
+    if (m >= params.m || n >= params.n) {
+        return;
+    }
+
+    device const ushort* x_row = input_x + m * params.k;
+    device const ushort* w_row = weights + n * params.k;
+    float acc = 0.0f;
+    uint k_idx = lane_id * 4u;
+    for (; k_idx + 3u < params.k; k_idx += 128u) {
+        uint2 x_u2 = *reinterpret_cast<device const uint2*>(x_row + k_idx);
+        uint2 w_u2 = *reinterpret_cast<device const uint2*>(w_row + k_idx);
+        acc = fma(as_type<float>((x_u2.x & 0xFFFFu) << 16u), as_type<float>((w_u2.x & 0xFFFFu) << 16u), acc);
+        acc = fma(as_type<float>(x_u2.x & 0xFFFF0000u),      as_type<float>(w_u2.x & 0xFFFF0000u),      acc);
+        acc = fma(as_type<float>((x_u2.y & 0xFFFFu) << 16u), as_type<float>((w_u2.y & 0xFFFFu) << 16u), acc);
+        acc = fma(as_type<float>(x_u2.y & 0xFFFF0000u),      as_type<float>(w_u2.y & 0xFFFF0000u),      acc);
+    }
+    for (uint k_tail = (params.k & ~3u) + lane_id; k_tail < params.k; k_tail += 32u) {
+        acc = fma(bf16_to_f32(x_row[k_tail]), bf16_to_f32(w_row[k_tail]), acc);
+    }
+    float total = simd_sum(acc);
+    if (lane_id == 0u) {
+        if (params.has_bias != 0u) {
+            total += bf16_to_f32(bias[n]);
+        }
+        output[m * params.n + n] = f32_to_bf16(total);
+    }
 }

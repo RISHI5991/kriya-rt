@@ -2325,6 +2325,7 @@ name = "vyom-speculate"
 version = "0.3.0"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror 1.0.69",
  "vyom-core",
 ]

@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use vyom_core::descriptor::ModelArchDescriptor;
 use vyom_core::tokenizer::VyomTokenizer;
 use vyom_kv::bsr_paged::{FlashInferSchedulePlan, PagedKvCacheManager};
+use vyom_metal::dflash2::MetalDFlash2Drafter;
 use vyom_metal::encoder::{MetalExecutor, SamplingConfig};
 use vyom_scheduler::orca_engine::{
     InferenceRequest, InstanceRole, OrcaMachineScheduler, ServiceLevelObjective,
@@ -26,6 +27,7 @@ pub struct EngineRuntime {
     pub prompt_lookup: Option<PromptLookupDrafter>,
     pub prompt_lookup_states: HashMap<u64, PromptLookupState>,
     pub draft_model: Option<(ModelArchDescriptor, Box<MetalExecutor>, PagedKvCacheManager)>,
+    pub dflash_drafter: Option<MetalDFlash2Drafter>,
     pub draft_rng: DeterministicRng,
     pub decode_plan_workspace: FlashInferSchedulePlan,
     pub total_tokens_emitted: usize,
@@ -151,6 +153,7 @@ impl EngineRuntime {
             prompt_lookup: None,
             prompt_lookup_states: HashMap::new(),
             draft_model: None,
+            dflash_drafter: None,
             draft_rng: DeterministicRng::new(0xCAFEBABE),
             decode_plan_workspace: FlashInferSchedulePlan::empty(),
             total_tokens_emitted: 0,
@@ -190,6 +193,7 @@ impl EngineRuntime {
             prompt_lookup: None,
             prompt_lookup_states: HashMap::new(),
             draft_model: None,
+            dflash_drafter: None,
             draft_rng: DeterministicRng::new(0xCAFEBABE),
             decode_plan_workspace: FlashInferSchedulePlan::empty(),
             total_tokens_emitted: 0,
@@ -353,6 +357,29 @@ impl EngineRuntime {
         Ok(())
     }
 
+    /// Attaches a GPU-resident DFlash 2 block-diffusion draft runtime and configures
+    /// target hidden-state capture hooks at `target_layer_ids`.
+    pub fn enable_dflash2_draft(
+        &mut self,
+        shader_dir: &Path,
+        draft_checkpoint_dir: &Path,
+        ctx_tokens: u32,
+    ) -> Result<(), String> {
+        let drafter = MetalDFlash2Drafter::load(
+            shader_dir,
+            draft_checkpoint_dir,
+            &self.descriptor,
+            ctx_tokens,
+        )
+        .map_err(|e| format!("failed to load DFlash 2 draft runtime: {e}"))?;
+        let target_layers = drafter.config.dflash_config.target_layer_ids.clone();
+        self.executor
+            .set_capture_target_layers(target_layers)
+            .map_err(|e| format!("failed to configure target hidden capture: {e}"))?;
+        self.dflash_drafter = Some(drafter);
+        Ok(())
+    }
+
     /// Toggles per-head INT8 KV-cache compression on the primary executor (2x KV compression).
     pub fn set_kv_quant_int8(&mut self, enabled: bool) -> Result<(), String> {
         self.executor
@@ -390,6 +417,9 @@ impl EngineRuntime {
         self.prompt_lookup_states.remove(&req_id);
         if let Some((_, _, draft_kv)) = self.draft_model.as_mut() {
             let _ = draft_kv.free_sequence(req_id);
+        }
+        if let Some(dflash) = self.dflash_drafter.as_mut() {
+            dflash.reset_request(req_id);
         }
     }
 
@@ -440,6 +470,20 @@ impl EngineRuntime {
         };
         if ctx.len() != pos + 1 {
             return (Vec::new(), None);
+        }
+
+        if let Some(dflash) = self.dflash_drafter.as_mut() {
+            let drafted = dflash
+                .draft_block(
+                    &self.executor,
+                    req_id,
+                    current_input_tok,
+                    pos as u32,
+                    max_draft,
+                )
+                .await
+                .unwrap_or_default();
+            return (drafted, None);
         }
 
         if self.draft_model.is_some() {
@@ -725,7 +769,7 @@ impl EngineRuntime {
             .draft_tokens_for_single_pass(req_id, pos, current_input_tok, max_draft)
             .await;
 
-        let min_req = if self.draft_model.is_some() {
+        let min_req = if self.dflash_drafter.is_some() || self.draft_model.is_some() {
             1
         } else {
             self.prompt_lookup
@@ -885,12 +929,17 @@ impl EngineRuntime {
         if finished_bonus.is_some() {
             active_streams.remove(&req_id);
             self.cleanup_request_spec_state(req_id);
-        } else if let (Some((_, _, draft_kv)), Some(base)) =
-            (self.draft_model.as_mut(), prev_draft_prefix_len)
-            && let Some(cur_len) = draft_kv.sequence_len(req_id)
-        {
-            let keep_len = ((base + 1 + committed_bonus.len()) as u32).min(cur_len);
-            let _ = draft_kv.rollback_sequence(req_id, keep_len);
+        } else {
+            if let Some(dflash) = self.dflash_drafter.as_mut() {
+                dflash.record_pending_target_hidden(req_id, pos as u32, 1 + committed_bonus.len());
+            }
+            if let (Some((_, _, draft_kv)), Some(base)) =
+                (self.draft_model.as_mut(), prev_draft_prefix_len)
+                && let Some(cur_len) = draft_kv.sequence_len(req_id)
+            {
+                let keep_len = ((base + 1 + committed_bonus.len()) as u32).min(cur_len);
+                let _ = draft_kv.rollback_sequence(req_id, keep_len);
+            }
         }
 
         Some(true)
@@ -930,7 +979,9 @@ impl EngineRuntime {
             && batch.selective_batch.attention_request_slices.len() == 1
             && !batch.selective_batch.attention_request_slices[0].3
             && self.draft_engine.is_none()
-            && (self.prompt_lookup.is_some() || self.draft_model.is_some());
+            && (self.dflash_drafter.is_some()
+                || self.prompt_lookup.is_some()
+                || self.draft_model.is_some());
 
         if single_decode_spec_active && self.supports_linear_speculation() {
             let (req_id, tok_offset, _num_toks, _) =
@@ -956,6 +1007,8 @@ impl EngineRuntime {
         let mut decode_req_to_output_idx: HashMap<u64, usize> = HashMap::new();
         let mut req_to_root_feature: HashMap<u64, Vec<f32>> = HashMap::new();
 
+        let mut dflash_captured_node: Option<(u64, u32)> = None;
+        let single_req_in_iteration = batch.selective_batch.attention_request_slices.len() == 1;
         let mut prefill_results: Vec<(u64, u32, bool)> = Vec::new();
 
         for (req_id, tok_offset, num_toks, _is_prefill) in
@@ -1022,6 +1075,10 @@ impl EngineRuntime {
                     .await
                 {
                     Ok(target_tok) => {
+                        if single_req_in_iteration && self.dflash_drafter.is_some() {
+                            dflash_captured_node =
+                                Some((*req_id, (start_pos + req_tokens.len() - 1) as u32));
+                        }
                         prefill_results.push((*req_id, target_tok, should_emit));
                     }
                     Err(err) => {
@@ -1042,6 +1099,9 @@ impl EngineRuntime {
                 decode_req_ids.push(*req_id);
                 decode_tokens.push(input_token);
                 decode_positions.push(position);
+                if single_req_in_iteration && self.dflash_drafter.is_some() {
+                    dflash_captured_node = Some((*req_id, position));
+                }
                 decode_samplings.push(samp_cfg);
                 decode_rep_penalties.push(rep_pen);
                 if (rep_pen - 1.0).abs() > 1e-4 {
@@ -1152,6 +1212,12 @@ impl EngineRuntime {
             for done in finished_primary {
                 active_streams.remove(&done.req_id);
                 self.cleanup_request_spec_state(done.req_id);
+            }
+            if let Some((cap_req_id, cap_abs_pos)) = dflash_captured_node
+                && active_streams.contains_key(&cap_req_id)
+                && let Some(dflash) = self.dflash_drafter.as_mut()
+            {
+                dflash.record_pending_target_hidden(cap_req_id, cap_abs_pos, 1);
             }
         }
 
@@ -1681,7 +1747,9 @@ impl EngineRuntime {
             "Generation  : {:4} tokens | Time: {:7.2} ms ({:7.1} tok/s, {:5.2} ms/tok)",
             gen_count, decode_ms, decode_tok_s, tpot_ms
         );
-        if (self.prompt_lookup.is_some() || self.draft_model.is_some())
+        if (self.dflash_drafter.is_some()
+            || self.prompt_lookup.is_some()
+            || self.draft_model.is_some())
             && self.spec_decode_steps > 0
         {
             println!(

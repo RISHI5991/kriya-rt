@@ -7408,7 +7408,7 @@ fn test_step4a_verify_small_m_attention_parity() {
             logit_softcap,
             sliding_window,
             prefix_total_tokens: prefix_total_tokens as u32,
-            _pad: 0,
+            num_splits: 1,
         };
         let b_q = if d == 64 || d == 128 { 8u64 } else { 4u64 };
         let grid = MTLSize::new((num_nodes as u64).div_ceil(b_q), num_kv_heads as u64, 1);
@@ -8225,5 +8225,674 @@ fn test_geglu_extreme_magnitude_no_nan_m1_q4_and_q8() {
         "Extreme GeGLU parity failed: max_err={max_err}, max_rel_err={max_rel_err}, cos_q8={}, cos_q4={}",
         cosine_similarity_f32(&cpu_q8, &gpu_q8),
         cosine_similarity_f32(&cpu_q4, &gpu_q4)
+    );
+}
+
+#[test]
+fn test_step4c_split_k_verify_small_m_zero_nan_and_parity() {
+    use vyom_core::quantizer::{bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits};
+    use vyom_metal::pipeline_cache::MetalPipelineCache;
+    let f32_to_f16_bits = |val: f32| -> u16 {
+        let bits = val.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+        let frac = (bits >> 13) & 0x3FF;
+        if exp <= 0 {
+            sign
+        } else if exp >= 31 {
+            sign | 0x7C00
+        } else {
+            sign | ((exp as u16) << 10) | (frac as u16)
+        }
+    };
+    let Some(device) = Device::system_default() else {
+        if std::env::var("VYOM_REQUIRE_METAL").is_ok() {
+            panic!("VYOM_REQUIRE_METAL set without Metal GPU");
+        }
+        return;
+    };
+    let shader_dir = workspace_kernels_dir();
+    let mut pipelines =
+        MetalPipelineCache::from_shader_dir(device.clone(), &shader_dir).expect("pipeline cache");
+    let queue = device.new_command_queue();
+    let shared = MTLResourceOptions::StorageModeShared;
+
+    // Test all head dims (D=64, 128, 256) in both BF16 and INT8 with num_splits = 4,
+    // prefix_kv_blocks = 12 (192 tokens), and sliding_window = 32 so splits 0..3 are 100% masked out
+    // (must merge with zero NaNs), plus logit_softcap > 0 and non-causal all-true tree mask.
+    for &kv_quant_int8 in &[false, true] {
+        for &(head_dim, num_q_heads, num_kv_heads, m_nodes) in &[
+            (64usize, 4usize, 2usize, 8usize),
+            (128usize, 8usize, 2usize, 8usize),
+            (256usize, 4usize, 2usize, 6usize),
+        ] {
+            let block_tokens = 16usize;
+            let prefix_kv_blocks = 12usize;
+            let prefix_last_len = 14usize;
+            let prefix_total_tokens = (prefix_kv_blocks - 1) * block_tokens + prefix_last_len; // 190
+            let sliding_window = 32u32;
+            let logit_softcap = 30.0f32;
+            let sm_scale = 1.0f32 / (head_dim as f32).sqrt();
+            let num_splits = 4u32;
+            let q_dim = num_q_heads * head_dim;
+            let kv_dim = num_kv_heads * head_dim;
+
+            let q_f32: Vec<f32> = (0..(m_nodes * q_dim))
+                .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.05)
+                .collect();
+            let k_tree_f32: Vec<f32> = (0..(m_nodes * kv_dim))
+                .map(|i| (((i * 13 + 7) % 23) as f32 - 11.0) * 0.05)
+                .collect();
+            let v_tree_f32: Vec<f32> = (0..(m_nodes * kv_dim))
+                .map(|i| (((i * 19 + 5) % 31) as f32 - 15.0) * 0.04)
+                .collect();
+
+            let q_bf16: Vec<u16> = q_f32.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+            let k_tree_bf16: Vec<u16> = k_tree_f32.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+            let v_tree_bf16: Vec<u16> = v_tree_f32.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+
+            let num_phys_blocks = prefix_kv_blocks + 2;
+            let page_indices: Vec<i32> = (0..prefix_kv_blocks)
+                .map(|b| ((prefix_kv_blocks - 1 - b) + 1) as i32)
+                .collect();
+            let total_kv_elems = num_phys_blocks * block_tokens * kv_dim;
+            let mut kv_k_raw_bf16 = vec![0u16; total_kv_elems];
+            let mut kv_v_raw_bf16 = vec![0u16; total_kv_elems];
+            let mut kv_k_i8 = vec![0i8; total_kv_elems];
+            let mut kv_v_i8 = vec![0i8; total_kv_elems];
+            let mut kv_k_scales = vec![0u16; num_phys_blocks * block_tokens * num_kv_heads];
+            let mut kv_v_scales = vec![0u16; num_phys_blocks * block_tokens * num_kv_heads];
+
+            for (log_b, &phys_b) in page_indices.iter().enumerate() {
+                let valid_t = if log_b + 1 == prefix_kv_blocks {
+                    prefix_last_len
+                } else {
+                    block_tokens
+                };
+                for t in 0..valid_t {
+                    for kv_h in 0..num_kv_heads {
+                        let base =
+                            ((phys_b as usize * block_tokens + t) * num_kv_heads + kv_h) * head_dim;
+                        let mut k_max = 1e-6f32;
+                        let mut v_max = 1e-6f32;
+                        let mut k_vals = vec![0.0f32; head_dim];
+                        let mut v_vals = vec![0.0f32; head_dim];
+                        for d in 0..head_dim {
+                            let seed = (log_b * 131 + t * 29 + kv_h * 17 + d * 7) % 37;
+                            let kv = (seed as f32 - 18.0) * 0.04;
+                            let vv = (((seed * 5 + 3) % 41) as f32 - 20.0) * 0.04;
+                            k_vals[d] = kv;
+                            v_vals[d] = vv;
+                            k_max = k_max.max(kv.abs());
+                            v_max = v_max.max(vv.abs());
+                        }
+                        let ks = k_max / 127.0;
+                        let vs = v_max / 127.0;
+                        let s_idx = (phys_b as usize * block_tokens + t) * num_kv_heads + kv_h;
+                        kv_k_scales[s_idx] = f32_to_f16_bits(ks);
+                        kv_v_scales[s_idx] = f32_to_f16_bits(vs);
+                        let ks_q = f16_bits_to_f32(kv_k_scales[s_idx]);
+                        let vs_q = f16_bits_to_f32(kv_v_scales[s_idx]);
+                        for d in 0..head_dim {
+                            kv_k_raw_bf16[base + d] = f32_to_bf16_bits(k_vals[d]);
+                            kv_v_raw_bf16[base + d] = f32_to_bf16_bits(v_vals[d]);
+                            kv_k_i8[base + d] =
+                                (k_vals[d] / ks_q).round().clamp(-127.0, 127.0) as i8;
+                            kv_v_i8[base + d] =
+                                (v_vals[d] / vs_q).round().clamp(-127.0, 127.0) as i8;
+                        }
+                    }
+                }
+            }
+
+            let q_buf = device.new_buffer_with_data(
+                q_bf16.as_ptr() as *const _,
+                (q_bf16.len() * 2) as u64,
+                shared,
+            );
+            let k_buf = device.new_buffer_with_data(
+                k_tree_bf16.as_ptr() as *const _,
+                (k_tree_bf16.len() * 2) as u64,
+                shared,
+            );
+            let v_buf = device.new_buffer_with_data(
+                v_tree_bf16.as_ptr() as *const _,
+                (v_tree_bf16.len() * 2) as u64,
+                shared,
+            );
+            let (kv_k_buf, kv_v_buf) = if kv_quant_int8 {
+                (
+                    device.new_buffer_with_data(
+                        kv_k_i8.as_ptr() as *const _,
+                        kv_k_i8.len() as u64,
+                        shared,
+                    ),
+                    device.new_buffer_with_data(
+                        kv_v_i8.as_ptr() as *const _,
+                        kv_v_i8.len() as u64,
+                        shared,
+                    ),
+                )
+            } else {
+                (
+                    device.new_buffer_with_data(
+                        kv_k_raw_bf16.as_ptr() as *const _,
+                        (kv_k_raw_bf16.len() * 2) as u64,
+                        shared,
+                    ),
+                    device.new_buffer_with_data(
+                        kv_v_raw_bf16.as_ptr() as *const _,
+                        (kv_v_raw_bf16.len() * 2) as u64,
+                        shared,
+                    ),
+                )
+            };
+            let kv_k_scales_buf = device.new_buffer_with_data(
+                kv_k_scales.as_ptr() as *const _,
+                (kv_k_scales.len() * 2) as u64,
+                shared,
+            );
+            let kv_v_scales_buf = device.new_buffer_with_data(
+                kv_v_scales.as_ptr() as *const _,
+                (kv_v_scales.len() * 2) as u64,
+                shared,
+            );
+            let indices_buf = device.new_buffer_with_data(
+                page_indices.as_ptr() as *const _,
+                (page_indices.len() * 4) as u64,
+                shared,
+            );
+            // Non-causal all-true tree mask (exercises bidirectional DFlash 2 block attention + sliding_window!)
+            let tree_mask_u8 = vec![1u8; m_nodes * m_nodes];
+            let tree_mask_buf = device.new_buffer_with_data(
+                tree_mask_u8.as_ptr() as *const _,
+                tree_mask_u8.len() as u64,
+                shared,
+            );
+            let tree_positions: Vec<u32> = (0..m_nodes)
+                .map(|i| prefix_total_tokens as u32 + i as u32)
+                .collect();
+            let tree_pos_buf = device.new_buffer_with_data(
+                tree_positions.as_ptr() as *const _,
+                (tree_positions.len() * 4) as u64,
+                shared,
+            );
+
+            let out_buf = device.new_buffer((m_nodes * q_dim * 2).max(256) as u64, shared);
+            let partial_out_buf =
+                device.new_buffer((m_nodes * 16 * q_dim * 4).max(256) as u64, shared);
+            let partial_lse_buf =
+                device.new_buffer((m_nodes * 16 * num_q_heads * 4).max(256) as u64, shared);
+
+            let params = vyom_metal::encoder::TreeVerifyGqaParams {
+                num_tree_nodes: m_nodes as u32,
+                num_q_heads: num_q_heads as u32,
+                num_kv_heads: num_kv_heads as u32,
+                head_dim: head_dim as u32,
+                block_size_tokens: block_tokens as u32,
+                prefix_kv_blocks: prefix_kv_blocks as u32,
+                prefix_last_len: prefix_last_len as u32,
+                sm_scale,
+                logit_softcap,
+                sliding_window,
+                prefix_total_tokens: prefix_total_tokens as u32,
+                num_splits,
+            };
+
+            let cmd = queue.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            vyom_metal::encoder::MetalExecutor::encode_verify_small_m_attention(
+                &mut pipelines,
+                enc,
+                kv_quant_int8,
+                &q_buf,
+                &k_buf,
+                &v_buf,
+                &kv_k_buf,
+                &kv_v_buf,
+                0,
+                &kv_k_scales_buf,
+                &kv_v_scales_buf,
+                0,
+                &indices_buf,
+                &tree_mask_buf,
+                &tree_pos_buf,
+                &out_buf,
+                &partial_out_buf,
+                &partial_lse_buf,
+                &params,
+            )
+            .expect("encode_verify_small_m_attention");
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+
+            // Exact CPU reference matching GPU BF16 inputs + softcap + sliding_window + bidirectional tree_mask
+            let gqa_ratio = num_q_heads / num_kv_heads;
+            let mut cpu_out = vec![0.0f32; m_nodes * q_dim];
+            for node_i in 0..m_nodes {
+                let q_pos = tree_positions[node_i];
+                for qh in 0..num_q_heads {
+                    let kv_h = qh / gqa_ratio;
+                    let q_slice = &q_bf16[(node_i * q_dim + qh * head_dim)..][..head_dim];
+                    let mut logits = Vec::new();
+                    let mut vs = Vec::new();
+
+                    for (log_b, &phys_b) in page_indices.iter().enumerate() {
+                        let valid_t = if log_b + 1 == prefix_kv_blocks {
+                            prefix_last_len
+                        } else {
+                            block_tokens
+                        };
+                        for t in 0..valid_t {
+                            let k_pos = (log_b * block_tokens + t) as u32;
+                            if q_pos >= k_pos + sliding_window {
+                                continue;
+                            }
+                            let base = ((phys_b as usize * block_tokens + t) * num_kv_heads + kv_h)
+                                * head_dim;
+                            let s_idx = (phys_b as usize * block_tokens + t) * num_kv_heads + kv_h;
+                            let ks = f16_bits_to_f32(kv_k_scales[s_idx]);
+                            let vsc = f16_bits_to_f32(kv_v_scales[s_idx]);
+                            let mut dot = 0.0f32;
+                            let mut vv = vec![0.0f32; head_dim];
+                            for d in 0..head_dim {
+                                let kv = if kv_quant_int8 {
+                                    kv_k_i8[base + d] as f32 * ks
+                                } else {
+                                    bf16_bits_to_f32(kv_k_raw_bf16[base + d])
+                                };
+                                vv[d] = if kv_quant_int8 {
+                                    kv_v_i8[base + d] as f32 * vsc
+                                } else {
+                                    bf16_bits_to_f32(kv_v_raw_bf16[base + d])
+                                };
+                                dot += bf16_bits_to_f32(q_slice[d]) * kv;
+                            }
+                            let mut sc = dot * sm_scale;
+                            sc = logit_softcap * (sc / logit_softcap).tanh();
+                            logits.push(sc);
+                            vs.push(vv);
+                        }
+                    }
+                    for node_j in 0..m_nodes {
+                        if tree_mask_u8[node_i * m_nodes + node_j] == 0 {
+                            continue;
+                        }
+                        let k_pos = tree_positions[node_j];
+                        if k_pos + sliding_window <= q_pos {
+                            continue;
+                        }
+                        let base = (node_j * num_kv_heads + kv_h) * head_dim;
+                        let mut dot = 0.0f32;
+                        let mut vv = vec![0.0f32; head_dim];
+                        for d in 0..head_dim {
+                            let kv = bf16_bits_to_f32(k_tree_bf16[base + d]);
+                            vv[d] = bf16_bits_to_f32(v_tree_bf16[base + d]);
+                            dot += bf16_bits_to_f32(q_slice[d]) * kv;
+                        }
+                        let mut sc = dot * sm_scale;
+                        sc = logit_softcap * (sc / logit_softcap).tanh();
+                        logits.push(sc);
+                        vs.push(vv);
+                    }
+                    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let exps: Vec<f32> = logits.iter().map(|&x| (x - max_l).exp()).collect();
+                    let sum_e: f32 = exps.iter().sum();
+                    for (idx, w) in exps.iter().enumerate() {
+                        let p = *w / sum_e;
+                        for d in 0..head_dim {
+                            cpu_out[node_i * q_dim + qh * head_dim + d] += p * vs[idx][d];
+                        }
+                    }
+                }
+            }
+
+            let gpu_raw = unsafe {
+                std::slice::from_raw_parts(out_buf.contents() as *const u16, m_nodes * q_dim)
+            };
+            let gpu_out: Vec<f32> = gpu_raw.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+            for (idx, &v) in gpu_out.iter().enumerate() {
+                assert!(
+                    v.is_finite(),
+                    "Split-K verify_small_m produced NaN/Inf at idx={idx} (D={head_dim}, int8={kv_quant_int8})"
+                );
+            }
+            let cos = cosine_similarity_f32(&cpu_out, &gpu_out);
+            let max_err = cpu_out
+                .iter()
+                .zip(gpu_out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let min_cos = if kv_quant_int8 { 0.999 } else { 0.9999 };
+            assert!(
+                cos > min_cos && max_err < 0.05,
+                "Split-K verify_small_m parity failed (D={head_dim}, int8={kv_quant_int8}): cos={cos}, max_err={max_err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_step4c_dflash2_two_tap_conv_bf16_parity() {
+    use vyom_core::quantizer::{bf16_bits_to_f32, f32_to_bf16_bits};
+    use vyom_metal::pipeline_cache::MetalPipelineCache;
+    let Some(device) = Device::system_default() else {
+        if std::env::var("VYOM_REQUIRE_METAL").is_ok() {
+            panic!("VYOM_REQUIRE_METAL set without Metal GPU");
+        }
+        return;
+    };
+    let shader_dir = workspace_kernels_dir();
+    let mut pipelines =
+        MetalPipelineCache::from_shader_dir(device.clone(), &shader_dir).expect("pipeline cache");
+    let queue = device.new_command_queue();
+    let shared = MTLResourceOptions::StorageModeShared;
+
+    let num_tokens = 8usize;
+    let hidden_size = 512usize;
+    let conv_group_size = 16usize;
+    let num_groups = hidden_size / conv_group_size;
+    let k_row_stride = 4 * num_groups;
+
+    let x_bf16: Vec<u16> = (0..(num_tokens * hidden_size))
+        .map(|i| f32_to_bf16_bits((((i * 29 + 5) % 43) as f32 - 21.0) * 0.05))
+        .collect();
+    let prev_bf16: Vec<u16> = (0..hidden_size)
+        .map(|i| f32_to_bf16_bits((((i * 19 + 11) % 37) as f32 - 18.0) * 0.06))
+        .collect();
+    let dyn_k_bf16: Vec<u16> = (0..(num_tokens * k_row_stride))
+        .map(|i| f32_to_bf16_bits((((i * 13 + 7) % 23) as f32 - 11.0) * 0.08))
+        .collect();
+    let base_k0_bf16: Vec<u16> = (0..hidden_size)
+        .map(|i| f32_to_bf16_bits((((i * 7 + 3) % 19) as f32 - 9.0) * 0.04))
+        .collect();
+    let base_k1_bf16: Vec<u16> = (0..hidden_size)
+        .map(|i| f32_to_bf16_bits((((i * 11 + 2) % 17) as f32 - 8.0) * 0.04))
+        .collect();
+
+    let x_buf = device.new_buffer_with_data(
+        x_bf16.as_ptr() as *const _,
+        (x_bf16.len() * 2) as u64,
+        shared,
+    );
+    let prev_buf = device.new_buffer_with_data(
+        prev_bf16.as_ptr() as *const _,
+        (prev_bf16.len() * 2) as u64,
+        shared,
+    );
+    let dyn_buf = device.new_buffer_with_data(
+        dyn_k_bf16.as_ptr() as *const _,
+        (dyn_k_bf16.len() * 2) as u64,
+        shared,
+    );
+    let base0_buf = device.new_buffer_with_data(
+        base_k0_bf16.as_ptr() as *const _,
+        (base_k0_bf16.len() * 2) as u64,
+        shared,
+    );
+    let base1_buf = device.new_buffer_with_data(
+        base_k1_bf16.as_ptr() as *const _,
+        (base_k1_bf16.len() * 2) as u64,
+        shared,
+    );
+    let y_buf = device.new_buffer((num_tokens * hidden_size * 2) as u64, shared);
+
+    for &(has_prev, has_base) in &[(1u32, 1u32), (0u32, 0u32)] {
+        let params = vyom_metal::encoder::DFlash2ConvParams {
+            num_tokens: num_tokens as u32,
+            hidden_size: hidden_size as u32,
+            conv_group_size: conv_group_size as u32,
+            num_groups: num_groups as u32,
+            has_prev_state: has_prev,
+            has_base_kernel: has_base,
+            k_row_stride: k_row_stride as u32,
+            k0_offset: num_groups as u32,
+            k1_offset: (2 * num_groups) as u32,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        vyom_metal::encoder::MetalExecutor::encode_dflash2_two_tap_conv_bf16(
+            &mut pipelines,
+            enc,
+            &x_buf,
+            (has_prev != 0).then_some(&prev_buf),
+            &dyn_buf,
+            &dyn_buf,
+            (has_base != 0).then_some(&base0_buf),
+            0,
+            (has_base != 0).then_some(&base1_buf),
+            0,
+            &y_buf,
+            &params,
+        )
+        .expect("encode_dflash2_two_tap_conv_bf16");
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let mut cpu = Vec::with_capacity(num_tokens * hidden_size);
+        for pos in 0..num_tokens {
+            let kb = pos * k_row_stride;
+            for d in 0..hidden_size {
+                let g = (d / conv_group_size).min(num_groups - 1);
+                let mut ek0 = bf16_bits_to_f32(dyn_k_bf16[kb + num_groups + g]);
+                let mut ek1 = bf16_bits_to_f32(dyn_k_bf16[kb + 2 * num_groups + g]);
+                if has_base != 0 {
+                    ek0 += bf16_bits_to_f32(base_k0_bf16[d]);
+                    ek1 += bf16_bits_to_f32(base_k1_bf16[d]);
+                }
+                let x_cur = bf16_bits_to_f32(x_bf16[pos * hidden_size + d]);
+                let x_prev = if pos > 0 {
+                    bf16_bits_to_f32(x_bf16[(pos - 1) * hidden_size + d])
+                } else if has_prev != 0 {
+                    bf16_bits_to_f32(prev_bf16[d])
+                } else {
+                    0.0
+                };
+                cpu.push(ek0 * x_cur + ek1 * x_prev);
+            }
+        }
+
+        let gpu_raw = unsafe {
+            std::slice::from_raw_parts(y_buf.contents() as *const u16, num_tokens * hidden_size)
+        };
+        let gpu: Vec<f32> = gpu_raw.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+        let cos = cosine_similarity_f32(&cpu, &gpu);
+        let max_err = cpu
+            .iter()
+            .zip(gpu.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            cos > 0.9999 && max_err < 0.02,
+            "dflash2_two_tap_conv_bf16 parity failed (prev={has_prev}, base={has_base}): cos={cos}, max_err={max_err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_step4c_target_hidden_capture_hook_exactness() {
+    use vyom_core::descriptor::ModelArchDescriptor;
+    use vyom_core::quantizer::f32_to_bf16_bits;
+    use vyom_metal::pipeline_cache::MetalPipelineCache;
+    let Some(device) = Device::system_default() else {
+        if std::env::var("VYOM_REQUIRE_METAL").is_ok() {
+            panic!("VYOM_REQUIRE_METAL set without Metal GPU");
+        }
+        return;
+    };
+    let shader_dir = workspace_kernels_dir();
+    let mut pipelines =
+        MetalPipelineCache::from_shader_dir(device.clone(), &shader_dir).expect("pipeline cache");
+    let queue = device.new_command_queue();
+    let shared = MTLResourceOptions::StorageModeShared;
+
+    // 1. Direct bit-exact parity of copy_hidden_slice_bf16 for multi-node, multi-layer capture.
+    let h = 256usize;
+    let m = 4usize;
+    let slots = 3usize;
+    let src_offset = 2usize;
+    let src_rows = src_offset + m;
+    let src_bf16: Vec<u16> = (0..(src_rows * h))
+        .map(|i| f32_to_bf16_bits(((i % 53) as f32 - 26.0) * 0.1))
+        .collect();
+    let src_buf = device.new_buffer_with_data(
+        src_bf16.as_ptr() as *const _,
+        (src_bf16.len() * 2) as u64,
+        shared,
+    );
+    let dst_buf = device.new_buffer((16 * slots * h * 2) as u64, shared);
+    let cap_params = vyom_metal::encoder::HiddenCaptureParams {
+        num_tokens: m as u32,
+        src_row_offset: src_offset as u32,
+        hidden_size: h as u32,
+        num_captured_layers: slots as u32,
+        slot_idx: 1,
+        _pad0: 0,
+        _pad1: 0,
+        _pad2: 0,
+    };
+    let cmd = queue.new_command_buffer();
+    let enc = cmd.new_compute_command_encoder();
+    let pso = pipelines
+        .get_or_compile("copy_hidden_slice_bf16")
+        .expect("copy_hidden_slice_bf16");
+    enc.set_compute_pipeline_state(&pso);
+    enc.set_buffer(0, Some(&src_buf), 0);
+    enc.set_buffer(1, Some(&dst_buf), 0);
+    enc.set_bytes(
+        2,
+        std::mem::size_of::<vyom_metal::encoder::HiddenCaptureParams>() as u64,
+        &cap_params as *const _ as *const _,
+    );
+    enc.dispatch_thread_groups(
+        MTLSize::new(h.div_ceil(256) as u64, m as u64, 1),
+        MTLSize::new(256, 1, 1),
+    );
+    enc.end_encoding();
+    cmd.commit();
+    cmd.wait_until_completed();
+
+    let dst_raw =
+        unsafe { std::slice::from_raw_parts(dst_buf.contents() as *const u16, 16 * slots * h) };
+    for tok in 0..m {
+        for d in 0..h {
+            let expected = src_bf16[(src_offset + tok) * h + d];
+            let actual = dst_raw[(tok * slots + 1) * h + d];
+            assert_eq!(
+                expected, actual,
+                "copy_hidden_slice_bf16 mismatch at tok={tok}, d={d}"
+            );
+        }
+    }
+
+    // 2. Executor hook lifecycle & end-to-end prefill/tree capture verification
+    let mut desc = ModelArchDescriptor::llama_3_2_3b();
+    desc.hidden_size = 512;
+    desc.vocab_size = 64;
+    desc.max_position_embeddings = 256;
+    desc.layers.truncate(4);
+    for l in &mut desc.layers {
+        l.seq_mixer = vyom_core::descriptor::SequenceMixerDescriptor::GroupedQueryAttention {
+            num_q_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 128,
+            pos_encoding: vyom_core::descriptor::PositionalEncoding::RoPE {
+                theta: 500_000.0,
+                rotary_dim: 128,
+                interleaved: false,
+                scaling_factor: 1.0,
+            },
+            mask_variant: vyom_core::descriptor::AttentionMaskVariant::Causal,
+            qk_norm: None,
+            qkv_bias: false,
+            attn_logit_softcap: None,
+            split_k_decode_threshold: 128,
+        };
+        l.channel_mixer = vyom_core::descriptor::ChannelMixerDescriptor::DenseMlp {
+            intermediate_size: 1024,
+            activation: vyom_core::descriptor::ActivationVariant::SwiGLU,
+            use_bias: false,
+        };
+    }
+
+    let mut executor = vyom_metal::encoder::MetalExecutor::new(&desc, &shader_dir, None, 32, 16)
+        .expect("executor");
+    assert!(
+        executor.captured_hidden_buf.is_none(),
+        "empty capture_target_layers must allocate zero bytes"
+    );
+    executor
+        .set_capture_target_layers(vec![1, 3])
+        .expect("enable capture");
+    assert!(executor.captured_hidden_buf.is_some());
+    executor
+        .set_capture_target_layers(vec![])
+        .expect("disable capture");
+    assert!(executor.captured_hidden_buf.is_none());
+
+    // Re-enable for prefill & tree pass verification
+    executor
+        .set_capture_target_layers(vec![1, 3])
+        .expect("re-enable capture");
+    let mut kv_mgr = vyom_kv::bsr_paged::PagedKvCacheManager::new(32, 64, 16);
+    let prompt = [1u32, 2, 3, 4, 5, 6];
+    kv_mgr.allocate_sequence(1, &prompt).expect("alloc seq");
+    let prefill_plan = kv_mgr
+        .build_deduplicated_prefill_layout(1, 0, prompt.len() as u32, 64)
+        .expect("prefill plan");
+    let samp = vyom_metal::encoder::SamplingConfig {
+        vocab_size: desc.vocab_size,
+        greedy: 1,
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 0,
+        rng_seed: 0,
+    };
+    let positions: Vec<u32> = (0..prompt.len() as u32).collect();
+    let _tok = executor
+        .forward_prefill_batch(&desc, &prompt, &positions, &prefill_plan, samp)
+        .await
+        .expect("prefill");
+    for slot_idx in 0..2 {
+        let cap = executor
+            .read_captured_hidden_slice(0, slot_idx)
+            .expect("prefill captured hidden");
+        assert_eq!(cap.len(), 512);
+        assert!(cap.iter().all(|v| v.is_finite()));
+        assert!(cap.iter().any(|v| v.abs() > 1e-6));
+    }
+
+    // Tree pass with 3 candidate tokens must populate nodes 0..3 across both captured slots
+    kv_mgr.append_token_slot(1).expect("append");
+    let prefix_plan = kv_mgr
+        .build_prefix_schedule_plan(1, prompt.len() as u32, 64)
+        .expect("prefix plan");
+    let tree_tokens = [7u32, 8, 9];
+    let tree_mask = vec![true, false, false, true, true, false, true, true, true];
+    let tree_pos = [6u32, 7, 8];
+    let _tree_out = executor
+        .forward_tree_verify_greedy(&desc, &prefix_plan, &tree_tokens, &tree_mask, &tree_pos)
+        .await
+        .expect("tree verify greedy");
+    for node_idx in 0..3 {
+        for slot_idx in 0..2 {
+            let cap = executor
+                .read_captured_hidden_slice(node_idx, slot_idx)
+                .expect("tree captured hidden");
+            assert_eq!(cap.len(), 512);
+            assert!(cap.iter().all(|v| v.is_finite()));
+            assert!(cap.iter().any(|v| v.abs() > 1e-6));
+        }
+    }
+    let layer1_node0 = executor.read_captured_hidden_slice(0, 0).unwrap();
+    let layer3_node0 = executor.read_captured_hidden_slice(0, 1).unwrap();
+    assert_ne!(
+        layer1_node0, layer3_node0,
+        "distinct target layers must record distinct residuals"
     );
 }

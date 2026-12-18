@@ -235,7 +235,12 @@ async fn run_greedy_tokens(
     out
 }
 
-async fn verify_exactness_for_config(desc: ModelArchDescriptor, kv_quant_int8: bool) {
+async fn verify_exactness_for_config(
+    desc: ModelArchDescriptor,
+    kv_quant_int8: bool,
+    seed_mul: u32,
+    seed_add: u32,
+) {
     let shader_dir = workspace_kernels_dir();
     let tokenizer = build_synthetic_tokenizer(desc.vocab_size as usize);
 
@@ -244,7 +249,7 @@ async fn verify_exactness_for_config(desc: ModelArchDescriptor, kv_quant_int8: b
     // prompt-lookup acceptance across a full 140-token generation!
     let mut seed_prompt = Vec::with_capacity(32);
     for i in 0..32u32 {
-        seed_prompt.push((i * 5 + 3) % (desc.vocab_size - 2) + 1);
+        seed_prompt.push((i * seed_mul + seed_add) % (desc.vocab_size - 2) + 1);
     }
     let Ok(mut probe_rt) =
         EngineRuntime::new_synthetic(desc.clone(), &shader_dir, tokenizer.clone())
@@ -293,13 +298,13 @@ async fn verify_exactness_for_config(desc: ModelArchDescriptor, kv_quant_int8: b
 #[tokio::test]
 async fn test_prompt_lookup_1pass_greedy_exactness_d128_qwen_bf16_and_int8() {
     let desc = make_qwen_d128_descriptor(64);
-    verify_exactness_for_config(desc.clone(), false).await;
-    verify_exactness_for_config(desc, true).await;
+    verify_exactness_for_config(desc.clone(), false, 7, 11).await;
+    verify_exactness_for_config(desc, true, 7, 11).await;
 }
 
 #[tokio::test]
 async fn test_prompt_lookup_1pass_greedy_exactness_d256_spark_sliding_bf16_and_int8() {
     let desc = make_spark_d256_sliding_descriptor(64);
-    verify_exactness_for_config(desc.clone(), false).await;
-    verify_exactness_for_config(desc, true).await;
+    verify_exactness_for_config(desc.clone(), false, 5, 3).await;
+    verify_exactness_for_config(desc, true, 5, 3).await;
 }

@@ -2279,7 +2279,7 @@ struct TreeVerifyGqaParams {
     float logit_softcap;     // > 0.0 if soft-capping enabled, else 0.0
     uint sliding_window;     // > 0 for sliding-window causal attention, 0 = full causal
     uint prefix_total_tokens;// Total historical prefix tokens
-    uint _pad;
+    uint num_splits;         // Split-K factor across prefix KV blocks (<= 16; 0/1 = single-pass)
 };
 
 struct ScatterAcceptedKvEntry {
@@ -2452,7 +2452,7 @@ inline void verify_small_m_attend_tree_bf16(
         for (uint i = 0u; i < B_Q; ++i) {
             vis[i] = q_valid[i]
                 && (tree_mask[q_pos[i] * params.num_tree_nodes + node_j] != 0u)
-                && (W == 0u || (k_abs_pos <= q_abs_pos[i] && (k_abs_pos + W) > q_abs_pos[i]));
+                && (W == 0u || (k_abs_pos + W) > q_abs_pos[i]);
             any_visible = any_visible || vis[i];
         }
         if (!any_visible) {
@@ -2995,7 +2995,7 @@ kernel void bsr_paged_gqa_verify_small_m(
             for (uint node_j = 0u; node_j < params.num_tree_nodes; ++node_j) {
                 if (tree_mask[q_pos_single * params.num_tree_nodes + node_j] == 0u) continue;
                 const uint k_abs = tree_positions[node_j];
-                if (W > 0u && (k_abs > q_abs || (k_abs + W) <= q_abs)) continue;
+                if (W > 0u && (k_abs + W) <= q_abs) continue;
                 const uint tree_kv_off = (node_j * params.num_kv_heads + kv_head) * D;
                 float dot = 0.0f;
                 for (uint e = 0u; e < elems_per_lane; ++e) {
@@ -3146,7 +3146,7 @@ kernel void bsr_paged_gqa_verify_small_m_int8(
             for (uint node_j = 0u; node_j < params.num_tree_nodes; ++node_j) {
                 if (tree_mask[q_pos_single * params.num_tree_nodes + node_j] == 0u) continue;
                 const uint k_abs = tree_positions[node_j];
-                if (W > 0u && (k_abs > q_abs || (k_abs + W) <= q_abs)) continue;
+                if (W > 0u && (k_abs + W) <= q_abs) continue;
                 const uint tree_kv_off = (node_j * params.num_kv_heads + kv_head) * D;
                 float dot = 0.0f;
                 for (uint e = 0u; e < elems_per_lane; ++e) {
@@ -3174,6 +3174,768 @@ kernel void bsr_paged_gqa_verify_small_m_int8(
                 if (d < D) tree_out[q_base + d] = f32_to_bf16(out_acc_single[e] * inv_l);
             }
         }
+    }
+}
+
+// ============================================================================
+// 6b. Low-Register Split-K Shared-KV Verification Attention (Task 0 Fix)
+// ============================================================================
+
+template <uint E>
+inline void verify_small_m_part_b_and_finalize_bq2(
+    device const ushort*           tree_k,
+    device const ushort*           tree_v,
+    device const uchar*            tree_mask,
+    device const uint*             tree_positions,
+    device ushort*                 tree_out,
+    device float*                  partial_out,
+    device float*                  partial_lse,
+    constant TreeVerifyGqaParams&  params,
+    uint                           num_splits,
+    uint                           split_idx,
+    uint                           kv_head,
+    uint                           q_head,
+    uint                           d0,
+    uint                           lane_id,
+    uint                           q_pos0,
+    uint                           q_pos1,
+    uint                           q_abs0,
+    uint                           q_abs1,
+    bool                           valid1,
+    thread const float*            q0,
+    thread const float*            q1,
+    thread float*                  out0,
+    thread float*                  out1,
+    thread float&                  m0,
+    thread float&                  l0,
+    thread float&                  m1,
+    thread float&                  l1
+) {
+    const uint D = params.head_dim;
+    const uint W = params.sliding_window;
+
+    if (num_splits == 1u) {
+        for (uint node_j = 0u; node_j < params.num_tree_nodes; ++node_j) {
+            const uint k_abs = tree_positions[node_j];
+            const bool vis0 = (tree_mask[q_pos0 * params.num_tree_nodes + node_j] != 0u) && (W == 0u || (k_abs + W) > q_abs0);
+            const bool vis1 = valid1 && (tree_mask[q_pos1 * params.num_tree_nodes + node_j] != 0u) && (W == 0u || (k_abs + W) > q_abs1);
+            if (!vis0 && !vis1) continue;
+
+            const uint tree_kv_off = (node_j * params.num_kv_heads + kv_head) * D + d0;
+            float k_vec[E];
+            load_bf16_vec<E>(tree_k + tree_kv_off, k_vec);
+            float dot0 = 0.0f, dot1 = 0.0f;
+            #pragma unroll
+            for (uint e = 0u; e < E; ++e) {
+                dot0 = fma(q0[e], k_vec[e], dot0);
+                dot1 = fma(q1[e], k_vec[e], dot1);
+            }
+            float s0 = simd_sum(dot0);
+            float s1 = simd_sum(dot1);
+            if (params.logit_softcap > 0.0f) {
+                s0 = safe_tanh(s0 / params.logit_softcap) * params.logit_softcap;
+                s1 = safe_tanh(s1 / params.logit_softcap) * params.logit_softcap;
+            }
+            float v_vec[E];
+            load_bf16_vec<E>(tree_v + tree_kv_off, v_vec);
+            if (vis0) {
+                float mn = max(m0, s0);
+                float al = (m0 == -INFINITY) ? 0.0f : exp(clamp(m0 - mn, -80.0f, 0.0f));
+                float bt = exp(clamp(s0 - mn, -80.0f, 0.0f));
+                l0 = fma(l0, al, bt);
+                #pragma unroll
+                for (uint e = 0u; e < E; ++e) out0[e] = fma(out0[e], al, bt * v_vec[e]);
+                m0 = mn;
+            }
+            if (vis1) {
+                float mn = max(m1, s1);
+                float al = (m1 == -INFINITY) ? 0.0f : exp(clamp(m1 - mn, -80.0f, 0.0f));
+                float bt = exp(clamp(s1 - mn, -80.0f, 0.0f));
+                l1 = fma(l1, al, bt);
+                #pragma unroll
+                for (uint e = 0u; e < E; ++e) out1[e] = fma(out1[e], al, bt * v_vec[e]);
+                m1 = mn;
+            }
+        }
+        store_bf16_vec<E>(tree_out + (q_pos0 * params.num_q_heads + q_head) * D + d0, out0, 1.0f / max(l0, 1e-12f));
+        if (valid1) {
+            store_bf16_vec<E>(tree_out + (q_pos1 * params.num_q_heads + q_head) * D + d0, out1, 1.0f / max(l1, 1e-12f));
+        }
+    } else {
+        const uint lse_idx0 = ((q_pos0 * params.num_q_heads + q_head) * 16u) + split_idx;
+        const uint pout_base0 = lse_idx0 * D + d0;
+        const bool has0 = (m0 != -INFINITY && l0 > 0.0f);
+        const float inv0 = has0 ? (1.0f / l0) : 0.0f;
+        #pragma unroll
+        for (uint e = 0u; e < E; ++e) {
+            partial_out[pout_base0 + e] = has0 ? (out0[e] * inv0) : 0.0f;
+        }
+        if (lane_id == 0u) {
+            partial_lse[lse_idx0] = has0 ? (m0 + log(l0)) : -INFINITY;
+        }
+        if (valid1) {
+            const uint lse_idx1 = ((q_pos1 * params.num_q_heads + q_head) * 16u) + split_idx;
+            const uint pout_base1 = lse_idx1 * D + d0;
+            const bool has1 = (m1 != -INFINITY && l1 > 0.0f);
+            const float inv1 = has1 ? (1.0f / l1) : 0.0f;
+            #pragma unroll
+            for (uint e = 0u; e < E; ++e) {
+                partial_out[pout_base1 + e] = has1 ? (out1[e] * inv1) : 0.0f;
+            }
+            if (lane_id == 0u) {
+                partial_lse[lse_idx1] = has1 ? (m1 + log(l1)) : -INFINITY;
+            }
+        }
+    }
+}
+
+template <uint E, uint SUB_TOKS>
+inline void verify_small_m_stage1_bf16_bq2_impl(
+    device const ushort*           tree_q,
+    device const ushort*           tree_k,
+    device const ushort*           tree_v,
+    device const ushort*           kv_cache_k,
+    device const ushort*           kv_cache_v,
+    device const int*              page_indices,
+    device const uchar*            tree_mask,
+    device const uint*             tree_positions,
+    device ushort*                 tree_out,
+    device float*                  partial_out,
+    device float*                  partial_lse,
+    constant TreeVerifyGqaParams&  params,
+    threadgroup ushort*            s_k,
+    threadgroup ushort*            s_v,
+    uint3                          tgp_id,
+    uint                           simd_id,
+    uint                           lane_id
+) {
+    const uint kv_head = tgp_id.y;
+    if (kv_head >= params.num_kv_heads) return;
+
+    const uint gqa_ratio = max(params.num_q_heads / max(params.num_kv_heads, 1u), 1u);
+    const uint D = params.head_dim;
+    const uint q_pos0 = tgp_id.x * 2u;
+    if (q_pos0 >= params.num_tree_nodes) return;
+    const uint q_pos1 = q_pos0 + 1u;
+    const bool valid1 = (q_pos1 < params.num_tree_nodes);
+
+    const uint q_abs0 = tree_positions[q_pos0];
+    const uint q_abs1 = valid1 ? tree_positions[q_pos1] : 0u;
+    const uint min_abs_pos = valid1 ? min(q_abs0, q_abs1) : q_abs0;
+    const uint W = params.sliding_window;
+    const uint min_k_pos_tile = (W > 0u && min_abs_pos >= W) ? (min_abs_pos + 1u - W) : 0u;
+
+    const uint d0 = lane_id * E;
+    const bool warp_active = (simd_id < gqa_ratio);
+    const uint q_head = kv_head * gqa_ratio + (warp_active ? simd_id : 0u);
+    const uint tid = simd_id * 32u + lane_id;
+    const uint threads_in_tgp = max(gqa_ratio, 1u) * 32u;
+
+    float q0[E], q1[E], out0[E], out1[E];
+    float m0 = -INFINITY, l0 = 0.0f;
+    float m1 = -INFINITY, l1 = 0.0f;
+
+    if (warp_active) {
+        load_bf16_vec<E>(tree_q + (q_pos0 * params.num_q_heads + q_head) * D + d0, q0);
+        if (valid1) {
+            load_bf16_vec<E>(tree_q + (q_pos1 * params.num_q_heads + q_head) * D + d0, q1);
+        } else {
+            #pragma unroll
+            for (uint e = 0u; e < E; ++e) q1[e] = 0.0f;
+        }
+        #pragma unroll
+        for (uint e = 0u; e < E; ++e) {
+            q0[e] *= params.sm_scale;
+            q1[e] *= params.sm_scale;
+            out0[e] = 0.0f;
+            out1[e] = 0.0f;
+        }
+    } else {
+        #pragma unroll
+        for (uint e = 0u; e < E; ++e) {
+            q0[e] = 0.0f;
+            q1[e] = 0.0f;
+            out0[e] = 0.0f;
+            out1[e] = 0.0f;
+        }
+    }
+
+    const uint page_tokens = max(params.block_size_tokens, 1u);
+    const uint effective_prefix_tokens = (params.prefix_total_tokens > 0u)
+        ? params.prefix_total_tokens
+        : ((params.prefix_kv_blocks > 0u)
+            ? ((params.prefix_kv_blocks - 1u) * page_tokens + params.prefix_last_len)
+            : 0u);
+    const uint num_splits = clamp(params.num_splits, 1u, 16u);
+    const uint split_idx = tgp_id.z;
+    const uint blks_per_split = (params.prefix_kv_blocks + num_splits - 1u) / num_splits;
+    const uint blk_start = min(split_idx * blks_per_split, params.prefix_kv_blocks);
+    const uint blk_end   = min(blk_start + blks_per_split, params.prefix_kv_blocks);
+
+    const uint quads_per_tok = D / 4u;
+    const uint tok_stride = params.num_kv_heads * D;
+
+    for (uint log_blk = blk_start; log_blk < blk_end; ++log_blk) {
+        const uint blk_start_pos = log_blk * page_tokens;
+        if (blk_start_pos >= effective_prefix_tokens) break;
+        const uint blk_valid_tokens = min(effective_prefix_tokens - blk_start_pos, page_tokens);
+        if (blk_valid_tokens == 0u || (blk_start_pos + blk_valid_tokens) <= min_k_pos_tile) continue;
+
+        const uint phys_blk = uint(page_indices[log_blk]);
+        const uint blk_base = ((phys_blk * page_tokens) * params.num_kv_heads + kv_head) * D;
+
+        for (uint sub_tok = 0u; sub_tok < blk_valid_tokens; sub_tok += SUB_TOKS) {
+            const uint tile_toks = min(blk_valid_tokens - sub_tok, SUB_TOKS);
+            if ((blk_start_pos + sub_tok + tile_toks) <= min_k_pos_tile) continue;
+
+            const uint total_quads = tile_toks * quads_per_tok;
+            for (uint quad_idx = tid; quad_idx < total_quads; quad_idx += threads_in_tgp) {
+                uint tok = quad_idx / quads_per_tok;
+                uint d = (quad_idx % quads_per_tok) * 4u;
+                uint dram_offset = blk_base + (sub_tok + tok) * tok_stride + d;
+                uint sram_offset = tok * D + d;
+                *reinterpret_cast<threadgroup uint2*>(s_k + sram_offset) =
+                    *reinterpret_cast<device const uint2*>(kv_cache_k + dram_offset);
+                *reinterpret_cast<threadgroup uint2*>(s_v + sram_offset) =
+                    *reinterpret_cast<device const uint2*>(kv_cache_v + dram_offset);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (warp_active) {
+                for (uint tok = 0u; tok < tile_toks; ++tok) {
+                    const uint token_seq_pos = blk_start_pos + sub_tok + tok;
+                    if (token_seq_pos < min_k_pos_tile) continue;
+                    const uint sram_offset = tok * D + d0;
+
+                    float k_vec[E];
+                    load_bf16_sram<E>(s_k + sram_offset, k_vec);
+
+                    const bool vis0 = token_seq_pos <= q_abs0 && (W == 0u || (token_seq_pos + W) > q_abs0);
+                    const bool vis1 = valid1 && token_seq_pos <= q_abs1 && (W == 0u || (token_seq_pos + W) > q_abs1);
+
+                    float dot0 = 0.0f, dot1 = 0.0f;
+                    #pragma unroll
+                    for (uint e = 0u; e < E; ++e) {
+                        dot0 = fma(q0[e], k_vec[e], dot0);
+                        dot1 = fma(q1[e], k_vec[e], dot1);
+                    }
+                    float s0 = simd_sum(dot0);
+                    float s1 = simd_sum(dot1);
+                    if (params.logit_softcap > 0.0f) {
+                        s0 = safe_tanh(s0 / params.logit_softcap) * params.logit_softcap;
+                        s1 = safe_tanh(s1 / params.logit_softcap) * params.logit_softcap;
+                    }
+
+                    float v_vec[E];
+                    load_bf16_sram<E>(s_v + sram_offset, v_vec);
+
+                    if (vis0) {
+                        float mn = max(m0, s0);
+                        float al = (m0 == -INFINITY) ? 0.0f : exp(clamp(m0 - mn, -80.0f, 0.0f));
+                        float bt = exp(clamp(s0 - mn, -80.0f, 0.0f));
+                        l0 = fma(l0, al, bt);
+                        #pragma unroll
+                        for (uint e = 0u; e < E; ++e) out0[e] = fma(out0[e], al, bt * v_vec[e]);
+                        m0 = mn;
+                    }
+                    if (vis1) {
+                        float mn = max(m1, s1);
+                        float al = (m1 == -INFINITY) ? 0.0f : exp(clamp(m1 - mn, -80.0f, 0.0f));
+                        float bt = exp(clamp(s1 - mn, -80.0f, 0.0f));
+                        l1 = fma(l1, al, bt);
+                        #pragma unroll
+                        for (uint e = 0u; e < E; ++e) out1[e] = fma(out1[e], al, bt * v_vec[e]);
+                        m1 = mn;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (!warp_active) return;
+
+    verify_small_m_part_b_and_finalize_bq2<E>(
+        tree_k, tree_v, tree_mask, tree_positions, tree_out, partial_out, partial_lse, params,
+        num_splits, split_idx, kv_head, q_head, d0, lane_id, q_pos0, q_pos1, q_abs0, q_abs1, valid1,
+        q0, q1, out0, out1, m0, l0, m1, l1
+    );
+}
+
+template <uint E>
+inline void verify_small_m_stage1_int8_bq2_impl(
+    device const ushort*           tree_q,
+    device const ushort*           tree_k,
+    device const ushort*           tree_v,
+    device const char*             kv_cache_k_i8,
+    device const char*             kv_cache_v_i8,
+    device const half*             kv_k_scales,
+    device const half*             kv_v_scales,
+    device const int*              page_indices,
+    device const uchar*            tree_mask,
+    device const uint*             tree_positions,
+    device ushort*                 tree_out,
+    device float*                  partial_out,
+    device float*                  partial_lse,
+    constant TreeVerifyGqaParams&  params,
+    threadgroup uint4*             s_k_u4,
+    threadgroup uint4*             s_v_u4,
+    threadgroup half*              s_ks,
+    threadgroup half*              s_vs,
+    uint3                          tgp_id,
+    uint                           simd_id,
+    uint                           lane_id
+) {
+    const uint kv_head = tgp_id.y;
+    if (kv_head >= params.num_kv_heads) return;
+
+    const uint gqa_ratio = max(params.num_q_heads / max(params.num_kv_heads, 1u), 1u);
+    const uint D = params.head_dim;
+    const uint q_pos0 = tgp_id.x * 2u;
+    if (q_pos0 >= params.num_tree_nodes) return;
+    const uint q_pos1 = q_pos0 + 1u;
+    const bool valid1 = (q_pos1 < params.num_tree_nodes);
+
+    const uint q_abs0 = tree_positions[q_pos0];
+    const uint q_abs1 = valid1 ? tree_positions[q_pos1] : 0u;
+    const uint min_abs_pos = valid1 ? min(q_abs0, q_abs1) : q_abs0;
+    const uint W = params.sliding_window;
+    const uint min_k_pos_tile = (W > 0u && min_abs_pos >= W) ? (min_abs_pos + 1u - W) : 0u;
+
+    const uint d0 = lane_id * E;
+    const bool warp_active = (simd_id < gqa_ratio);
+    const uint q_head = kv_head * gqa_ratio + (warp_active ? simd_id : 0u);
+    const uint tid = simd_id * 32u + lane_id;
+    const uint threads_in_tgp = max(gqa_ratio, 1u) * 32u;
+
+    float q0[E], q1[E], out0[E], out1[E];
+    float m0 = -INFINITY, l0 = 0.0f;
+    float m1 = -INFINITY, l1 = 0.0f;
+
+    if (warp_active) {
+        load_bf16_vec<E>(tree_q + (q_pos0 * params.num_q_heads + q_head) * D + d0, q0);
+        if (valid1) {
+            load_bf16_vec<E>(tree_q + (q_pos1 * params.num_q_heads + q_head) * D + d0, q1);
+        } else {
+            #pragma unroll
+            for (uint e = 0u; e < E; ++e) q1[e] = 0.0f;
+        }
+        #pragma unroll
+        for (uint e = 0u; e < E; ++e) {
+            q0[e] *= params.sm_scale;
+            q1[e] *= params.sm_scale;
+            out0[e] = 0.0f;
+            out1[e] = 0.0f;
+        }
+    } else {
+        #pragma unroll
+        for (uint e = 0u; e < E; ++e) {
+            q0[e] = 0.0f;
+            q1[e] = 0.0f;
+            out0[e] = 0.0f;
+            out1[e] = 0.0f;
+        }
+    }
+
+    const uint page_tokens = max(params.block_size_tokens, 1u);
+    const uint effective_prefix_tokens = (params.prefix_total_tokens > 0u)
+        ? params.prefix_total_tokens
+        : ((params.prefix_kv_blocks > 0u)
+            ? ((params.prefix_kv_blocks - 1u) * page_tokens + params.prefix_last_len)
+            : 0u);
+    const uint num_splits = clamp(params.num_splits, 1u, 16u);
+    const uint split_idx = tgp_id.z;
+    const uint blks_per_split = (params.prefix_kv_blocks + num_splits - 1u) / num_splits;
+    const uint blk_start = min(split_idx * blks_per_split, params.prefix_kv_blocks);
+    const uint blk_end   = min(blk_start + blks_per_split, params.prefix_kv_blocks);
+
+    const uint u4_per_tok = D / 16u;
+    const uint tok_slot_stride = params.num_kv_heads;
+
+    for (uint log_blk = blk_start; log_blk < blk_end; ++log_blk) {
+        const uint blk_start_pos = log_blk * page_tokens;
+        if (blk_start_pos >= effective_prefix_tokens) break;
+        const uint blk_valid_tokens = min(effective_prefix_tokens - blk_start_pos, page_tokens);
+        if (blk_valid_tokens == 0u || (blk_start_pos + blk_valid_tokens) <= min_k_pos_tile) continue;
+
+        const uint phys_blk = uint(page_indices[log_blk]);
+        const uint blk_base_slot = (phys_blk * page_tokens) * params.num_kv_heads + kv_head;
+
+        for (uint sub_tok = 0u; sub_tok < blk_valid_tokens; sub_tok += 16u) {
+            const uint tile_toks = min(blk_valid_tokens - sub_tok, 16u);
+            if ((blk_start_pos + sub_tok + tile_toks) <= min_k_pos_tile) continue;
+
+            const uint total_u4 = tile_toks * u4_per_tok;
+            for (uint idx = tid; idx < total_u4; idx += threads_in_tgp) {
+                uint tok = idx / u4_per_tok;
+                uint u4_col = idx % u4_per_tok;
+                uint slot_idx = blk_base_slot + (sub_tok + tok) * tok_slot_stride;
+                s_k_u4[tok * u4_per_tok + u4_col] =
+                    reinterpret_cast<device const uint4*>(kv_cache_k_i8 + slot_idx * D)[u4_col];
+                s_v_u4[tok * u4_per_tok + u4_col] =
+                    reinterpret_cast<device const uint4*>(kv_cache_v_i8 + slot_idx * D)[u4_col];
+            }
+            if (tid < tile_toks) {
+                uint slot_idx = blk_base_slot + (sub_tok + tid) * tok_slot_stride;
+                s_ks[tid] = kv_k_scales[slot_idx];
+                s_vs[tid] = kv_v_scales[slot_idx];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (warp_active) {
+                for (uint tok = 0u; tok < tile_toks; ++tok) {
+                    const uint token_seq_pos = blk_start_pos + sub_tok + tok;
+                    if (token_seq_pos < min_k_pos_tile) continue;
+
+                    float k_vec[E];
+                    load_i8_sram<E>(s_k_u4, tok, lane_id, k_vec);
+                    float ks = float(s_ks[tok]);
+
+                    const bool vis0 = token_seq_pos <= q_abs0 && (W == 0u || (token_seq_pos + W) > q_abs0);
+                    const bool vis1 = valid1 && token_seq_pos <= q_abs1 && (W == 0u || (token_seq_pos + W) > q_abs1);
+
+                    float dot0 = 0.0f, dot1 = 0.0f;
+                    #pragma unroll
+                    for (uint e = 0u; e < E; ++e) {
+                        dot0 = fma(q0[e], k_vec[e], dot0);
+                        dot1 = fma(q1[e], k_vec[e], dot1);
+                    }
+                    float s0 = simd_sum(dot0) * ks;
+                    float s1 = simd_sum(dot1) * ks;
+                    if (params.logit_softcap > 0.0f) {
+                        s0 = safe_tanh(s0 / params.logit_softcap) * params.logit_softcap;
+                        s1 = safe_tanh(s1 / params.logit_softcap) * params.logit_softcap;
+                    }
+
+                    float v_vec[E];
+                    load_i8_sram<E>(s_v_u4, tok, lane_id, v_vec);
+                    float vs = float(s_vs[tok]);
+
+                    if (vis0) {
+                        float mn = max(m0, s0);
+                        float al = (m0 == -INFINITY) ? 0.0f : exp(clamp(m0 - mn, -80.0f, 0.0f));
+                        float bt = exp(clamp(s0 - mn, -80.0f, 0.0f));
+                        l0 = fma(l0, al, bt);
+                        float bv = bt * vs;
+                        #pragma unroll
+                        for (uint e = 0u; e < E; ++e) out0[e] = fma(out0[e], al, bv * v_vec[e]);
+                        m0 = mn;
+                    }
+                    if (vis1) {
+                        float mn = max(m1, s1);
+                        float al = (m1 == -INFINITY) ? 0.0f : exp(clamp(m1 - mn, -80.0f, 0.0f));
+                        float bt = exp(clamp(s1 - mn, -80.0f, 0.0f));
+                        l1 = fma(l1, al, bt);
+                        float bv = bt * vs;
+                        #pragma unroll
+                        for (uint e = 0u; e < E; ++e) out1[e] = fma(out1[e], al, bv * v_vec[e]);
+                        m1 = mn;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (!warp_active) return;
+
+    verify_small_m_part_b_and_finalize_bq2<E>(
+        tree_k, tree_v, tree_mask, tree_positions, tree_out, partial_out, partial_lse, params,
+        num_splits, split_idx, kv_head, q_head, d0, lane_id, q_pos0, q_pos1, q_abs0, q_abs1, valid1,
+        q0, q1, out0, out1, m0, l0, m1, l1
+    );
+}
+
+kernel void bsr_paged_gqa_verify_small_m_stage1_d64(
+    device const ushort*           tree_q          [[buffer(0)]],
+    device const ushort*           tree_k          [[buffer(1)]],
+    device const ushort*           tree_v          [[buffer(2)]],
+    device const ushort*           kv_cache_k      [[buffer(3)]],
+    device const ushort*           kv_cache_v      [[buffer(4)]],
+    device const int*              page_indices    [[buffer(5)]],
+    device const uchar*            tree_mask       [[buffer(6)]],
+    device const uint*             tree_positions  [[buffer(7)]],
+    device ushort*                 tree_out        [[buffer(8)]],
+    device float*                  partial_out     [[buffer(9)]],
+    device float*                  partial_lse     [[buffer(10)]],
+    constant TreeVerifyGqaParams&  params          [[buffer(11)]],
+    uint3                          tgp_id          [[threadgroup_position_in_grid]],
+    uint                           simd_id         [[simdgroup_index_in_threadgroup]],
+    uint                           lane_id         [[thread_index_in_simdgroup]]
+) {
+    threadgroup ushort s_k[16 * 64]; // 2,048 B
+    threadgroup ushort s_v[16 * 64]; // 2,048 B -> 4 KB SRAM
+    verify_small_m_stage1_bf16_bq2_impl<2u, 16u>(
+        tree_q, tree_k, tree_v, kv_cache_k, kv_cache_v,
+        page_indices, tree_mask, tree_positions, tree_out, partial_out, partial_lse, params,
+        s_k, s_v, tgp_id, simd_id, lane_id
+    );
+}
+
+kernel void bsr_paged_gqa_verify_small_m_stage1_d128(
+    device const ushort*           tree_q          [[buffer(0)]],
+    device const ushort*           tree_k          [[buffer(1)]],
+    device const ushort*           tree_v          [[buffer(2)]],
+    device const ushort*           kv_cache_k      [[buffer(3)]],
+    device const ushort*           kv_cache_v      [[buffer(4)]],
+    device const int*              page_indices    [[buffer(5)]],
+    device const uchar*            tree_mask       [[buffer(6)]],
+    device const uint*             tree_positions  [[buffer(7)]],
+    device ushort*                 tree_out        [[buffer(8)]],
+    device float*                  partial_out     [[buffer(9)]],
+    device float*                  partial_lse     [[buffer(10)]],
+    constant TreeVerifyGqaParams&  params          [[buffer(11)]],
+    uint3                          tgp_id          [[threadgroup_position_in_grid]],
+    uint                           simd_id         [[simdgroup_index_in_threadgroup]],
+    uint                           lane_id         [[thread_index_in_simdgroup]]
+) {
+    threadgroup ushort s_k[16 * 128]; // 4,096 B
+    threadgroup ushort s_v[16 * 128]; // 4,096 B -> 8 KB SRAM
+    verify_small_m_stage1_bf16_bq2_impl<4u, 16u>(
+        tree_q, tree_k, tree_v, kv_cache_k, kv_cache_v,
+        page_indices, tree_mask, tree_positions, tree_out, partial_out, partial_lse, params,
+        s_k, s_v, tgp_id, simd_id, lane_id
+    );
+}
+
+kernel void bsr_paged_gqa_verify_small_m_stage1_d256(
+    device const ushort*           tree_q          [[buffer(0)]],
+    device const ushort*           tree_k          [[buffer(1)]],
+    device const ushort*           tree_v          [[buffer(2)]],
+    device const ushort*           kv_cache_k      [[buffer(3)]],
+    device const ushort*           kv_cache_v      [[buffer(4)]],
+    device const int*              page_indices    [[buffer(5)]],
+    device const uchar*            tree_mask       [[buffer(6)]],
+    device const uint*             tree_positions  [[buffer(7)]],
+    device ushort*                 tree_out        [[buffer(8)]],
+    device float*                  partial_out     [[buffer(9)]],
+    device float*                  partial_lse     [[buffer(10)]],
+    constant TreeVerifyGqaParams&  params          [[buffer(11)]],
+    uint3                          tgp_id          [[threadgroup_position_in_grid]],
+    uint                           simd_id         [[simdgroup_index_in_threadgroup]],
+    uint                           lane_id         [[thread_index_in_simdgroup]]
+) {
+    threadgroup ushort s_k[8 * 256]; // 4,096 B
+    threadgroup ushort s_v[8 * 256]; // 4,096 B -> 8 KB SRAM
+    verify_small_m_stage1_bf16_bq2_impl<8u, 8u>(
+        tree_q, tree_k, tree_v, kv_cache_k, kv_cache_v,
+        page_indices, tree_mask, tree_positions, tree_out, partial_out, partial_lse, params,
+        s_k, s_v, tgp_id, simd_id, lane_id
+    );
+}
+
+kernel void bsr_paged_gqa_verify_small_m_stage1_int8_d64(
+    device const ushort*           tree_q          [[buffer(0)]],
+    device const ushort*           tree_k          [[buffer(1)]],
+    device const ushort*           tree_v          [[buffer(2)]],
+    device const char*             kv_cache_k_i8   [[buffer(3)]],
+    device const char*             kv_cache_v_i8   [[buffer(4)]],
+    device const half*             kv_k_scales     [[buffer(5)]],
+    device const half*             kv_v_scales     [[buffer(6)]],
+    device const int*              page_indices    [[buffer(7)]],
+    device const uchar*            tree_mask       [[buffer(8)]],
+    device const uint*             tree_positions  [[buffer(9)]],
+    device ushort*                 tree_out        [[buffer(10)]],
+    device float*                  partial_out     [[buffer(11)]],
+    device float*                  partial_lse     [[buffer(12)]],
+    constant TreeVerifyGqaParams&  params          [[buffer(13)]],
+    uint3                          tgp_id          [[threadgroup_position_in_grid]],
+    uint                           simd_id         [[simdgroup_index_in_threadgroup]],
+    uint                           lane_id         [[thread_index_in_simdgroup]]
+) {
+    threadgroup uint4 s_k_u4[16 * 4]; // 1,024 B
+    threadgroup uint4 s_v_u4[16 * 4]; // 1,024 B
+    threadgroup half  s_ks[16];
+    threadgroup half  s_vs[16];
+    verify_small_m_stage1_int8_bq2_impl<2u>(
+        tree_q, tree_k, tree_v, kv_cache_k_i8, kv_cache_v_i8, kv_k_scales, kv_v_scales,
+        page_indices, tree_mask, tree_positions, tree_out, partial_out, partial_lse, params,
+        s_k_u4, s_v_u4, s_ks, s_vs, tgp_id, simd_id, lane_id
+    );
+}
+
+kernel void bsr_paged_gqa_verify_small_m_stage1_int8_d128(
+    device const ushort*           tree_q          [[buffer(0)]],
+    device const ushort*           tree_k          [[buffer(1)]],
+    device const ushort*           tree_v          [[buffer(2)]],
+    device const char*             kv_cache_k_i8   [[buffer(3)]],
+    device const char*             kv_cache_v_i8   [[buffer(4)]],
+    device const half*             kv_k_scales     [[buffer(5)]],
+    device const half*             kv_v_scales     [[buffer(6)]],
+    device const int*              page_indices    [[buffer(7)]],
+    device const uchar*            tree_mask       [[buffer(8)]],
+    device const uint*             tree_positions  [[buffer(9)]],
+    device ushort*                 tree_out        [[buffer(10)]],
+    device float*                  partial_out     [[buffer(11)]],
+    device float*                  partial_lse     [[buffer(12)]],
+    constant TreeVerifyGqaParams&  params          [[buffer(13)]],
+    uint3                          tgp_id          [[threadgroup_position_in_grid]],
+    uint                           simd_id         [[simdgroup_index_in_threadgroup]],
+    uint                           lane_id         [[thread_index_in_simdgroup]]
+) {
+    threadgroup uint4 s_k_u4[16 * 8]; // 2,048 B
+    threadgroup uint4 s_v_u4[16 * 8]; // 2,048 B
+    threadgroup half  s_ks[16];
+    threadgroup half  s_vs[16];
+    verify_small_m_stage1_int8_bq2_impl<4u>(
+        tree_q, tree_k, tree_v, kv_cache_k_i8, kv_cache_v_i8, kv_k_scales, kv_v_scales,
+        page_indices, tree_mask, tree_positions, tree_out, partial_out, partial_lse, params,
+        s_k_u4, s_v_u4, s_ks, s_vs, tgp_id, simd_id, lane_id
+    );
+}
+
+kernel void bsr_paged_gqa_verify_small_m_stage1_int8_d256(
+    device const ushort*           tree_q          [[buffer(0)]],
+    device const ushort*           tree_k          [[buffer(1)]],
+    device const ushort*           tree_v          [[buffer(2)]],
+    device const char*             kv_cache_k_i8   [[buffer(3)]],
+    device const char*             kv_cache_v_i8   [[buffer(4)]],
+    device const half*             kv_k_scales     [[buffer(5)]],
+    device const half*             kv_v_scales     [[buffer(6)]],
+    device const int*              page_indices    [[buffer(7)]],
+    device const uchar*            tree_mask       [[buffer(8)]],
+    device const uint*             tree_positions  [[buffer(9)]],
+    device ushort*                 tree_out        [[buffer(10)]],
+    device float*                  partial_out     [[buffer(11)]],
+    device float*                  partial_lse     [[buffer(12)]],
+    constant TreeVerifyGqaParams&  params          [[buffer(13)]],
+    uint3                          tgp_id          [[threadgroup_position_in_grid]],
+    uint                           simd_id         [[simdgroup_index_in_threadgroup]],
+    uint                           lane_id         [[thread_index_in_simdgroup]]
+) {
+    threadgroup uint4 s_k_u4[16 * 16]; // 4,096 B
+    threadgroup uint4 s_v_u4[16 * 16]; // 4,096 B
+    threadgroup half  s_ks[16];
+    threadgroup half  s_vs[16];
+    verify_small_m_stage1_int8_bq2_impl<8u>(
+        tree_q, tree_k, tree_v, kv_cache_k_i8, kv_cache_v_i8, kv_k_scales, kv_v_scales,
+        page_indices, tree_mask, tree_positions, tree_out, partial_out, partial_lse, params,
+        s_k_u4, s_v_u4, s_ks, s_vs, tgp_id, simd_id, lane_id
+    );
+}
+
+template <uint E>
+inline void verify_small_m_reduce_impl(
+    device const ushort*           tree_q,
+    device const ushort*           tree_k,
+    device const ushort*           tree_v,
+    device const uchar*            tree_mask,
+    device const uint*             tree_positions,
+    device const float*            partial_out,
+    device const float*            partial_lse,
+    device ushort*                 tree_out,
+    constant TreeVerifyGqaParams&  params,
+    uint                           q_head,
+    uint                           q_node,
+    uint                           kv_head,
+    uint                           lane_id
+) {
+    const uint D = params.head_dim;
+    const uint d0 = lane_id * E;
+    const uint q_abs = tree_positions[q_node];
+    const uint W = params.sliding_window;
+    const uint num_splits = clamp(params.num_splits, 1u, 16u);
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+    float out_acc[E];
+    #pragma unroll
+    for (uint e = 0u; e < E; ++e) out_acc[e] = 0.0f;
+
+    // Guarded zero-NaN online-softmax reduction over Split-K prefix partitions.
+    for (uint s = 0u; s < num_splits; ++s) {
+        const uint lse_idx = ((q_node * params.num_q_heads + q_head) * 16u) + s;
+        const float split_lse = partial_lse[lse_idx];
+        if (!isfinite(split_lse)) {
+            continue;
+        }
+        const float m_new = max(m_i, split_lse);
+        const float alpha = (m_i == -INFINITY) ? 0.0f : exp(clamp(m_i - m_new, -80.0f, 0.0f));
+        const float beta  = exp(clamp(split_lse - m_new, -80.0f, 0.0f));
+        l_i = fma(l_i, alpha, beta);
+        const uint pout_base = lse_idx * D + d0;
+        #pragma unroll
+        for (uint e = 0u; e < E; ++e) {
+            out_acc[e] = fma(out_acc[e], alpha, beta * partial_out[pout_base + e]);
+        }
+        m_i = m_new;
+    }
+
+    float q_reg[E];
+    const uint q_base = (q_node * params.num_q_heads + q_head) * D + d0;
+    load_bf16_vec<E>(tree_q + q_base, q_reg);
+    #pragma unroll
+    for (uint e = 0u; e < E; ++e) q_reg[e] *= params.sm_scale;
+
+    // Part B: Continue with in-flight candidate tree/chain attention into the same accumulators.
+    for (uint node_j = 0u; node_j < params.num_tree_nodes; ++node_j) {
+        if (tree_mask[q_node * params.num_tree_nodes + node_j] == 0u) continue;
+        const uint k_abs = tree_positions[node_j];
+        if (W > 0u && (k_abs + W) <= q_abs) continue;
+
+        const uint tree_kv_off = (node_j * params.num_kv_heads + kv_head) * D + d0;
+        float k_vec[E];
+        load_bf16_vec<E>(tree_k + tree_kv_off, k_vec);
+        float dot = 0.0f;
+        #pragma unroll
+        for (uint e = 0u; e < E; ++e) dot = fma(q_reg[e], k_vec[e], dot);
+        float score = simd_sum(dot);
+        if (params.logit_softcap > 0.0f) {
+            score = safe_tanh(score / params.logit_softcap) * params.logit_softcap;
+        }
+        float v_vec[E];
+        load_bf16_vec<E>(tree_v + tree_kv_off, v_vec);
+
+        float m_new = max(m_i, score);
+        float alpha = (m_i == -INFINITY) ? 0.0f : exp(clamp(m_i - m_new, -80.0f, 0.0f));
+        float beta  = exp(clamp(score - m_new, -80.0f, 0.0f));
+        l_i = fma(l_i, alpha, beta);
+        #pragma unroll
+        for (uint e = 0u; e < E; ++e) out_acc[e] = fma(out_acc[e], alpha, beta * v_vec[e]);
+        m_i = m_new;
+    }
+
+    store_bf16_vec<E>(tree_out + q_base, out_acc, 1.0f / max(l_i, 1e-12f));
+}
+
+/// Stage-2 reduction + candidate tree attention for Split-K verification attention.
+/// Grid: (num_q_heads, num_tree_nodes, 1), Threads: (32, 1, 1).
+kernel void bsr_paged_gqa_verify_small_m_reduce(
+    device const ushort*           tree_q          [[buffer(0)]],
+    device const ushort*           tree_k          [[buffer(1)]],
+    device const ushort*           tree_v          [[buffer(2)]],
+    device const uchar*            tree_mask       [[buffer(3)]],
+    device const uint*             tree_positions  [[buffer(4)]],
+    device const float*            partial_out     [[buffer(5)]],
+    device const float*            partial_lse     [[buffer(6)]],
+    device ushort*                 tree_out        [[buffer(7)]],
+    constant TreeVerifyGqaParams&  params          [[buffer(8)]],
+    uint2                          tgp_id          [[threadgroup_position_in_grid]],
+    uint                           lane_id         [[thread_index_in_simdgroup]]
+) {
+    const uint q_head = tgp_id.x;
+    const uint q_node = tgp_id.y;
+    if (q_head >= params.num_q_heads || q_node >= params.num_tree_nodes) return;
+
+    const uint gqa_ratio = max(params.num_q_heads / max(params.num_kv_heads, 1u), 1u);
+    const uint kv_head = q_head / gqa_ratio;
+    const uint D = params.head_dim;
+
+    if (D == 64u) {
+        verify_small_m_reduce_impl<2u>(
+            tree_q, tree_k, tree_v, tree_mask, tree_positions,
+            partial_out, partial_lse, tree_out, params, q_head, q_node, kv_head, lane_id
+        );
+    } else if (D == 128u) {
+        verify_small_m_reduce_impl<4u>(
+            tree_q, tree_k, tree_v, tree_mask, tree_positions,
+            partial_out, partial_lse, tree_out, params, q_head, q_node, kv_head, lane_id
+        );
+    } else if (D == 256u) {
+        verify_small_m_reduce_impl<8u>(
+            tree_q, tree_k, tree_v, tree_mask, tree_positions,
+            partial_out, partial_lse, tree_out, params, q_head, q_node, kv_head, lane_id
+        );
     }
 }
 
