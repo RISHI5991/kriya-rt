@@ -364,6 +364,9 @@ async fn main() {
         return;
     }
 
+    let metrics = Arc::new(ServerMetrics::default());
+    runtime.attach_metrics(metrics.clone());
+
     let tokenizer = runtime.tokenizer.clone();
     let (work_tx, work_rx) = mpsc::unbounded_channel();
 
@@ -389,7 +392,6 @@ async fn main() {
     }
 
     let bind_addr = format!("{host}:{port}");
-    let metrics = Arc::new(ServerMetrics::default());
 
     let handle = ServerHandle {
         work_tx,

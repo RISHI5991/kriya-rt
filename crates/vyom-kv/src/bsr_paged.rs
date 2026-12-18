@@ -3,7 +3,7 @@
 //! Inspector-Executor (`plan` / `run`) Load-Balancing Scheduler.
 
 use bytemuck::{Pod, Zeroable};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use thiserror::Error;
 
 /// Default number of token positions stored per physical KV block.
@@ -35,6 +35,10 @@ pub struct PhysicalKvBlock {
     pub prefix_hash: Option<u64>,
     /// Monotonic generation counter tracking block lifecycle to prevent Radix Cache Use-After-Free.
     pub generation: u64,
+    /// Whether this physical block is currently indexed in `RadixPrefixCache`.
+    pub pinned_in_radix: bool,
+    /// Monotonic tick of last allocation, cache hit, or release into the evictable LRU pool.
+    pub last_access_tick: u64,
 }
 
 /// vLLM-style Physical Block Allocator with Reference Counting and Copy-on-Write (CoW).
@@ -43,6 +47,8 @@ pub struct BlockAllocator {
     block_size_tokens: u32,
     blocks: Vec<PhysicalKvBlock>,
     free_list: VecDeque<u32>,
+    evictable_blocks: HashSet<u32>,
+    current_tick: u64,
 }
 
 impl BlockAllocator {
@@ -54,6 +60,8 @@ impl BlockAllocator {
                 num_hashed_tokens: 0,
                 prefix_hash: None,
                 generation: 0,
+                pinned_in_radix: false,
+                last_access_tick: 0,
             })
             .collect();
         let free_list = (0..num_blocks).collect();
@@ -63,12 +71,30 @@ impl BlockAllocator {
             block_size_tokens,
             blocks,
             free_list,
+            evictable_blocks: HashSet::new(),
+            current_tick: 0,
         }
+    }
+
+    #[inline]
+    fn next_tick(&mut self) -> u64 {
+        self.current_tick = self.current_tick.wrapping_add(1);
+        self.current_tick
     }
 
     #[inline]
     pub fn num_free_blocks(&self) -> usize {
         self.free_list.len()
+    }
+
+    #[inline]
+    pub fn num_evictable_blocks(&self) -> usize {
+        self.evictable_blocks.len()
+    }
+
+    #[inline]
+    pub fn num_available_blocks(&self) -> usize {
+        self.free_list.len() + self.evictable_blocks.len()
     }
 
     #[inline]
@@ -81,7 +107,7 @@ impl BlockAllocator {
         self.block_size_tokens
     }
 
-    /// Allocates a single physical block and initializes its reference count to 1.
+    /// Allocates a single physical block from `free_list` and initializes its reference count to 1.
     pub fn allocate_block(&mut self) -> Result<u32, KvCacheError> {
         let block_id = self
             .free_list
@@ -92,11 +118,14 @@ impl BlockAllocator {
                 available: 0,
             })?;
 
+        let tick = self.next_tick();
         let blk = &mut self.blocks[block_id as usize];
         blk.ref_count = 1;
         blk.generation += 1;
         blk.num_hashed_tokens = 0;
         blk.prefix_hash = None;
+        blk.pinned_in_radix = false;
+        blk.last_access_tick = tick;
         Ok(block_id)
     }
 
@@ -110,18 +139,112 @@ impl BlockAllocator {
             .generation)
     }
 
-    /// Increments reference count for an existing physical block (for shared prefixes or beams).
-    pub fn inc_ref(&mut self, block_id: u32) -> Result<(), KvCacheError> {
+    /// Returns whether a physical block is currently pinned in the Radix prefix tree.
+    #[inline]
+    pub fn is_pinned(&self, block_id: u32) -> Result<bool, KvCacheError> {
+        Ok(self
+            .blocks
+            .get(block_id as usize)
+            .ok_or(KvCacheError::InvalidBlockId(block_id))?
+            .pinned_in_radix)
+    }
+
+    /// Returns the monotonic last-access tick of a physical block.
+    #[inline]
+    pub fn last_access_tick(&self, block_id: u32) -> Result<u64, KvCacheError> {
+        Ok(self
+            .blocks
+            .get(block_id as usize)
+            .ok_or(KvCacheError::InvalidBlockId(block_id))?
+            .last_access_tick)
+    }
+
+    /// True if `(block_id, expected_generation)` is either actively referenced (`ref_count > 0`)
+    /// or resident in the Radix evictable LRU pool (`ref_count == 0 && pinned_in_radix`).
+    #[inline]
+    pub fn is_radix_reusable(&self, block_id: u32, expected_generation: u64) -> bool {
+        self.blocks.get(block_id as usize).is_some_and(|blk| {
+            blk.generation == expected_generation && (blk.ref_count > 0 || blk.pinned_in_radix)
+        })
+    }
+
+    /// True if `(block_id, expected_generation)` is currently unreferenced and evictable from Radix.
+    #[inline]
+    pub fn is_evictable_with_gen(&self, block_id: u32, expected_generation: u64) -> bool {
+        self.blocks.get(block_id as usize).is_some_and(|blk| {
+            blk.generation == expected_generation && blk.ref_count == 0 && blk.pinned_in_radix
+        })
+    }
+
+    /// Marks an actively referenced block as pinned in `RadixPrefixCache` and refreshes its LRU tick.
+    pub fn pin_in_radix(&mut self, block_id: u32) -> Result<(), KvCacheError> {
+        let tick = self.next_tick();
         let blk = self
             .blocks
             .get_mut(block_id as usize)
             .ok_or(KvCacheError::InvalidBlockId(block_id))?;
-        blk.ref_count += 1;
+        if blk.ref_count == 0 {
+            return Err(KvCacheError::InvalidBlockId(block_id));
+        }
+        blk.pinned_in_radix = true;
+        blk.last_access_tick = tick;
         Ok(())
     }
 
-    /// Decrements reference count and returns the physical block to the free list when it hits 0.
+    /// Refreshes the monotonic access tick of a block already indexed in Radix.
+    pub fn touch_block(&mut self, block_id: u32) -> Result<(), KvCacheError> {
+        let tick = self.next_tick();
+        let blk = self
+            .blocks
+            .get_mut(block_id as usize)
+            .ok_or(KvCacheError::InvalidBlockId(block_id))?;
+        blk.last_access_tick = tick;
+        Ok(())
+    }
+
+    /// Evicts an unreferenced (`ref_count == 0`) Radix-pinned block, bumping its generation
+    /// to prevent Use-After-Free aliasing and returning it to `free_list`.
+    pub fn evict_pinned_block(&mut self, block_id: u32) -> Result<(), KvCacheError> {
+        let blk = self
+            .blocks
+            .get_mut(block_id as usize)
+            .ok_or(KvCacheError::InvalidBlockId(block_id))?;
+        if blk.ref_count != 0 || !blk.pinned_in_radix {
+            return Err(KvCacheError::InvalidBlockId(block_id));
+        }
+        self.evictable_blocks.remove(&block_id);
+        blk.pinned_in_radix = false;
+        blk.num_hashed_tokens = 0;
+        blk.prefix_hash = None;
+        blk.generation += 1;
+        self.free_list.push_back(block_id);
+        Ok(())
+    }
+
+    /// Increments reference count for an active or resident Radix physical block,
+    /// removing it from `evictable_blocks` if it transitions from `0` to `1`.
+    pub fn inc_ref(&mut self, block_id: u32) -> Result<(), KvCacheError> {
+        let tick = self.next_tick();
+        let blk = self
+            .blocks
+            .get_mut(block_id as usize)
+            .ok_or(KvCacheError::InvalidBlockId(block_id))?;
+        if blk.ref_count == 0 && !blk.pinned_in_radix {
+            return Err(KvCacheError::InvalidBlockId(block_id));
+        }
+        if blk.ref_count == 0 {
+            self.evictable_blocks.remove(&block_id);
+        }
+        blk.ref_count += 1;
+        blk.last_access_tick = tick;
+        Ok(())
+    }
+
+    /// Decrements reference count. When it hits `0`:
+    /// - If `pinned_in_radix`, retains KV data intact on GPU and adds the block to `evictable_blocks` (returns `Ok(false)`).
+    /// - Otherwise, clears metadata and pushes the block back to `free_list` (returns `Ok(true)`).
     pub fn free_block(&mut self, block_id: u32) -> Result<bool, KvCacheError> {
+        let tick = self.next_tick();
         let blk = self
             .blocks
             .get_mut(block_id as usize)
@@ -133,10 +256,16 @@ impl BlockAllocator {
 
         blk.ref_count -= 1;
         if blk.ref_count == 0 {
-            blk.num_hashed_tokens = 0;
-            blk.prefix_hash = None;
-            self.free_list.push_back(block_id);
-            Ok(true)
+            if blk.pinned_in_radix {
+                blk.last_access_tick = tick;
+                self.evictable_blocks.insert(block_id);
+                Ok(false)
+            } else {
+                blk.num_hashed_tokens = 0;
+                blk.prefix_hash = None;
+                self.free_list.push_back(block_id);
+                Ok(true)
+            }
         } else {
             Ok(false)
         }
@@ -155,17 +284,15 @@ impl BlockAllocator {
 /// Radix-Tree node for automatic prefix KV block sharing across multi-turn prompts.
 #[derive(Debug, Default)]
 struct RadixNode {
-    /// Full block token sequence (length == `block_size_tokens`).
-    block_tokens: Vec<u32>,
-    /// Mapped physical GPU block ID holding the KV states for `block_tokens`.
+    /// Mapped physical GPU block ID holding the KV states for the edge's token block.
     physical_block_id: Option<u32>,
     /// Monotonic generation counter of the allocated physical block.
     block_generation: u64,
-    /// Child nodes keyed by the first token ID of the next block.
-    children: HashMap<u32, RadixNode>,
+    /// Child nodes keyed by the full block token sequence (`len == block_size_tokens`).
+    children: HashMap<Vec<u32>, RadixNode>,
 }
 
-/// Radix-Tree Prefix Cache supporting multi-level shared prefix lookup.
+/// Radix-Tree Prefix Cache supporting multi-level shared prefix lookup and LRU leaf eviction.
 #[derive(Debug, Default)]
 pub struct RadixPrefixCache {
     root: RadixNode,
@@ -180,7 +307,8 @@ impl RadixPrefixCache {
         }
     }
 
-    /// Matches the longest sequence of full blocks in `prompt_tokens` and increments their ref counts.
+    /// Matches the longest sequence of full blocks strictly before the final token
+    /// (`offset + blk_sz < prompt_tokens.len()`) and increments their ref counts.
     /// Returns `(matched_physical_blocks, matched_token_count)`.
     pub fn match_prefix(
         &self,
@@ -188,19 +316,21 @@ impl RadixPrefixCache {
         gpu_allocator: &mut BlockAllocator,
     ) -> Result<(Vec<u32>, usize), KvCacheError> {
         let blk_sz = self.block_size_tokens as usize;
+        if blk_sz == 0 {
+            return Ok((Vec::new(), 0));
+        }
         let mut matched_blocks = Vec::new();
         let mut current = &self.root;
         let mut offset = 0;
 
-        while offset + blk_sz <= prompt_tokens.len() {
+        // Strictly `<` guarantees the final token is NEVER skipped, so exact block-aligned
+        // replays still run at least one private tail block to compute fresh final logits.
+        while offset + blk_sz < prompt_tokens.len() {
             let chunk = &prompt_tokens[offset..offset + blk_sz];
-            let first_tok = chunk[0];
 
-            if let Some(child) = current.children.get(&first_tok)
-                && child.block_tokens == chunk
+            if let Some(child) = current.children.get(chunk)
                 && let Some(phys_id) = child.physical_block_id
-                && gpu_allocator.get_generation(phys_id).unwrap_or(0) == child.block_generation
-                && gpu_allocator.ref_count(phys_id).unwrap_or(0) > 0
+                && gpu_allocator.is_radix_reusable(phys_id, child.block_generation)
             {
                 gpu_allocator.inc_ref(phys_id)?;
                 matched_blocks.push(phys_id);
@@ -214,41 +344,161 @@ impl RadixPrefixCache {
         Ok((matched_blocks, offset))
     }
 
-    /// Inserts full blocks from a sequence into the Radix Tree for future prefix reuse.
+    /// Inserts GPU-computed full blocks from a sequence into the Radix Tree for future prefix reuse
+    /// and marks newly indexed blocks as `pinned_in_radix`.
     pub fn insert_prefix(
         &mut self,
         tokens: &[u32],
         physical_blocks: &[u32],
-        gpu_allocator: &BlockAllocator,
+        gpu_allocator: &mut BlockAllocator,
     ) {
         let blk_sz = self.block_size_tokens as usize;
+        if blk_sz == 0 {
+            return;
+        }
         let num_full_blocks = (tokens.len() / blk_sz).min(physical_blocks.len());
         let mut current = &mut self.root;
 
-        for blk_idx in 0..num_full_blocks {
+        for (blk_idx, &phys_id) in physical_blocks.iter().enumerate().take(num_full_blocks) {
             let chunk = &tokens[blk_idx * blk_sz..(blk_idx + 1) * blk_sz];
-            let first_tok = chunk[0];
-            let phys_id = physical_blocks[blk_idx];
-            let blk_gen = gpu_allocator.get_generation(phys_id).unwrap_or(0);
 
-            let next_node = current
-                .children
-                .entry(first_tok)
-                .or_insert_with(|| RadixNode {
-                    block_tokens: chunk.to_vec(),
+            if current.children.contains_key(chunk) {
+                let child = current
+                    .children
+                    .get_mut(chunk)
+                    .expect("checked child presence");
+                if let Some(existing_id) = child.physical_block_id
+                    && gpu_allocator.is_radix_reusable(existing_id, child.block_generation)
+                {
+                    let _ = gpu_allocator.touch_block(existing_id);
+                    current = child;
+                    continue;
+                }
+                if !gpu_allocator.is_pinned(phys_id).unwrap_or(true)
+                    && gpu_allocator.pin_in_radix(phys_id).is_ok()
+                {
+                    child.physical_block_id = Some(phys_id);
+                    child.block_generation = gpu_allocator.get_generation(phys_id).unwrap_or(0);
+                    current = child;
+                    continue;
+                }
+                break;
+            }
+
+            if gpu_allocator.is_pinned(phys_id).unwrap_or(true)
+                || gpu_allocator.pin_in_radix(phys_id).is_err()
+            {
+                break;
+            }
+            let blk_gen = gpu_allocator.get_generation(phys_id).unwrap_or(0);
+            current.children.insert(
+                chunk.to_vec(),
+                RadixNode {
                     physical_block_id: Some(phys_id),
                     block_generation: blk_gen,
                     children: HashMap::new(),
-                });
+                },
+            );
+            current = current.children.get_mut(chunk).expect("just inserted");
+        }
+    }
 
-            if next_node.block_tokens == chunk {
-                next_node.physical_block_id = Some(phys_id);
-                next_node.block_generation = blk_gen;
-                current = next_node;
-            } else {
+    fn prune_dead_subtrees(
+        node: &mut RadixNode,
+        gpu_allocator: &BlockAllocator,
+        is_root: bool,
+    ) -> bool {
+        node.children
+            .retain(|_, child| !Self::prune_dead_subtrees(child, gpu_allocator, false));
+        if is_root {
+            return false;
+        }
+        node.children.is_empty()
+            && !node
+                .physical_block_id
+                .is_some_and(|pid| gpu_allocator.is_radix_reusable(pid, node.block_generation))
+    }
+
+    fn find_lru_leaf_target(
+        node: &RadixNode,
+        gpu_allocator: &BlockAllocator,
+        best: &mut Option<(u64, u32)>,
+    ) {
+        if node.children.is_empty() {
+            if let Some(pid) = node.physical_block_id
+                && gpu_allocator.is_evictable_with_gen(pid, node.block_generation)
+            {
+                let tick = gpu_allocator.last_access_tick(pid).unwrap_or(u64::MAX);
+                let cand = (tick, pid);
+                if best.is_none_or(|cur| cand < cur) {
+                    *best = Some(cand);
+                }
+            }
+            return;
+        }
+        for child in node.children.values() {
+            Self::find_lru_leaf_target(child, gpu_allocator, best);
+        }
+    }
+
+    fn remove_leaf_by_phys_id(
+        node: &mut RadixNode,
+        target_phys_id: u32,
+        gpu_allocator: &BlockAllocator,
+        is_root: bool,
+    ) -> (bool, bool) {
+        let mut removed_target = false;
+        let mut empty_keys = Vec::new();
+        for (key, child) in &mut node.children {
+            if child.children.is_empty() && child.physical_block_id == Some(target_phys_id) {
+                empty_keys.push(key.clone());
+                removed_target = true;
+                break;
+            }
+            let (found, child_now_dead) =
+                Self::remove_leaf_by_phys_id(child, target_phys_id, gpu_allocator, false);
+            if found {
+                if child_now_dead {
+                    empty_keys.push(key.clone());
+                }
+                removed_target = true;
                 break;
             }
         }
+        for k in empty_keys {
+            node.children.remove(&k);
+        }
+        let self_dead = !is_root
+            && node.children.is_empty()
+            && !node
+                .physical_block_id
+                .is_some_and(|pid| gpu_allocator.is_radix_reusable(pid, node.block_generation));
+        (removed_target, self_dead)
+    }
+
+    /// Evicts the least-recently-used leaf block (`ref_count == 0` and no active/resident children),
+    /// prunes any empty parent chain cleanly, increments its generation, and returns it to `free_list`.
+    pub fn evict_lru_leaf(
+        &mut self,
+        gpu_allocator: &mut BlockAllocator,
+    ) -> Result<u32, KvCacheError> {
+        Self::prune_dead_subtrees(&mut self.root, gpu_allocator, true);
+        let mut best: Option<(u64, u32)> = None;
+        Self::find_lru_leaf_target(&self.root, gpu_allocator, &mut best);
+        let Some((_, target_phys_id)) = best else {
+            return Err(KvCacheError::OutOfBlocks {
+                device: "GPU",
+                requested: 1,
+                available: gpu_allocator.num_available_blocks(),
+            });
+        };
+        let (removed, _) =
+            Self::remove_leaf_by_phys_id(&mut self.root, target_phys_id, gpu_allocator, true);
+        if !removed {
+            return Err(KvCacheError::InvalidBlockId(target_phys_id));
+        }
+        gpu_allocator.evict_pinned_block(target_phys_id)?;
+        Ok(target_phys_id)
     }
 }
 
@@ -341,8 +591,20 @@ impl PagedKvCacheManager {
         }
     }
 
+    fn allocate_block_or_evict(&mut self) -> Result<u32, KvCacheError> {
+        if self.gpu_allocator.num_free_blocks() == 0
+            && self.gpu_allocator.num_evictable_blocks() > 0
+        {
+            self.radix_cache.evict_lru_leaf(&mut self.gpu_allocator)?;
+        }
+        self.gpu_allocator.allocate_block()
+    }
+
     /// Registers a new request prompt, reusing cached prefix blocks from the Radix Tree
-    /// and allocating fresh physical blocks only for the uncached suffix.
+    /// and allocating fresh (or LRU-evicted) physical blocks only for the uncached suffix.
+    ///
+    /// Note: Uncomputed suffix blocks are NOT inserted into the Radix Tree here; callers must
+    /// invoke `commit_computed_prefix` once GPU prefill populates their KV states.
     pub fn allocate_sequence(
         &mut self,
         seq_id: u64,
@@ -356,7 +618,8 @@ impl PagedKvCacheManager {
         let total_needed_blocks = prompt_tokens.len().div_ceil(blk_sz);
         let additional_blocks = total_needed_blocks.saturating_sub(logical_blocks.len());
 
-        if self.gpu_allocator.num_free_blocks() < additional_blocks {
+        let available = self.gpu_allocator.num_available_blocks();
+        if available < additional_blocks {
             // Roll back incremented prefix ref counts on OOM
             for &blk_id in &logical_blocks {
                 let _ = self.gpu_allocator.free_block(blk_id);
@@ -364,17 +627,21 @@ impl PagedKvCacheManager {
             return Err(KvCacheError::OutOfBlocks {
                 device: "GPU",
                 requested: additional_blocks,
-                available: self.gpu_allocator.num_free_blocks(),
+                available,
             });
         }
 
         for _ in 0..additional_blocks {
-            let blk_id = self.gpu_allocator.allocate_block()?;
-            logical_blocks.push(blk_id);
+            match self.allocate_block_or_evict() {
+                Ok(blk_id) => logical_blocks.push(blk_id),
+                Err(err) => {
+                    for &blk_id in &logical_blocks {
+                        let _ = self.gpu_allocator.free_block(blk_id);
+                    }
+                    return Err(err);
+                }
+            }
         }
-
-        self.radix_cache
-            .insert_prefix(prompt_tokens, &logical_blocks, &self.gpu_allocator);
 
         self.sequences.insert(
             seq_id,
@@ -388,41 +655,90 @@ impl PagedKvCacheManager {
         Ok(matched_tokens)
     }
 
+    /// Commits GPU-computed full blocks of `seq_id` into `RadixPrefixCache` and marks them
+    /// `pinned_in_radix = true`. Never commits partial tail blocks.
+    pub fn commit_computed_prefix(
+        &mut self,
+        seq_id: u64,
+        tokens: &[u32],
+        computed_tokens: usize,
+    ) -> Result<(), KvCacheError> {
+        let seq = self
+            .sequences
+            .get(&seq_id)
+            .ok_or(KvCacheError::InvalidSequenceId(seq_id))?;
+        let blk_sz = self.gpu_allocator.block_size_tokens() as usize;
+        if blk_sz == 0 {
+            return Ok(());
+        }
+        let valid_tokens = computed_tokens
+            .min(tokens.len())
+            .min(seq.total_tokens as usize);
+        let num_full_blocks = (valid_tokens / blk_sz).min(seq.logical_blocks.len());
+        if num_full_blocks > 0 {
+            self.radix_cache.insert_prefix(
+                &tokens[..num_full_blocks * blk_sz],
+                &seq.logical_blocks[..num_full_blocks],
+                &mut self.gpu_allocator,
+            );
+        }
+        Ok(())
+    }
+
     /// Appends one new token slot during autoregressive decoding, performing Copy-on-Write (CoW)
-    /// if the tail physical block is shared across multiple sequences (`ref_count > 1`).
+    /// if the tail physical block is shared (`ref_count > 1`) or Radix-pinned (`pinned_in_radix`).
     pub fn append_token_slot(
         &mut self,
         seq_id: u64,
     ) -> Result<(u32, Option<(u32, u32)>), KvCacheError> {
         let blk_sz = self.gpu_allocator.block_size_tokens();
-        let seq = self
-            .sequences
-            .get_mut(&seq_id)
-            .ok_or(KvCacheError::InvalidSequenceId(seq_id))?;
+        let (needs_new_block, tail_phys_id) = {
+            let seq = self
+                .sequences
+                .get(&seq_id)
+                .ok_or(KvCacheError::InvalidSequenceId(seq_id))?;
+            if seq.total_tokens % blk_sz == 0 {
+                (true, 0)
+            } else {
+                let tail = *seq
+                    .logical_blocks
+                    .last()
+                    .ok_or(KvCacheError::InvalidSequenceId(seq_id))?;
+                (false, tail)
+            }
+        };
 
-        if seq.total_tokens % blk_sz == 0 {
-            // Current tail block is completely full; allocate a fresh physical block
-            let new_blk = self.gpu_allocator.allocate_block()?;
+        if needs_new_block {
+            // Current tail block is completely full; allocate a fresh (or LRU-evicted) physical block
+            let new_blk = self.allocate_block_or_evict()?;
+            let seq = self
+                .sequences
+                .get_mut(&seq_id)
+                .ok_or(KvCacheError::InvalidSequenceId(seq_id))?;
             seq.logical_blocks.push(new_blk);
             seq.total_tokens += 1;
             Ok((new_blk, None))
         } else {
-            // Tail block has free slots; check if Copy-on-Write is required
-            let tail_phys_id = *seq
-                .logical_blocks
-                .last()
-                .ok_or(KvCacheError::InvalidSequenceId(seq_id))?;
-
-            if self.gpu_allocator.ref_count(tail_phys_id)? > 1 {
-                let fresh_phys_id = self.gpu_allocator.allocate_block()?;
+            // Tail block has free slots; perform CoW if shared or pinned in Radix
+            let need_cow = self.gpu_allocator.ref_count(tail_phys_id)? > 1
+                || self.gpu_allocator.is_pinned(tail_phys_id)?;
+            if need_cow {
+                let fresh_phys_id = self.allocate_block_or_evict()?;
                 self.gpu_allocator.free_block(tail_phys_id)?;
+                let seq = self
+                    .sequences
+                    .get_mut(&seq_id)
+                    .ok_or(KvCacheError::InvalidSequenceId(seq_id))?;
                 if let Some(last_slot) = seq.logical_blocks.last_mut() {
                     *last_slot = fresh_phys_id;
                 }
-                let cow_copy = Some((tail_phys_id, fresh_phys_id));
                 seq.total_tokens += 1;
-                Ok((fresh_phys_id, cow_copy))
+                Ok((fresh_phys_id, Some((tail_phys_id, fresh_phys_id))))
             } else {
+                let seq = self
+                    .sequences
+                    .get_mut(&seq_id)
+                    .ok_or(KvCacheError::InvalidSequenceId(seq_id))?;
                 seq.total_tokens += 1;
                 Ok((tail_phys_id, None))
             }
@@ -810,6 +1126,8 @@ mod tests {
         let matched = mgr.allocate_sequence(101, &prompt1).unwrap();
         assert_eq!(matched, 0);
         assert_eq!(mgr.gpu_allocator.num_free_blocks(), 61);
+        mgr.commit_computed_prefix(101, &prompt1, prompt1.len())
+            .unwrap();
 
         // Second request shares the first 8 tokens (2 full blocks)
         let prompt2: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8, 99, 100];
@@ -931,5 +1249,182 @@ mod tests {
             matched3, 0,
             "Reallocated physical blocks must NOT be aliased by stale radix cache nodes!"
         );
+    }
+
+    #[test]
+    fn test_radix_cross_turn_reuse_after_free_sequence() {
+        let mut mgr = PagedKvCacheManager::new(16, 0, 4); // 16 blocks, 4 tokens/block
+        let prompt_n: Vec<u32> = (1..=32).collect(); // N = 32 tokens = 8 full blocks
+
+        // Turn 1: cold allocate, compute full prompt, commit, then finish/free.
+        assert_eq!(mgr.allocate_sequence(1, &prompt_n).unwrap(), 0);
+        assert_eq!(mgr.gpu_allocator.num_free_blocks(), 8);
+        mgr.commit_computed_prefix(1, &prompt_n, prompt_n.len())
+            .unwrap();
+        mgr.free_sequence(1).unwrap();
+
+        // Blocks stay resident in the evictable LRU pool instead of returning to free_list.
+        assert_eq!(mgr.gpu_allocator.num_free_blocks(), 8);
+        assert_eq!(mgr.gpu_allocator.num_evictable_blocks(), 8);
+        assert_eq!(mgr.gpu_allocator.num_available_blocks(), 16);
+
+        // Turn 2: exact N-token replay MUST leave the last block (4 tokens) private (`N - blk_sz`).
+        let matched_replay = mgr.allocate_sequence(2, &prompt_n).unwrap();
+        assert_eq!(matched_replay, 28);
+        assert_eq!(mgr.gpu_allocator.num_evictable_blocks(), 1); // block 7 still resident
+        assert_eq!(mgr.gpu_allocator.num_free_blocks(), 7); // 1 new private tail block allocated
+        mgr.commit_computed_prefix(2, &prompt_n, prompt_n.len())
+            .unwrap();
+        mgr.free_sequence(2).unwrap();
+        assert_eq!(mgr.gpu_allocator.num_free_blocks(), 8);
+        assert_eq!(mgr.gpu_allocator.num_evictable_blocks(), 8);
+
+        // Turn 3: +8 token append skips ALL N=32 tokens (`8` full blocks).
+        let mut prompt_append: Vec<u32> = prompt_n.clone();
+        prompt_append.extend(101..=108);
+        let matched_append = mgr.allocate_sequence(3, &prompt_append).unwrap();
+        assert_eq!(matched_append, 32);
+        assert_eq!(mgr.gpu_allocator.num_evictable_blocks(), 0);
+        assert_eq!(mgr.gpu_allocator.num_free_blocks(), 6); // 2 new blocks for 8 suffix tokens
+        mgr.commit_computed_prefix(3, &prompt_append, prompt_append.len())
+            .unwrap();
+        mgr.free_sequence(3).unwrap();
+        assert_eq!(mgr.gpu_allocator.num_evictable_blocks(), 10);
+
+        // Turn 4: +1 token beyond N (33 tokens) matches all 32 tokens, leaving 1 token private.
+        let mut prompt_plus1 = prompt_n;
+        prompt_plus1.push(999);
+        assert_eq!(mgr.allocate_sequence(4, &prompt_plus1).unwrap(), 32);
+    }
+
+    #[test]
+    fn test_radix_lru_leaf_eviction_and_uaf_defense() {
+        let mut mgr = PagedKvCacheManager::new(6, 0, 4); // 6 blocks total, 4 tokens/block
+
+        // Prompt A: [1..=12] (3 blocks: A0 -> A1 -> A2)
+        let prompt_a: Vec<u32> = (1..=12).collect();
+        assert_eq!(mgr.allocate_sequence(1, &prompt_a).unwrap(), 0);
+        mgr.commit_computed_prefix(1, &prompt_a, prompt_a.len())
+            .unwrap();
+        mgr.free_sequence(1).unwrap();
+
+        // Prompt B: [1..=8, 201..=204] (shares A0, A1; adds leaf B2)
+        let prompt_b: Vec<u32> = vec![1, 2, 3, 4, 5, 6, 7, 8, 201, 202, 203, 204];
+        assert_eq!(mgr.allocate_sequence(2, &prompt_b).unwrap(), 8);
+        mgr.commit_computed_prefix(2, &prompt_b, prompt_b.len())
+            .unwrap();
+        mgr.free_sequence(2).unwrap();
+        // Currently: free_list = 2 blocks, evictable_blocks = 4 blocks (A0, A1, A2, B2).
+        assert_eq!(mgr.gpu_allocator.num_free_blocks(), 2);
+        assert_eq!(mgr.gpu_allocator.num_evictable_blocks(), 4);
+        assert_eq!(mgr.gpu_allocator.num_available_blocks(), 6);
+
+        // Touch Prompt A (with +1 so A2 is matched too) -> refreshes A2's LRU tick so B2 is now oldest leaf!
+        let mut touch_a = prompt_a.clone();
+        touch_a.push(777);
+        assert_eq!(mgr.allocate_sequence(3, &touch_a).unwrap(), 12);
+        mgr.free_sequence(3).unwrap();
+
+        // Prompt C needs 3 blocks ([301..=312]): 2 from free_list + 1 evicted from Radix!
+        // Because num_available_blocks() == 6 >= 3, no false OOM occurs; B2 (oldest leaf) is evicted.
+        let prompt_c: Vec<u32> = (301..=312).collect();
+        assert_eq!(mgr.allocate_sequence(4, &prompt_c).unwrap(), 0);
+        assert_eq!(mgr.gpu_allocator.num_free_blocks(), 0);
+        assert_eq!(mgr.gpu_allocator.num_evictable_blocks(), 3); // A0, A1, A2 still cached!
+        assert_eq!(mgr.gpu_allocator.num_available_blocks(), 3);
+
+        // Request exceeding num_available_blocks (3) MUST fail with OutOfBlocks and never evict ref_count > 0 blocks.
+        let prompt_too_big: Vec<u32> = (401..=416).collect(); // needs 4 blocks
+        assert!(matches!(
+            mgr.allocate_sequence(5, &prompt_too_big),
+            Err(KvCacheError::OutOfBlocks {
+                requested: 4,
+                available: 3,
+                ..
+            })
+        ));
+        assert_eq!(mgr.gpu_allocator.num_evictable_blocks(), 3);
+
+        // Check Prompt B now only hits shared A0, A1 (8 tokens), NOT evicted B2 (generation incremented!).
+        // First free Prompt C so 13-token probe_b has capacity to inspect whether B2 is still cached.
+        mgr.free_sequence(4).unwrap();
+        let mut probe_b = prompt_b.clone();
+        probe_b.push(888);
+        assert_eq!(mgr.allocate_sequence(6, &probe_b).unwrap(), 8);
+        mgr.free_sequence(6).unwrap();
+
+        // Re-verify A0, A1, A2 are still cached (12-token hit on 13-token probe_a) while B2 was LRU-evicted.
+        let mut probe_a = prompt_a.clone();
+        probe_a.push(999);
+        assert_eq!(mgr.allocate_sequence(7, &probe_a).unwrap(), 12);
+        mgr.free_sequence(7).unwrap();
+
+        // Now allocate 4 blocks ([501..=516]) with 3 free + 3 evictable (A0, A1, A2):
+        // consumes all 3 free + evicts A2 (leaf), leaving A0 and A1 intact.
+        let prompt_d: Vec<u32> = (501..=516).collect();
+        assert_eq!(mgr.allocate_sequence(8, &prompt_d).unwrap(), 0);
+        assert_eq!(mgr.gpu_allocator.num_free_blocks(), 0);
+        assert_eq!(mgr.gpu_allocator.num_evictable_blocks(), 2);
+        mgr.free_sequence(8).unwrap();
+        assert_eq!(mgr.allocate_sequence(9, &probe_a).unwrap(), 8);
+    }
+
+    #[test]
+    fn test_radix_uncommitted_aborted_request_never_pollutes_cache() {
+        let mut mgr = PagedKvCacheManager::new(8, 0, 4);
+        let prompt: Vec<u32> = (1..=16).collect();
+
+        // Allocate without calling commit_computed_prefix (simulates abort before GPU prefill runs).
+        assert_eq!(mgr.allocate_sequence(1, &prompt).unwrap(), 0);
+        mgr.free_sequence(1).unwrap();
+
+        assert_eq!(mgr.gpu_allocator.num_free_blocks(), 8);
+        assert_eq!(mgr.gpu_allocator.num_evictable_blocks(), 0);
+
+        let mut replay = prompt;
+        replay.push(99);
+        assert_eq!(mgr.allocate_sequence(2, &replay).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_radix_cow_guard_on_pinned_block_and_shared_first_token() {
+        let mut mgr = PagedKvCacheManager::new(16, 0, 4);
+
+        // Two prompts starting with the SAME token `1` in block 0 must both cache cleanly.
+        let p1 = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let p2 = vec![1, 9, 10, 11, 12, 13, 14, 15];
+        assert_eq!(mgr.allocate_sequence(1, &p1).unwrap(), 0);
+        mgr.commit_computed_prefix(1, &p1, p1.len()).unwrap();
+        mgr.free_sequence(1).unwrap();
+
+        assert_eq!(mgr.allocate_sequence(2, &p2).unwrap(), 0);
+        mgr.commit_computed_prefix(2, &p2, p2.len()).unwrap();
+        mgr.free_sequence(2).unwrap();
+
+        let mut p1_ext = p1;
+        p1_ext.push(100);
+        let mut p2_ext = p2;
+        p2_ext.push(200);
+        assert_eq!(mgr.allocate_sequence(3, &p1_ext).unwrap(), 8);
+        assert_eq!(mgr.allocate_sequence(4, &p2_ext).unwrap(), 8);
+        mgr.free_sequence(3).unwrap();
+        mgr.free_sequence(4).unwrap();
+
+        // Copy-on-Write guard: if a sequence rolls back into a Radix-pinned block and appends,
+        // `append_token_slot` must CoW-copy instead of mutating the pinned block in place.
+        let p_short = vec![50, 51, 52, 53, 54]; // 5 tokens (block 0 full, block 1 partial)
+        assert_eq!(mgr.allocate_sequence(5, &p_short).unwrap(), 0);
+        mgr.commit_computed_prefix(5, &p_short, 4).unwrap();
+        mgr.rollback_sequence(5, 3).unwrap(); // rolls back into pinned block 0!
+        let (new_blk, cow) = mgr.append_token_slot(5).unwrap();
+        assert!(
+            cow.is_some(),
+            "Appending into a Radix-pinned block must trigger Copy-on-Write"
+        );
+        let (old_blk, fresh_blk) = cow.unwrap();
+        assert_eq!(new_blk, fresh_blk);
+        assert_ne!(old_blk, fresh_blk);
+        assert!(mgr.gpu_allocator.is_pinned(old_blk).unwrap());
+        assert!(!mgr.gpu_allocator.is_pinned(fresh_blk).unwrap());
     }
 }

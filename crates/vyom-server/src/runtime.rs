@@ -1,7 +1,7 @@
 //! Inference Engine Runtime and ORCA Batching Worker.
 
 use crate::server::admission::{ActiveStreamState, EnqueueRequestCmd};
-use crate::server::metrics::current_timestamp_us;
+use crate::server::metrics::{ServerMetrics, current_timestamp_us};
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -30,6 +30,9 @@ pub struct EngineRuntime {
     pub dflash_drafter: Option<MetalDFlash2Drafter>,
     pub draft_rng: DeterministicRng,
     pub decode_plan_workspace: FlashInferSchedulePlan,
+    pub metrics: Arc<ServerMetrics>,
+    last_synced_radix_hits: u64,
+    last_synced_radix_total: u64,
     pub total_tokens_emitted: usize,
     pub spec_steps: u64,
     pub total_drafted: u64,
@@ -156,6 +159,9 @@ impl EngineRuntime {
             dflash_drafter: None,
             draft_rng: DeterministicRng::new(0xCAFEBABE),
             decode_plan_workspace: FlashInferSchedulePlan::empty(),
+            metrics: Arc::new(ServerMetrics::default()),
+            last_synced_radix_hits: 0,
+            last_synced_radix_total: 0,
             total_tokens_emitted: 0,
             spec_steps: 0,
             total_drafted: 0,
@@ -196,6 +202,9 @@ impl EngineRuntime {
             dflash_drafter: None,
             draft_rng: DeterministicRng::new(0xCAFEBABE),
             decode_plan_workspace: FlashInferSchedulePlan::empty(),
+            metrics: Arc::new(ServerMetrics::default()),
+            last_synced_radix_hits: 0,
+            last_synced_radix_total: 0,
             total_tokens_emitted: 0,
             spec_steps: 0,
             total_drafted: 0,
@@ -380,6 +389,33 @@ impl EngineRuntime {
         Ok(())
     }
 
+    /// Attaches a shared `ServerMetrics` instance so Radix cache hit telemetry is exposed via `/metrics`.
+    pub fn attach_metrics(&mut self, metrics: Arc<ServerMetrics>) {
+        self.metrics = metrics;
+        self.last_synced_radix_hits = 0;
+        self.last_synced_radix_total = 0;
+        self.sync_radix_metrics();
+    }
+
+    fn sync_radix_metrics(&mut self) {
+        let hits = self.scheduler.radix_prefix_hits_tokens;
+        let total = self.scheduler.radix_prefix_total_prompt_tokens;
+        let delta_hits = hits.saturating_sub(self.last_synced_radix_hits);
+        let delta_total = total.saturating_sub(self.last_synced_radix_total);
+        if delta_hits > 0 {
+            self.metrics
+                .radix_prefix_hits_tokens
+                .fetch_add(delta_hits, Ordering::Relaxed);
+            self.last_synced_radix_hits = hits;
+        }
+        if delta_total > 0 {
+            self.metrics
+                .radix_prefix_total_prompt_tokens
+                .fetch_add(delta_total, Ordering::Relaxed);
+            self.last_synced_radix_total = total;
+        }
+    }
+
     /// Toggles per-head INT8 KV-cache compression on the primary executor (2x KV compression).
     pub fn set_kv_quant_int8(&mut self, enabled: bool) -> Result<(), String> {
         self.executor
@@ -450,7 +486,12 @@ impl EngineRuntime {
         let rem_ctx = max_ctx.saturating_sub(pos + 1);
         let blk_sz = self.scheduler.kv_manager.gpu_allocator.block_size_tokens() as usize;
         let tail_free = ((pos + 1).div_ceil(blk_sz) * blk_sz).saturating_sub(pos + 1);
-        let alloc_free = self.scheduler.kv_manager.gpu_allocator.num_free_blocks() * blk_sz;
+        let alloc_free = self
+            .scheduler
+            .kv_manager
+            .gpu_allocator
+            .num_available_blocks()
+            * blk_sz;
         let free_kv = tail_free + alloc_free;
         15.min(rem_new).min(rem_ctx).min(free_kv)
     }
@@ -930,6 +971,13 @@ impl EngineRuntime {
             active_streams.remove(&req_id);
             self.cleanup_request_spec_state(req_id);
         } else {
+            if let Some(ctx) = self.scheduler.context_tokens(req_id) {
+                let computed_len = pos + 1 + committed_bonus.len();
+                let _ =
+                    self.scheduler
+                        .kv_manager
+                        .commit_computed_prefix(req_id, &ctx, computed_len);
+            }
             if let Some(dflash) = self.dflash_drafter.as_mut() {
                 dflash.record_pending_target_hidden(req_id, pos as u32, 1 + committed_bonus.len());
             }
@@ -973,6 +1021,7 @@ impl EngineRuntime {
         let Some(batch) = self.scheduler.schedule_next_iteration().ok().flatten() else {
             return false;
         };
+        self.sync_radix_metrics();
 
         let batch_size = batch.selective_batch.scheduled_req_ids.len();
         let single_decode_spec_active = batch_size == 1
@@ -984,8 +1033,11 @@ impl EngineRuntime {
                 || self.draft_model.is_some());
 
         if single_decode_spec_active && self.supports_linear_speculation() {
-            let (req_id, tok_offset, _num_toks, _) =
+            let (req_id, tok_offset, _num_toks, _, sched_start_pos) =
                 batch.selective_batch.attention_request_slices[0];
+            if let Some(state) = active_streams.get_mut(&req_id) {
+                state.start_pos = sched_start_pos;
+            }
             let current_input_tok = batch.selective_batch.flattened_input_tokens[tok_offset];
             if let Some(done) = self
                 .try_single_pass_linear_speculation(active_streams, req_id, current_input_tok)
@@ -1011,16 +1063,15 @@ impl EngineRuntime {
         let single_req_in_iteration = batch.selective_batch.attention_request_slices.len() == 1;
         let mut prefill_results: Vec<(u64, u32, bool)> = Vec::new();
 
-        for (req_id, tok_offset, num_toks, _is_prefill) in
+        for &(req_id, tok_offset, num_toks, is_prefill, sched_start_pos) in
             &batch.selective_batch.attention_request_slices
         {
             let should_emit = self
                 .scheduler
-                .will_emit_current_iteration_token(*req_id)
+                .will_emit_current_iteration_token(req_id)
                 .unwrap_or(false);
-            let request_state = active_streams.get_mut(req_id).map(|state| {
-                let prev_pos = state.start_pos;
-                state.start_pos += *num_toks;
+            let request_state = active_streams.get_mut(&req_id).map(|state| {
+                state.start_pos = sched_start_pos + num_toks;
                 (
                     state.tx.clone(),
                     state.temperature,
@@ -1028,22 +1079,22 @@ impl EngineRuntime {
                     state.top_k,
                     state.seed,
                     state.repetition_penalty,
-                    prev_pos,
+                    sched_start_pos,
                 )
             });
             let Some((_, temp, top_p, top_k, seed, rep_pen, start_pos)) = request_state else {
                 eprintln!("Vyom scheduler returned unknown request {req_id}; dropping it");
-                let _ = self.scheduler.abort_request(*req_id);
-                active_streams.remove(req_id);
+                let _ = self.scheduler.abort_request(req_id);
+                active_streams.remove(&req_id);
                 continue;
             };
 
-            let req_tokens = &batch.selective_batch.flattened_input_tokens
-                [*tok_offset..(*tok_offset + *num_toks)];
+            let req_tokens =
+                &batch.selective_batch.flattened_input_tokens[tok_offset..(tok_offset + num_toks)];
 
-            if req_tokens.len() > 1 {
+            if req_tokens.len() > 1 || (is_prefill && !should_emit) {
                 let prefix_plan = self.scheduler.kv_manager.build_deduplicated_prefill_layout(
-                    *req_id,
+                    req_id,
                     start_pos as u32,
                     req_tokens.len() as u32,
                     self.scheduler.max_blocks_per_cta,
@@ -1052,8 +1103,8 @@ impl EngineRuntime {
                     Ok(p) => p,
                     Err(err) => {
                         eprintln!("Vyom request {req_id} failed: {err}");
-                        let _ = self.scheduler.abort_request(*req_id);
-                        active_streams.remove(req_id);
+                        let _ = self.scheduler.abort_request(req_id);
+                        active_streams.remove(&req_id);
                         continue;
                     }
                 };
@@ -1062,7 +1113,7 @@ impl EngineRuntime {
                     .map(|i| (start_pos + i) as u32)
                     .collect();
                 let samp_cfg =
-                    self.make_sampling_config(*req_id, start_pos as u32, temp, top_p, top_k, seed);
+                    self.make_sampling_config(req_id, start_pos as u32, temp, top_p, top_k, seed);
                 match self
                     .executor
                     .forward_prefill_batch(
@@ -1075,38 +1126,38 @@ impl EngineRuntime {
                     .await
                 {
                     Ok(target_tok) => {
-                        if single_req_in_iteration && self.dflash_drafter.is_some() {
+                        if should_emit && single_req_in_iteration && self.dflash_drafter.is_some() {
                             dflash_captured_node =
-                                Some((*req_id, (start_pos + req_tokens.len() - 1) as u32));
+                                Some((req_id, (start_pos + req_tokens.len() - 1) as u32));
                         }
-                        prefill_results.push((*req_id, target_tok, should_emit));
+                        prefill_results.push((req_id, target_tok, should_emit));
                     }
                     Err(err) => {
                         eprintln!("Vyom prefill batch failed for request {req_id}: {err}");
-                        let _ = self.scheduler.abort_request(*req_id);
-                        active_streams.remove(req_id);
+                        let _ = self.scheduler.abort_request(req_id);
+                        active_streams.remove(&req_id);
                     }
                 }
             } else {
                 let input_token = req_tokens[0];
                 let position = start_pos as u32;
                 let samp_cfg =
-                    self.make_sampling_config(*req_id, position, temp, top_p, top_k, seed);
+                    self.make_sampling_config(req_id, position, temp, top_p, top_k, seed);
                 let out_idx = primary_outputs.len();
-                primary_outputs.push((*req_id, 0));
-                client_visible_tokens.insert(*req_id, should_emit);
-                decode_req_to_output_idx.insert(*req_id, out_idx);
-                decode_req_ids.push(*req_id);
+                primary_outputs.push((req_id, 0));
+                client_visible_tokens.insert(req_id, should_emit);
+                decode_req_to_output_idx.insert(req_id, out_idx);
+                decode_req_ids.push(req_id);
                 decode_tokens.push(input_token);
                 decode_positions.push(position);
                 if single_req_in_iteration && self.dflash_drafter.is_some() {
-                    dflash_captured_node = Some((*req_id, position));
+                    dflash_captured_node = Some((req_id, position));
                 }
                 decode_samplings.push(samp_cfg);
                 decode_rep_penalties.push(rep_pen);
                 if (rep_pen - 1.0).abs() > 1e-4 {
                     decode_histories
-                        .push(self.scheduler.context_tokens(*req_id).unwrap_or_default());
+                        .push(self.scheduler.context_tokens(req_id).unwrap_or_default());
                 } else {
                     decode_histories.push(Vec::new());
                 }
@@ -1184,6 +1235,19 @@ impl EngineRuntime {
                         active_streams.remove(req_id);
                     }
                 }
+            }
+        }
+
+        for &req_id in &decode_req_ids {
+            if let (Some(ctx), Some(seq_len)) = (
+                self.scheduler.context_tokens(req_id),
+                self.scheduler.kv_manager.sequence_len(req_id),
+            ) {
+                let _ = self.scheduler.kv_manager.commit_computed_prefix(
+                    req_id,
+                    &ctx,
+                    seq_len as usize,
+                );
             }
         }
 
