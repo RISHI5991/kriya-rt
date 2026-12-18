@@ -243,6 +243,15 @@ pub struct ScatterAcceptedKvParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+pub struct TreeKvCopyParams {
+    pub num_nodes: u32,
+    pub kv_dim: u32,
+    pub dst_node_stride: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 pub struct DeltaNetParams {
     pub batch_size: u32,
     pub num_heads: u32,
@@ -1927,6 +1936,8 @@ pub struct MetalExecutor {
     /// committed to the KV cache without re-running the full forward pass.
     pub tree_k_buf: Buffer,
     pub tree_v_buf: Buffer,
+    /// Pre-allocated GPU buffer of `ScatterAcceptedKvEntry` for speculative KV commit.
+    pub scatter_entries_buf: Buffer,
     /// Ping-pong scratch toggle for double-buffered CPU/GPU overlap.
     /// Iteration N encodes into scratch[idx], iteration N+1 encodes into scratch[idx^1].
     pub scratch_ping_pong_idx: u32,
@@ -2096,6 +2107,8 @@ impl MetalExecutor {
             "bsr_paged_gqa_prefill_d256",
             "bsr_paged_gqa_tiled_mma_prefill",
             "bsr_paged_gqa_tiled_mma_prefill_4warp",
+            "copy_tree_kv_layer_bf16",
+            "scatter_accepted_kv_bf16",
             "gpu_token_sampler_stage1",
             "gpu_token_sampler_stage2",
         ] {
@@ -2398,6 +2411,7 @@ impl MetalExecutor {
             // Layout: [num_layers, max_tree_nodes, max_kv_dim] in BF16
             tree_k_buf: alloc(num_layers * 16 * max_kv_dim * 2),
             tree_v_buf: alloc(num_layers * 16 * max_kv_dim * 2),
+            scatter_entries_buf: alloc(16 * std::mem::size_of::<ScatterAcceptedKvEntry>()),
             scratch_ping_pong_idx: 0,
             residual_buf_ping: alloc(256),
             residual_buf_pong: alloc(256),
@@ -4093,6 +4107,49 @@ impl MetalExecutor {
         Ok(())
     }
 
+    /// Encodes `copy_tree_kv_layer_bf16` to capture one layer's flat `[num_nodes, kv_dim]`
+    /// K and V tensors into `[16, dst_node_stride]` slots in `tree_k_buf` / `tree_v_buf`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_copy_tree_kv_layer(
+        pipeline_cache: &mut MetalPipelineCache,
+        enc: &ComputeCommandEncoderRef,
+        src_k_buf: &Buffer,
+        src_v_buf: &Buffer,
+        dst_tree_k_buf: &Buffer,
+        dst_tree_k_byte_offset: u64,
+        dst_tree_v_buf: &Buffer,
+        dst_tree_v_byte_offset: u64,
+        num_nodes: u32,
+        kv_dim: u32,
+        dst_node_stride: u32,
+    ) -> Result<(), MetalError> {
+        if num_nodes == 0 || kv_dim == 0 {
+            return Ok(());
+        }
+        let pso = pipeline_cache.get_or_compile("copy_tree_kv_layer_bf16")?;
+        let params = TreeKvCopyParams {
+            num_nodes,
+            kv_dim,
+            dst_node_stride,
+            _pad: 0,
+        };
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(src_k_buf), 0);
+        enc.set_buffer(1, Some(src_v_buf), 0);
+        enc.set_buffer(2, Some(dst_tree_k_buf), dst_tree_k_byte_offset);
+        enc.set_buffer(3, Some(dst_tree_v_buf), dst_tree_v_byte_offset);
+        enc.set_bytes(
+            4,
+            std::mem::size_of::<TreeKvCopyParams>() as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(kv_dim.div_ceil(256).max(1) as u64, num_nodes as u64, 1),
+            MTLSize::new(256, 1, 1),
+        );
+        Ok(())
+    }
+
     /// Encodes `scatter_accepted_kv_bf16` or `scatter_accepted_kv_int8` to copy selected
     /// speculative `(tree_node_idx -> phys_blk_id, slot_in_blk)` entries directly on the GPU.
     #[allow(clippy::too_many_arguments)]
@@ -4314,26 +4371,49 @@ impl MetalExecutor {
         Ok(dequantized)
     }
 
-    /// Runs the full transformer stack for all EAGLE draft tree nodes in a single
-    /// GPU pass using tree-attention verification. Returns per-node logits AND
-    /// per-node hidden states (after final RMSNorm, before LM Head).
-    ///
-    /// Unlike `forward_and_sample`, this does NOT write to the KV cache — tree
-    /// nodes are speculative candidates that may be rejected. They attend to the
-    /// historical paged KV prefix and to ancestor tree nodes via `tree_mask`.
-    pub async fn forward_tree_logits(
+    #[inline]
+    fn max_kv_dim_for_descriptor(descriptor: &ModelArchDescriptor, fallback_h: usize) -> usize {
+        descriptor
+            .layers
+            .iter()
+            .map(|l| match l.seq_mixer {
+                SequenceMixerDescriptor::GroupedQueryAttention {
+                    num_kv_heads,
+                    head_dim,
+                    ..
+                } => (num_kv_heads as usize) * (head_dim as usize),
+                SequenceMixerDescriptor::GatedDeltaNetRecurrence {
+                    num_heads,
+                    head_key_dim,
+                    head_val_dim,
+                    ..
+                } => (num_heads as usize) * ((head_key_dim as usize) * 2 + (head_val_dim as usize)),
+            })
+            .max()
+            .unwrap_or(fallback_h)
+    }
+
+    fn encode_tree_transformer_pass(
         &mut self,
+        enc: &ComputeCommandEncoderRef,
         descriptor: &ModelArchDescriptor,
         schedule_plan: &FlashInferSchedulePlan,
         tree_tokens: &[u32],
         tree_mask: &[bool],
-    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), MetalError> {
+        tree_positions: &[u32],
+    ) -> Result<(usize, usize, usize), MetalError> {
         if tree_tokens.is_empty() {
             return Err(MetalError::InvalidExecutionInput(
                 "tree_tokens must not be empty".into(),
             ));
         }
         let num_tree_nodes = tree_tokens.len();
+        if tree_positions.len() != num_tree_nodes {
+            return Err(MetalError::InvalidExecutionInput(format!(
+                "tree_positions has {} entries; expected {num_tree_nodes}",
+                tree_positions.len()
+            )));
+        }
         let expected_mask_len = num_tree_nodes.checked_mul(num_tree_nodes).ok_or_else(|| {
             MetalError::InvalidExecutionInput("tree mask dimensions overflow usize".into())
         })?;
@@ -4352,12 +4432,17 @@ impl MetalExecutor {
                 Ok(())
             }
         };
-        // Tree K/V scratch space is deliberately bounded to the supported EAGLE tree.
+        // Tree K/V scratch space is deliberately bounded to max 16 tree nodes.
         check_capacity("tree_tokens", num_tree_nodes, 16)?;
         check_capacity(
             "tree_tokens",
             num_tree_nodes,
             self.input_tokens_buf.length() as usize / std::mem::size_of::<u32>(),
+        )?;
+        check_capacity(
+            "tree_positions",
+            tree_positions.len(),
+            self.seq_positions_buf.length() as usize / std::mem::size_of::<u32>(),
         )?;
         check_capacity(
             "tree_mask",
@@ -4382,21 +4467,9 @@ impl MetalExecutor {
         let h = descriptor.hidden_size as usize;
         let vocab_capped = descriptor.vocab_size as usize;
         let num_k_blocks = h.div_ceil(64);
-        let _logits_bytes = num_tree_nodes * vocab_capped * 2;
-
-        // Use pre-allocated tree logits buffer (avoids per-call allocation on hot path).
-        // Sized for max 16 tree nodes; validated by check_capacity above.
-        let logits_tmp = self.tree_logits_buf.clone();
-
+        let max_kv_dim = Self::max_kv_dim_for_descriptor(descriptor, h);
         let prefix_total_tokens =
             Self::compute_prefix_total_tokens(schedule_plan, self.block_size_tokens);
-        let tree_abs_positions =
-            Self::compute_tree_abs_positions(tree_mask, num_tree_nodes, prefix_total_tokens);
-        check_capacity(
-            "tree_positions",
-            tree_abs_positions.len(),
-            self.seq_positions_buf.length() as usize / std::mem::size_of::<u32>(),
-        )?;
 
         // Copy tree tokens, mask, positions, and BSR layout to GPU buffers
         unsafe {
@@ -4406,9 +4479,9 @@ impl MetalExecutor {
                 tree_tokens.len(),
             );
             std::ptr::copy_nonoverlapping(
-                tree_abs_positions.as_ptr(),
+                tree_positions.as_ptr(),
                 self.seq_positions_buf.contents() as *mut u32,
-                tree_abs_positions.len(),
+                tree_positions.len(),
             );
             let mask_u8: Vec<u8> = tree_mask.iter().map(|&b| u8::from(b)).collect();
             std::ptr::copy_nonoverlapping(
@@ -4439,9 +4512,6 @@ impl MetalExecutor {
             }
         }
 
-        let cmd_buf = self.command_queue.new_command_buffer();
-        let enc = cmd_buf.new_compute_command_encoder();
-
         // 1. Token Embedding Lookup for all tree nodes
         Self::encode_embedding_lookup(
             &mut self.pipeline_cache,
@@ -4454,11 +4524,12 @@ impl MetalExecutor {
             num_k_blocks as u32,
         )?;
 
-        // 2. Execute all Transformer layers (tree mode — no KV cache writes)
+        // 2. Execute all Transformer layers (tree mode — K/V captured to tree buffers, not paged KV)
         for (l_idx, layer) in descriptor.layers.iter().enumerate() {
             let lw = self.weights.layer(l_idx);
             let layer_kv_offset = self.layer_kv_byte_offset(l_idx);
             let eps = Self::norm_eps(&layer.attn_norm);
+
             // 2a. Pre-Attention RMSNorm
             Self::encode_rmsnorm(
                 &mut self.pipeline_cache,
@@ -4569,6 +4640,23 @@ impl MetalExecutor {
                         MTLSize::new(32, 1, 1),
                     );
 
+                    // Capture post-RoPE K and V vectors into per-layer tree buffers ON GPU
+                    // for later zero-recompute speculative KV commit.
+                    let layer_tree_offset = (l_idx * 16 * max_kv_dim * 2) as u64;
+                    Self::encode_copy_tree_kv_layer(
+                        &mut self.pipeline_cache,
+                        enc,
+                        &self.k_buf,
+                        &self.v_buf,
+                        &self.tree_k_buf,
+                        layer_tree_offset,
+                        &self.tree_v_buf,
+                        layer_tree_offset,
+                        num_tree_nodes as u32,
+                        kv_dim,
+                        max_kv_dim as u32,
+                    )?;
+
                     // Shared-KV small-M tree/chain verification attention
                     let layer_kv_scales_offset = self.layer_kv_scales_byte_offset(l_idx);
                     let params = TreeVerifyGqaParams {
@@ -4610,53 +4698,6 @@ impl MetalExecutor {
                         &params,
                     )?;
 
-                    // Write K/V for each tree node to commit buffers (for speculative KV commit)
-                    // Tree node n is at position base_pos + n in the accepted path.
-                    // Buffer layout: [num_layers, 16, max_q_dim] BF16
-                    let kv_dim = num_kv_heads * head_dim;
-                    let max_kv_dim = descriptor
-                        .layers
-                        .iter()
-                        .map(|l| match l.seq_mixer {
-                            SequenceMixerDescriptor::GroupedQueryAttention {
-                                num_kv_heads,
-                                head_dim,
-                                ..
-                            } => (num_kv_heads as usize) * (head_dim as usize),
-                            SequenceMixerDescriptor::GatedDeltaNetRecurrence {
-                                num_heads,
-                                head_key_dim,
-                                head_val_dim,
-                                ..
-                            } => {
-                                (num_heads as usize)
-                                    * ((head_key_dim as usize) * 2 + (head_val_dim as usize))
-                            }
-                        })
-                        .max()
-                        .unwrap_or(h);
-                    let layer_tree_offset = l_idx * 16 * max_kv_dim * 2;
-                    let node_stride = max_kv_dim * 2;
-                    for n in 0..num_tree_nodes {
-                        let src_k = self.k_buf.contents() as *const u8;
-                        let src_v = self.v_buf.contents() as *const u8;
-                        let dst_k = self.tree_k_buf.contents() as *mut u8;
-                        let dst_v = self.tree_v_buf.contents() as *mut u8;
-                        let node_bytes = (kv_dim as usize) * 2;
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                src_k.add(n * node_bytes),
-                                dst_k.add(layer_tree_offset + n * node_stride),
-                                node_bytes,
-                            );
-                            std::ptr::copy_nonoverlapping(
-                                src_v.add(n * node_bytes),
-                                dst_v.add(layer_tree_offset + n * node_stride),
-                                node_bytes,
-                            );
-                        }
-                    }
-
                     if let (Some(gate_mode), Some(g_proj)) =
                         (descriptor.attn_output_gate, lw.g_proj.as_ref())
                     {
@@ -4692,16 +4733,9 @@ impl MetalExecutor {
                     )?;
                 }
                 SequenceMixerDescriptor::GatedDeltaNetRecurrence { .. } => {
-                    // For tree verification, pass through identity (DeltaNet not used
-                    // in speculative path for now)
-                    let total_elems = num_tree_nodes * h;
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            self.norm_out_buf.contents() as *const u8,
-                            self.proj_out_buf.contents() as *mut u8,
-                            total_elems * 2,
-                        );
-                    }
+                    return Err(MetalError::InvalidExecutionInput(
+                        "GatedDeltaNet is not supported in speculative tree verification".into(),
+                    ));
                 }
             }
 
@@ -4775,7 +4809,9 @@ impl MetalExecutor {
                     )?;
                 }
                 ChannelMixerDescriptor::SparseMoE { .. } => {
-                    // MoE tree verification not yet implemented — identity pass-through
+                    return Err(MetalError::InvalidExecutionInput(
+                        "SparseMoE is not supported in speculative tree verification".into(),
+                    ));
                 }
             }
 
@@ -4825,7 +4861,7 @@ impl MetalExecutor {
             &descriptor.final_norm,
         )?;
 
-        // 4. LM Head Projection -> logits per tree node (writes to temp buffer)
+        // 4. LM Head Projection -> logits per tree node (writes to pre-allocated tree_logits_buf)
         let (lm_w, lm_s) = if let (Some(a), Some(s)) = (
             self.weights.lm_head_aligned.as_ref(),
             self.weights.lm_head_scales.as_ref(),
@@ -4842,118 +4878,291 @@ impl MetalExecutor {
             self.weights.lm_head_format,
             &self.norm_out_buf,
             0,
-            &logits_tmp,
+            &self.tree_logits_buf,
             num_tree_nodes as u32,
             vocab_capped as u32,
             h as u32,
         )?;
 
+        Ok((num_tree_nodes, h, vocab_capped))
+    }
+
+    /// Evaluates a tree or chain of `tree_tokens` in ONE parallel GPU forward pass at explicit
+    /// sequence positions `tree_positions`, returning full logits and hidden features per node.
+    ///
+    /// Unlike `forward_and_sample`, this does NOT write directly to the paged KV cache — tree
+    /// K/V vectors are captured GPU-side into `tree_k_buf` / `tree_v_buf` so accepted paths
+    /// can be scattered via `commit_speculative_kv`.
+    pub async fn forward_tree_logits(
+        &mut self,
+        descriptor: &ModelArchDescriptor,
+        schedule_plan: &FlashInferSchedulePlan,
+        tree_tokens: &[u32],
+        tree_mask: &[bool],
+        tree_positions: &[u32],
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), MetalError> {
+        let cmd_queue = self.command_queue.clone();
+        let cmd_buf = cmd_queue.new_command_buffer();
+        let enc = cmd_buf.new_compute_command_encoder();
+        let (num_tree_nodes, h, vocab_capped) = match self.encode_tree_transformer_pass(
+            enc,
+            descriptor,
+            schedule_plan,
+            tree_tokens,
+            tree_mask,
+            tree_positions,
+        ) {
+            Ok(dims) => dims,
+            Err(err) => {
+                enc.end_encoding();
+                return Err(err);
+            }
+        };
         enc.end_encoding();
         let gpu_wait = Self::commit_and_prepare_wait(cmd_buf);
         Self::wait_for_committed_gpu(cmd_buf, gpu_wait).await?;
 
         // Read back hidden states per tree node (BF16 -> F32) after GPU execution.
-        // These are the ACTUAL target model hidden states — needed for correct EAGLE acceptance.
         let hidden_data =
             self.read_u16_slice_as_f32_from_buffer(&self.norm_out_buf, 0, num_tree_nodes * h);
-        let mut target_features = Vec::with_capacity(num_tree_nodes);
-        for node in 0..num_tree_nodes {
-            let start = node * h;
-            let end = start + h;
-            let node_feat: Vec<f32> = hidden_data[start..end].to_vec();
-            target_features.push(node_feat);
-        }
+        let target_features: Vec<Vec<f32>> =
+            hidden_data.chunks_exact(h).map(|c| c.to_vec()).collect();
 
         // Read back logits for all tree nodes (BF16 -> F32)
-        let logits_data =
-            self.read_u16_slice_as_f32_from_buffer(&logits_tmp, 0, num_tree_nodes * vocab_capped);
-        let mut all_logits = Vec::with_capacity(num_tree_nodes);
-        for node in 0..num_tree_nodes {
-            let start = node * vocab_capped;
-            let end = start + vocab_capped;
-            all_logits.push(logits_data[start..end].to_vec());
-        }
+        let logits_data = self.read_u16_slice_as_f32_from_buffer(
+            &self.tree_logits_buf,
+            0,
+            num_tree_nodes * vocab_capped,
+        );
+        let all_logits: Vec<Vec<f32>> = logits_data
+            .chunks_exact(vocab_capped)
+            .map(|c| c.to_vec())
+            .collect();
 
         Ok((all_logits, target_features))
     }
 
-    /// Commits accepted speculative tokens' K/V to the KV cache without re-running
-    /// the full forward pass. K/V for each tree node was already computed during
-    /// `forward_tree_logits` and stored in `tree_k_buf` / `tree_v_buf`.
+    /// Thin wrapper over [`Self::forward_tree_logits`] that derives absolute positions from
+    /// `tree_mask` ancestry depth + `prefix_total_tokens`.
+    pub async fn forward_tree_logits_auto_positions(
+        &mut self,
+        descriptor: &ModelArchDescriptor,
+        schedule_plan: &FlashInferSchedulePlan,
+        tree_tokens: &[u32],
+        tree_mask: &[bool],
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), MetalError> {
+        let prefix_total_tokens =
+            Self::compute_prefix_total_tokens(schedule_plan, self.block_size_tokens);
+        let tree_abs_positions =
+            Self::compute_tree_abs_positions(tree_mask, tree_tokens.len(), prefix_total_tokens);
+        self.forward_tree_logits(
+            descriptor,
+            schedule_plan,
+            tree_tokens,
+            tree_mask,
+            &tree_abs_positions,
+        )
+        .await
+    }
+
+    /// Fast GPU-argmax tree/chain verification for greedy decoding (`temp <= 1e-5`,
+    /// `repetition_penalty == 1.0`): executes the exact tree forward pass plus per-node
+    /// `gpu_token_sampler_stage1` + `gpu_token_sampler_stage2` in the same command buffer,
+    /// reading back only `M <= 16` `u32` token IDs (`<= 64` bytes).
+    pub async fn forward_tree_verify_greedy(
+        &mut self,
+        descriptor: &ModelArchDescriptor,
+        schedule_plan: &FlashInferSchedulePlan,
+        tree_tokens: &[u32],
+        tree_mask: &[bool],
+        tree_positions: &[u32],
+    ) -> Result<Vec<u32>, MetalError> {
+        let cmd_queue = self.command_queue.clone();
+        let cmd_buf = cmd_queue.new_command_buffer();
+        let enc = cmd_buf.new_compute_command_encoder();
+        let (num_tree_nodes, _h, vocab_capped) = match self.encode_tree_transformer_pass(
+            enc,
+            descriptor,
+            schedule_plan,
+            tree_tokens,
+            tree_mask,
+            tree_positions,
+        ) {
+            Ok(dims) => dims,
+            Err(err) => {
+                enc.end_encoding();
+                return Err(err);
+            }
+        };
+
+        let pso1 = match self
+            .pipeline_cache
+            .get_or_compile("gpu_token_sampler_stage1")
+        {
+            Ok(pso) => pso,
+            Err(err) => {
+                enc.end_encoding();
+                return Err(err);
+            }
+        };
+        let pso2 = match self
+            .pipeline_cache
+            .get_or_compile("gpu_token_sampler_stage2")
+        {
+            Ok(pso) => pso,
+            Err(err) => {
+                enc.end_encoding();
+                return Err(err);
+            }
+        };
+
+        let samp = SamplingConfig {
+            vocab_size: vocab_capped as u32,
+            greedy: 1,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            rng_seed: 0,
+        };
+        let num_chunks = 64u32;
+
+        for node in 0..num_tree_nodes {
+            let logits_offset = (node * vocab_capped * std::mem::size_of::<u16>()) as u64;
+            let sample_offset = (node * std::mem::size_of::<u32>()) as u64;
+
+            enc.set_compute_pipeline_state(&pso1);
+            enc.set_buffer(0, Some(&self.tree_logits_buf), logits_offset);
+            enc.set_buffer(1, Some(&self.sampler_partial_vals_buf), 0);
+            enc.set_buffer(2, Some(&self.sampler_partial_idxs_buf), 0);
+            enc.set_bytes(
+                3,
+                std::mem::size_of::<SamplingConfig>() as u64,
+                &samp as *const _ as *const _,
+            );
+            enc.dispatch_thread_groups(
+                MTLSize::new(num_chunks as u64, 1, 1),
+                MTLSize::new(256, 1, 1),
+            );
+
+            enc.set_compute_pipeline_state(&pso2);
+            enc.set_buffer(0, Some(&self.sampler_partial_vals_buf), 0);
+            enc.set_buffer(1, Some(&self.sampler_partial_idxs_buf), 0);
+            enc.set_buffer(2, Some(&self.sampled_token_buf), sample_offset);
+            enc.set_bytes(3, 4, &num_chunks as *const u32 as *const _);
+            enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(64, 1, 1));
+        }
+
+        enc.end_encoding();
+        let gpu_wait = Self::commit_and_prepare_wait(cmd_buf);
+        Self::wait_for_committed_gpu(cmd_buf, gpu_wait).await?;
+
+        let mut preds = Vec::with_capacity(num_tree_nodes);
+        for node in 0..num_tree_nodes {
+            preds.push(self.read_u32_from_buffer(&self.sampled_token_buf, node * 4));
+        }
+        Ok(preds)
+    }
+
+    /// Commits accepted speculative tokens' K/V to the paged KV cache on the GPU
+    /// (supports both BF16 KV and INT8 KV with per-head scale calculation) without
+    /// re-running the forward pass. K/V for each tree node was captured into
+    /// `tree_k_buf` / `tree_v_buf` during `forward_tree_logits` / `forward_tree_verify_greedy`.
     ///
-    /// `accepted_nodes` is a list of (tree_node_idx, phys_blk_id, slot_in_blk) tuples
-    /// for each accepted bonus token, computed by the server via
-    /// `PagedKvCacheManager::append_token_slot` and `block_for_position`.
+    /// Waits for GPU command buffer completion before returning so `scatter_entries_buf`
+    /// and the updated KV cache are immediately safe to consume.
     pub fn commit_speculative_kv(
         &mut self,
         descriptor: &ModelArchDescriptor,
         accepted_nodes: &[(u32, u32, u32)], // (tree_node_idx, phys_blk_id, slot_in_blk)
     ) -> Result<(), MetalError> {
-        let num_layers = descriptor.layers.len();
-        let h = descriptor.hidden_size as usize;
-        let max_kv_dim = descriptor
-            .layers
-            .iter()
-            .map(|l| match l.seq_mixer {
-                SequenceMixerDescriptor::GroupedQueryAttention {
-                    num_kv_heads,
-                    head_dim,
-                    ..
-                } => (num_kv_heads as usize) * (head_dim as usize),
-                SequenceMixerDescriptor::GatedDeltaNetRecurrence {
-                    num_heads,
-                    head_key_dim,
-                    head_val_dim,
-                    ..
-                } => (num_heads as usize) * ((head_key_dim as usize) * 2 + (head_val_dim as usize)),
-            })
-            .max()
-            .unwrap_or(h);
+        if accepted_nodes.is_empty() {
+            return Ok(());
+        }
+        if accepted_nodes.len() > 16 {
+            return Err(MetalError::InvalidExecutionInput(format!(
+                "commit_speculative_kv accepts at most 16 nodes, got {}",
+                accepted_nodes.len()
+            )));
+        }
 
-        for &(node_idx, phys_blk_id, slot_in_blk) in accepted_nodes {
-            for (l_idx, layer) in descriptor.layers.iter().enumerate().take(num_layers) {
-                let (num_kv_heads, head_dim) = match layer.seq_mixer {
-                    SequenceMixerDescriptor::GroupedQueryAttention {
-                        num_kv_heads,
-                        head_dim,
-                        ..
-                    } => (num_kv_heads as usize, head_dim as usize),
-                    SequenceMixerDescriptor::GatedDeltaNetRecurrence {
-                        num_heads,
-                        head_key_dim,
-                        ..
-                    } => (num_heads as usize, head_key_dim as usize),
-                };
-                let kv_dim = num_kv_heads * head_dim;
-                let layer_kv_offset = self.layer_kv_byte_offset(l_idx);
-
-                // Offset into KV cache for this (block, slot)
-                let kv_offset = ((phys_blk_id as usize * self.block_size_tokens as usize
-                    + slot_in_blk as usize)
-                    * kv_dim)
-                    * 2;
-
-                // Offset into tree buffer for this (layer, node)
-                let tree_offset = (l_idx * 16 + node_idx as usize) * max_kv_dim * 2;
-                let node_bytes = kv_dim * 2;
-
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        self.tree_k_buf.contents().add(tree_offset),
-                        self.kv_cache_k_buf
-                            .contents()
-                            .add(layer_kv_offset as usize + kv_offset),
-                        node_bytes,
-                    );
-                    std::ptr::copy_nonoverlapping(
-                        self.tree_v_buf.contents().add(tree_offset),
-                        self.kv_cache_v_buf
-                            .contents()
-                            .add(layer_kv_offset as usize + kv_offset),
-                        node_bytes,
-                    );
-                }
+        let mut entries = [ScatterAcceptedKvEntry::zeroed(); 16];
+        for (idx, &(tree_node_idx, phys_blk_id, slot_in_blk)) in accepted_nodes.iter().enumerate() {
+            if tree_node_idx >= 16 {
+                return Err(MetalError::InvalidExecutionInput(format!(
+                    "tree_node_idx {tree_node_idx} exceeds 16-node tree capacity"
+                )));
             }
+            entries[idx] = ScatterAcceptedKvEntry {
+                tree_node_idx,
+                phys_blk_id,
+                slot_in_blk,
+                _pad: 0,
+            };
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                entries.as_ptr(),
+                self.scatter_entries_buf.contents() as *mut ScatterAcceptedKvEntry,
+                accepted_nodes.len(),
+            );
+        }
+
+        let max_kv_dim = Self::max_kv_dim_for_descriptor(descriptor, self.hidden_size);
+        let cmd_queue = self.command_queue.clone();
+        let cmd_buf = cmd_queue.new_command_buffer();
+        let enc = cmd_buf.new_compute_command_encoder();
+
+        for (l_idx, layer) in descriptor.layers.iter().enumerate() {
+            let SequenceMixerDescriptor::GroupedQueryAttention {
+                num_kv_heads,
+                head_dim,
+                ..
+            } = layer.seq_mixer
+            else {
+                continue;
+            };
+            let layer_tree_offset = (l_idx * 16 * max_kv_dim * 2) as u64;
+            let layer_kv_offset = self.layer_kv_byte_offset(l_idx);
+            let layer_kv_scales_offset = self.layer_kv_scales_byte_offset(l_idx);
+            let params = ScatterAcceptedKvParams {
+                num_accepted: accepted_nodes.len() as u32,
+                num_kv_heads,
+                head_dim,
+                block_size_tokens: self.block_size_tokens,
+                src_node_stride: max_kv_dim as u32,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            if let Err(err) = Self::encode_scatter_accepted_kv(
+                &mut self.pipeline_cache,
+                enc,
+                self.kv_quant_int8,
+                &self.tree_k_buf,
+                layer_tree_offset,
+                &self.tree_v_buf,
+                layer_tree_offset,
+                &self.kv_cache_k_buf,
+                &self.kv_cache_v_buf,
+                layer_kv_offset,
+                &self.kv_cache_k_scales_buf,
+                &self.kv_cache_v_scales_buf,
+                layer_kv_scales_offset,
+                &self.scatter_entries_buf,
+                &params,
+            ) {
+                enc.end_encoding();
+                return Err(err);
+            }
+        }
+
+        enc.end_encoding();
+        cmd_buf.commit();
+        cmd_buf.wait_until_completed();
+        if cmd_buf.status() == MTLCommandBufferStatus::Error {
+            return Err(MetalError::ExecutionError(
+                "Metal command buffer failed during speculative KV scatter".into(),
+            ));
         }
 
         Ok(())
@@ -5046,7 +5255,8 @@ impl MetalExecutor {
             *(self.input_tokens_buf.contents() as *mut u32) = token_id;
         }
 
-        let cmd_buf = self.command_queue.new_command_buffer();
+        let cmd_queue = self.command_queue.clone();
+        let cmd_buf = cmd_queue.new_command_buffer();
         let enc = cmd_buf.new_compute_command_encoder();
 
         // 2. Embedding lookup for advanced token
@@ -5330,7 +5540,7 @@ impl MetalExecutor {
 
         // Verify the tree against the target model (single GPU pass)
         let (target_logits, target_features) = self
-            .forward_tree_logits(descriptor, schedule_plan, &tree_tokens, &tree_mask)
+            .forward_tree_logits_auto_positions(descriptor, schedule_plan, &tree_tokens, &tree_mask)
             .await?;
 
         // Compute target probabilities for each node
@@ -6260,13 +6470,15 @@ impl MetalExecutor {
         Ok(tokens)
     }
 
-    fn sample_logits_host(
-        raw_bf16: &[u16],
+    /// Builds the normalized candidate `(token_id, probability)` distribution after
+    /// applying repetition penalty, temperature, top-k, and nucleus top-p filtering.
+    pub fn build_filtered_token_probs(
+        raw_f32: &[f32],
         cfg: &SamplingConfig,
         repetition_penalty: f32,
         history: &[u32],
-    ) -> u32 {
-        let mut logits: Vec<f32> = raw_bf16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+    ) -> Vec<(u32, f32)> {
+        let mut logits = raw_f32.to_vec();
         if (repetition_penalty - 1.0).abs() > 1e-4 && !history.is_empty() {
             let mut seen = history.to_vec();
             seen.sort_unstable();
@@ -6283,12 +6495,13 @@ impl MetalExecutor {
         }
 
         if cfg.greedy != 0 || cfg.temperature <= 1e-5 {
-            return logits
+            let best = logits
                 .iter()
                 .enumerate()
                 .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
                 .map(|(idx, _)| idx as u32)
                 .unwrap_or(0);
+            return vec![(best, 1.0)];
         }
 
         let inv_temp = 1.0 / cfg.temperature.max(1e-5);
@@ -6333,14 +6546,31 @@ impl MetalExecutor {
             }
         }
         probs.truncate(cutoff.max(1));
-
         let norm: f32 = probs.iter().map(|(_, p)| *p).sum::<f32>().max(1e-12);
+        for (_, p) in &mut probs {
+            *p /= norm;
+        }
+        probs
+    }
+
+    fn sample_logits_host(
+        raw_bf16: &[u16],
+        cfg: &SamplingConfig,
+        repetition_penalty: f32,
+        history: &[u32],
+    ) -> u32 {
+        let logits: Vec<f32> = raw_bf16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+        let probs = Self::build_filtered_token_probs(&logits, cfg, repetition_penalty, history);
+        if probs.len() == 1 {
+            return probs[0].0;
+        }
+
         let mut state = (cfg.rng_seed as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
         state = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         state = (state ^ (state >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         let u = ((state ^ (state >> 31)) >> 40) as f32 / (1u64 << 24) as f32;
 
-        let mut target = u * norm;
+        let mut target = u;
         for (tok, p) in &probs {
             target -= *p;
             if target <= 0.0 {
@@ -6480,7 +6710,8 @@ impl MetalExecutor {
             }
         }
 
-        let cmd_buf = self.command_queue.new_command_buffer();
+        let cmd_queue = self.command_queue.clone();
+        let cmd_buf = cmd_queue.new_command_buffer();
         let enc = cmd_buf.new_compute_command_encoder();
 
         // 1. Token Embedding Lookup (Q4_G64 / Q8_G64 -> BF16 residual stream)

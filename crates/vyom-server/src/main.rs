@@ -198,6 +198,12 @@ async fn main() {
 
     if runtime.draft_engine.is_some() {
         println!("Vyom: Speculative decoding ACTIVE with EAGLE draft head.");
+    } else if runtime.prompt_lookup.is_some() {
+        println!(
+            "Vyom: Prompt-lookup speculative decoding ACTIVE (O(1) n-gram index, 0 MB extra VRAM)."
+        );
+    } else if runtime.draft_model.is_some() {
+        println!("Vyom: Speculative decoding ACTIVE with external --draft-model.");
     } else {
         println!(
             "Vyom: Speculative decoding INACTIVE (standard single-token autoregressive decode). Pass --draft-weights to enable EAGLE."

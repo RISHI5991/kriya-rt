@@ -141,6 +141,18 @@ inline ushort f32_to_bf16(float val) {
     return ushort((bits + rounding_bias) >> 16);
 }
 
+/// Evaluates gated activation (0=SwiGLU, 1=GeGLU with overflow-safe tanh clamp, 2=ReLU).
+inline float eval_gated_activation(float g, uint act_var) {
+    if (act_var == 0u) {
+        return g / (1.0f + exp(-g));
+    } else if (act_var == 1u) {
+        constexpr float SQRT_2_OVER_PI = 0.7978845608f;
+        float cubic = fma(0.044715f * g, g * g, g);
+        return 0.5f * g * (1.0f + tanh(clamp(SQRT_2_OVER_PI * cubic, -15.0f, 15.0f)));
+    }
+    return max(g, 0.0f);
+}
+
 // ============================================================================
 // 2. Decode Path: Memory-Bandwidth-Bound M=1 GEMV Kernel (coalesced vector loads)
 // ============================================================================
@@ -1890,16 +1902,7 @@ kernel void q4_g64_decode_gate_up_swiglu_gemv(
         float g = simd_sum(acc_gate);
         float u = simd_sum(acc_up);
         if (simd_lane == 0u) {
-            float act_g = 0.0f;
-            if (params.activation_variant == 0u) {
-                act_g = g / (1.0f + exp(-g));
-            } else if (params.activation_variant == 1u) {
-                constexpr float SQRT_2_OVER_PI = 0.7978845608f;
-                float cubic = fma(0.044715f * g, g * g, g);
-                act_g = 0.5f * g * (1.0f + tanh(SQRT_2_OVER_PI * cubic));
-            } else {
-                act_g = max(g, 0.0f);
-            }
+            float act_g = eval_gated_activation(g, params.activation_variant);
             mlp_out[row_idx] = f32_to_bf16(act_g * u);
         }
     }
@@ -1972,30 +1975,9 @@ kernel void q4_aligned_decode_gate_up_swiglu_gemv_2chan(
         float u1 = has_chan1 ? simd_sum(acc_up1) : 0.0f;
 
         if (simd_lane == 0u) {
-            float act_g0 = 0.0f;
-            if (act_var == 0u) {
-                act_g0 = g0 / (1.0f + exp(-g0));
-            } else if (act_var == 1u) {
-                constexpr float SQRT_2_OVER_PI = 0.7978845608f;
-                float cubic = fma(0.044715f * g0, g0 * g0, g0);
-                act_g0 = 0.5f * g0 * (1.0f + tanh(SQRT_2_OVER_PI * cubic));
-            } else {
-                act_g0 = max(g0, 0.0f);
-            }
-            mlp_out[chan0] = f32_to_bf16(act_g0 * u0);
-
+            mlp_out[chan0] = f32_to_bf16(eval_gated_activation(g0, act_var) * u0);
             if (has_chan1) {
-                float act_g1 = 0.0f;
-                if (act_var == 0u) {
-                    act_g1 = g1 / (1.0f + exp(-g1));
-                } else if (act_var == 1u) {
-                    constexpr float SQRT_2_OVER_PI = 0.7978845608f;
-                    float cubic = fma(0.044715f * g1, g1 * g1, g1);
-                    act_g1 = 0.5f * g1 * (1.0f + tanh(SQRT_2_OVER_PI * cubic));
-                } else {
-                    act_g1 = max(g1, 0.0f);
-                }
-                mlp_out[chan1] = f32_to_bf16(act_g1 * u1);
+                mlp_out[chan1] = f32_to_bf16(eval_gated_activation(g1, act_var) * u1);
             }
         }
     }
@@ -2065,31 +2047,11 @@ kernel void q4_g64_decode_gate_up_swiglu_gemv_2chan(
 
         if (simd_lane == 0u) {
             // Channel 0 activation
-            float act_g0 = 0.0f;
-            if (act_var == 0u) {
-                act_g0 = g0 / (1.0f + exp(-g0));
-            } else if (act_var == 1u) {
-                constexpr float SQRT_2_OVER_PI = 0.7978845608f;
-                float cubic = fma(0.044715f * g0, g0 * g0, g0);
-                act_g0 = 0.5f * g0 * (1.0f + tanh(SQRT_2_OVER_PI * cubic));
-            } else {
-                act_g0 = max(g0, 0.0f);
-            }
-            mlp_out[chan0] = f32_to_bf16(act_g0 * u0);
+            mlp_out[chan0] = f32_to_bf16(eval_gated_activation(g0, act_var) * u0);
 
             // Channel 1 activation
             if (has_chan1) {
-                float act_g1 = 0.0f;
-                if (act_var == 0u) {
-                    act_g1 = g1 / (1.0f + exp(-g1));
-                } else if (act_var == 1u) {
-                    constexpr float SQRT_2_OVER_PI = 0.7978845608f;
-                    float cubic = fma(0.044715f * g1, g1 * g1, g1);
-                    act_g1 = 0.5f * g1 * (1.0f + tanh(SQRT_2_OVER_PI * cubic));
-                } else {
-                    act_g1 = max(g1, 0.0f);
-                }
-                mlp_out[chan1] = f32_to_bf16(act_g1 * u1);
+                mlp_out[chan1] = f32_to_bf16(eval_gated_activation(g1, act_var) * u1);
             }
         }
     }
@@ -2145,19 +2107,7 @@ kernel void q4_g64_decode_gate_up_swiglu_gemv_sub16(
         acc_up += simd_shuffle_down(acc_up, 1u);
 
         if (sub_lane == 0u) {
-            float g = acc_gate;
-            float u = acc_up;
-            float act_g = 0.0f;
-            if (params.activation_variant == 0u) {
-                act_g = g / (1.0f + exp(-g));
-            } else if (params.activation_variant == 1u) {
-                constexpr float SQRT_2_OVER_PI = 0.7978845608f;
-                float cubic = fma(0.044715f * g, g * g, g);
-                act_g = 0.5f * g * (1.0f + tanh(SQRT_2_OVER_PI * cubic));
-            } else {
-                act_g = max(g, 0.0f);
-            }
-            mlp_out[row_idx] = f32_to_bf16(act_g * u);
+            mlp_out[row_idx] = f32_to_bf16(eval_gated_activation(acc_gate, params.activation_variant) * acc_up);
         }
     }
 }
@@ -3203,17 +3153,8 @@ kernel void q4_g64_batched_simdgroup_gate_up_swiglu_gemm_m64(
             if (gm < params.M && gn < params.intermediate_size) {
                 float g = gate_out_tile[tm][tn];
                 float u = w_or_up.up_out[tm][tn];
-                float act_g = 0.0f;
-                if (params.activation_variant == 0u) {
-                    act_g = g / (1.0f + exp(-g));
-                } else if (params.activation_variant == 1u) {
-                    constexpr float SQRT_2_OVER_PI = 0.7978845608f;
-                    float cubic = fma(0.044715f * g, g * g, g);
-                    act_g = 0.5f * g * (1.0f + tanh(SQRT_2_OVER_PI * cubic));
-                } else {
-                    act_g = max(g, 0.0f);
-                }
-                mlp_out[gm * params.intermediate_size + gn] = f32_to_bf16(act_g * u);
+                mlp_out[gm * params.intermediate_size + gn] =
+                    f32_to_bf16(eval_gated_activation(g, params.activation_variant) * u);
             }
         }
     }
@@ -3574,30 +3515,9 @@ kernel void q4_aligned_decode_gate_up_swiglu_gemv_sub8_2chan(
         float u1 = has_chan1 ? simd_sum(acc_u1) : 0.0f;
 
         if (simd_lane == 0u) {
-            float act_g0 = 0.0f;
-            if (act_var == 0u) {
-                act_g0 = g0 / (1.0f + exp(-g0));
-            } else if (act_var == 1u) {
-                constexpr float SQRT_2_OVER_PI = 0.7978845608f;
-                float cubic = fma(0.044715f * g0, g0 * g0, g0);
-                act_g0 = 0.5f * g0 * (1.0f + tanh(SQRT_2_OVER_PI * cubic));
-            } else {
-                act_g0 = max(g0, 0.0f);
-            }
-            mlp_out[chan0] = f32_to_bf16(act_g0 * u0);
-
+            mlp_out[chan0] = f32_to_bf16(eval_gated_activation(g0, act_var) * u0);
             if (has_chan1) {
-                float act_g1 = 0.0f;
-                if (act_var == 0u) {
-                    act_g1 = g1 / (1.0f + exp(-g1));
-                } else if (act_var == 1u) {
-                    constexpr float SQRT_2_OVER_PI = 0.7978845608f;
-                    float cubic = fma(0.044715f * g1, g1 * g1, g1);
-                    act_g1 = 0.5f * g1 * (1.0f + tanh(SQRT_2_OVER_PI * cubic));
-                } else {
-                    act_g1 = max(g1, 0.0f);
-                }
-                mlp_out[chan1] = f32_to_bf16(act_g1 * u1);
+                mlp_out[chan1] = f32_to_bf16(eval_gated_activation(g1, act_var) * u1);
             }
         }
     }
@@ -4268,17 +4188,8 @@ kernel void q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m16(
             if (gm < params.M && gn < params.intermediate_size) {
                 float g = gate_out_tile[tm][tn];
                 float u = up_out_tile[tm][tn];
-                float act_g = 0.0f;
-                if (act_var == 0u) {
-                    act_g = g / (1.0f + exp(-g));
-                } else if (act_var == 1u) {
-                    constexpr float SQRT_2_OVER_PI = 0.7978845608f;
-                    float cubic = fma(0.044715f * g, g * g, g);
-                    act_g = 0.5f * g * (1.0f + tanh(SQRT_2_OVER_PI * cubic));
-                } else {
-                    act_g = max(g, 0.0f);
-                }
-                mlp_out[gm * params.intermediate_size + gn] = f32_to_bf16(act_g * u);
+                mlp_out[gm * params.intermediate_size + gn] =
+                    f32_to_bf16(eval_gated_activation(g, act_var) * u);
             }
         }
     }
@@ -4590,18 +4501,6 @@ inline uint4 pack_bf16x8(
     uint2 lo = pack_bf16x4(v0, v1, v2, v3);
     uint2 hi = pack_bf16x4(v4, v5, v6, v7);
     return uint4(lo.x, lo.y, hi.x, hi.y);
-}
-
-/// Evaluates gated activation (0=SwiGLU, 1=GeGLU with overflow-safe tanh clamp, 2=ReLU).
-inline float eval_gated_activation(float g, uint act_var) {
-    if (act_var == 0u) {
-        return g / (1.0f + exp(-g));
-    } else if (act_var == 1u) {
-        constexpr float SQRT_2_OVER_PI = 0.7978845608f;
-        float cubic = fma(0.044715f * g, g * g, g);
-        return 0.5f * g * (1.0f + tanh(clamp(SQRT_2_OVER_PI * cubic, -15.0f, 15.0f)));
-    }
-    return max(g, 0.0f);
 }
 
 /// Shared 9.0 KB SRAM tile for 4-warp 64x32x32 fused Gate+Up+Activation GEMMs (3 tgp/core on M1).
@@ -6219,30 +6118,9 @@ kernel void q8_aligned_decode_gate_up_swiglu_gemv_sub8_2chan(
         float u1 = has_chan1 ? simd_sum(acc_u1) : 0.0f;
 
         if (simd_lane == 0u) {
-            float act_g0 = 0.0f;
-            if (act_var == 0u) {
-                act_g0 = g0 / (1.0f + exp(-g0));
-            } else if (act_var == 1u) {
-                constexpr float SQRT_2_OVER_PI = 0.7978845608f;
-                float cubic = fma(0.044715f * g0, g0 * g0, g0);
-                act_g0 = 0.5f * g0 * (1.0f + tanh(SQRT_2_OVER_PI * cubic));
-            } else {
-                act_g0 = max(g0, 0.0f);
-            }
-            mlp_out[chan0] = f32_to_bf16(act_g0 * u0);
-
+            mlp_out[chan0] = f32_to_bf16(eval_gated_activation(g0, act_var) * u0);
             if (has_chan1) {
-                float act_g1 = 0.0f;
-                if (act_var == 0u) {
-                    act_g1 = g1 / (1.0f + exp(-g1));
-                } else if (act_var == 1u) {
-                    constexpr float SQRT_2_OVER_PI = 0.7978845608f;
-                    float cubic = fma(0.044715f * g1, g1 * g1, g1);
-                    act_g1 = 0.5f * g1 * (1.0f + tanh(SQRT_2_OVER_PI * cubic));
-                } else {
-                    act_g1 = max(g1, 0.0f);
-                }
-                mlp_out[chan1] = f32_to_bf16(act_g1 * u1);
+                mlp_out[chan1] = f32_to_bf16(eval_gated_activation(g1, act_var) * u1);
             }
         }
     }

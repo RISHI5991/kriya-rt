@@ -99,6 +99,13 @@ struct SamplerParams {
     uint rng_seed;
 };
 
+struct TreeKvCopyParams {
+    uint num_nodes;
+    uint kv_dim;          // num_kv_heads * head_dim
+    uint dst_node_stride; // max_kv_dim (elements of ushort per node)
+    uint _pad;
+};
+
 inline float bf16_to_f32(ushort bits) {
     return as_type<float>(uint(bits) << 16);
 }
@@ -1065,4 +1072,31 @@ kernel void gpu_token_sampler_stage2(
         }
         sampled_token_out[0] = final_idx;
     }
+}
+
+// ============================================================================
+// 8. GPU-Native Tree Verification KV Capture
+// ============================================================================
+
+/// Copies K and V tensors for one GQA layer from flat [num_nodes, kv_dim]
+/// scratch buffers into padded per-layer tree buffers [16, max_kv_dim] on GPU.
+/// Grid: (ceil(kv_dim / 256), num_nodes, 1), Threads: (256, 1, 1).
+kernel void copy_tree_kv_layer_bf16(
+    device const ushort*       src_k  [[buffer(0)]],
+    device const ushort*       src_v  [[buffer(1)]],
+    device ushort*             dst_k  [[buffer(2)]],
+    device ushort*             dst_v  [[buffer(3)]],
+    constant TreeKvCopyParams& params [[buffer(4)]],
+    uint2                      tgp_id [[threadgroup_position_in_grid]],
+    uint                       tid    [[thread_index_in_threadgroup]]
+) {
+    const uint node = tgp_id.y;
+    const uint col  = tgp_id.x * 256u + tid;
+    if (node >= params.num_nodes || col >= params.kv_dim) {
+        return;
+    }
+    const uint src_idx = node * params.kv_dim + col;
+    const uint dst_idx = node * params.dst_node_stride + col;
+    dst_k[dst_idx] = src_k[src_idx];
+    dst_v[dst_idx] = src_v[src_idx];
 }

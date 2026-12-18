@@ -629,9 +629,13 @@ fn test_eagle_tree_verification_end_to_end() {
     let plan = kv_mgr.build_schedule_plan(&[1], 16).unwrap();
 
     let start = Instant::now();
-    let (logits, features) =
-        block_on(executor.forward_tree_logits(&desc, &plan, &tree_tokens, &tree_mask))
-            .expect("Tree verification should succeed");
+    let (logits, features) = block_on(executor.forward_tree_logits_auto_positions(
+        &desc,
+        &plan,
+        &tree_tokens,
+        &tree_mask,
+    ))
+    .expect("Tree verification should succeed");
     let elapsed = start.elapsed();
 
     // Verify shapes
