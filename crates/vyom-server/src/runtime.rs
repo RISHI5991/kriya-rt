@@ -10,12 +10,13 @@ use tokio::sync::mpsc;
 use vyom_core::descriptor::ModelArchDescriptor;
 use vyom_core::tokenizer::VyomTokenizer;
 use vyom_kv::bsr_paged::{FlashInferSchedulePlan, PagedKvCacheManager};
+use vyom_metal::dflash2::MetalDFlash2Drafter;
 use vyom_metal::encoder::{MetalExecutor, SamplingConfig};
 use vyom_scheduler::orca_engine::{
     InferenceRequest, InstanceRole, OrcaMachineScheduler, ServiceLevelObjective,
 };
 use vyom_speculate::eagle_medusa::{DeterministicRng, DraftTreeTopology, EagleDraftEngine};
-use vyom_speculate::prompt_lookup::PromptLookupDrafter;
+use vyom_speculate::prompt_lookup::{PromptLookupDrafter, PromptLookupState};
 
 pub struct EngineRuntime {
     pub descriptor: ModelArchDescriptor,
@@ -24,10 +25,17 @@ pub struct EngineRuntime {
     pub tokenizer: Arc<VyomTokenizer>,
     pub draft_engine: Option<EagleDraftEngine>,
     pub prompt_lookup: Option<PromptLookupDrafter>,
+    pub prompt_lookup_states: HashMap<u64, PromptLookupState>,
     pub draft_model: Option<(ModelArchDescriptor, Box<MetalExecutor>, PagedKvCacheManager)>,
+    pub dflash_drafter: Option<MetalDFlash2Drafter>,
     pub draft_rng: DeterministicRng,
     pub decode_plan_workspace: FlashInferSchedulePlan,
     pub total_tokens_emitted: usize,
+    pub spec_steps: u64,
+    pub total_drafted: u64,
+    pub total_accepted: u64,
+    pub spec_decode_steps: u64,
+    pub spec_decode_tokens_emitted: u64,
 }
 
 /// One reproducible point from the built-in hardware benchmark.
@@ -143,10 +151,17 @@ impl EngineRuntime {
             tokenizer,
             draft_engine,
             prompt_lookup: None,
+            prompt_lookup_states: HashMap::new(),
             draft_model: None,
+            dflash_drafter: None,
             draft_rng: DeterministicRng::new(0xCAFEBABE),
             decode_plan_workspace: FlashInferSchedulePlan::empty(),
             total_tokens_emitted: 0,
+            spec_steps: 0,
+            total_drafted: 0,
+            total_accepted: 0,
+            spec_decode_steps: 0,
+            spec_decode_tokens_emitted: 0,
         })
     }
 
@@ -176,10 +191,17 @@ impl EngineRuntime {
             tokenizer,
             draft_engine: None,
             prompt_lookup: None,
+            prompt_lookup_states: HashMap::new(),
             draft_model: None,
+            dflash_drafter: None,
             draft_rng: DeterministicRng::new(0xCAFEBABE),
             decode_plan_workspace: FlashInferSchedulePlan::empty(),
             total_tokens_emitted: 0,
+            spec_steps: 0,
+            total_drafted: 0,
+            total_accepted: 0,
+            spec_decode_steps: 0,
+            spec_decode_tokens_emitted: 0,
         })
     }
 
@@ -335,6 +357,29 @@ impl EngineRuntime {
         Ok(())
     }
 
+    /// Attaches a GPU-resident DFlash 2 block-diffusion draft runtime and configures
+    /// target hidden-state capture hooks at `target_layer_ids`.
+    pub fn enable_dflash2_draft(
+        &mut self,
+        shader_dir: &Path,
+        draft_checkpoint_dir: &Path,
+        ctx_tokens: u32,
+    ) -> Result<(), String> {
+        let drafter = MetalDFlash2Drafter::load(
+            shader_dir,
+            draft_checkpoint_dir,
+            &self.descriptor,
+            ctx_tokens,
+        )
+        .map_err(|e| format!("failed to load DFlash 2 draft runtime: {e}"))?;
+        let target_layers = drafter.config.dflash_config.target_layer_ids.clone();
+        self.executor
+            .set_capture_target_layers(target_layers)
+            .map_err(|e| format!("failed to configure target hidden capture: {e}"))?;
+        self.dflash_drafter = Some(drafter);
+        Ok(())
+    }
+
     /// Toggles per-head INT8 KV-cache compression on the primary executor (2x KV compression).
     pub fn set_kv_quant_int8(&mut self, enabled: bool) -> Result<(), String> {
         self.executor
@@ -342,130 +387,562 @@ impl EngineRuntime {
             .map_err(|e| format!("failed to toggle INT8 KV quantization: {e}"))
     }
 
-    async fn verify_and_commit_linear_draft(
-        &mut self,
-        active_streams: &mut HashMap<u64, ActiveStreamState>,
-        req_id: u64,
-        primary_tok: u32,
-        draft_tokens: &[u32],
-    ) -> usize {
-        if draft_tokens.is_empty() {
+    #[inline]
+    pub fn mean_tokens_per_step(&self) -> f64 {
+        if self.spec_decode_steps == 0 {
+            1.0
+        } else {
+            (self.spec_decode_tokens_emitted as f64) / (self.spec_decode_steps as f64)
+        }
+    }
+
+    #[inline]
+    pub fn speculative_acceptance_pct(&self) -> f64 {
+        if self.total_drafted == 0 {
+            0.0
+        } else {
+            100.0 * (self.total_accepted as f64) / (self.total_drafted as f64)
+        }
+    }
+
+    fn reset_spec_telemetry(&mut self) {
+        self.spec_steps = 0;
+        self.total_drafted = 0;
+        self.total_accepted = 0;
+        self.spec_decode_steps = 0;
+        self.spec_decode_tokens_emitted = 0;
+    }
+
+    fn cleanup_request_spec_state(&mut self, req_id: u64) {
+        self.prompt_lookup_states.remove(&req_id);
+        if let Some((_, _, draft_kv)) = self.draft_model.as_mut() {
+            let _ = draft_kv.free_sequence(req_id);
+        }
+        if let Some(dflash) = self.dflash_drafter.as_mut() {
+            dflash.reset_request(req_id);
+        }
+    }
+
+    #[inline]
+    fn supports_linear_speculation(&self) -> bool {
+        self.descriptor.layers.iter().all(|layer| {
+            matches!(
+                layer.seq_mixer,
+                vyom_core::descriptor::SequenceMixerDescriptor::GroupedQueryAttention { .. }
+            ) && matches!(
+                layer.channel_mixer,
+                vyom_core::descriptor::ChannelMixerDescriptor::DenseMlp { .. }
+            )
+        })
+    }
+
+    fn max_linear_draft_budget(&self, req_id: u64, pos: usize) -> usize {
+        if pos == 0 {
             return 0;
         }
-        let mut tree_tokens = Vec::with_capacity(draft_tokens.len() + 1);
-        tree_tokens.push(primary_tok);
-        tree_tokens.extend_from_slice(draft_tokens);
-        let n = tree_tokens.len();
+        let Some((generated_len, max_new)) = self.scheduler.request_generation_progress(req_id)
+        else {
+            return 0;
+        };
+        let rem_new = max_new.saturating_sub(generated_len + 1);
+        let max_ctx = (self.descriptor.max_position_embeddings as usize)
+            .min(self.executor.rope_max_seq_len as usize);
+        let rem_ctx = max_ctx.saturating_sub(pos + 1);
+        let blk_sz = self.scheduler.kv_manager.gpu_allocator.block_size_tokens() as usize;
+        let tail_free = ((pos + 1).div_ceil(blk_sz) * blk_sz).saturating_sub(pos + 1);
+        let alloc_free = self.scheduler.kv_manager.gpu_allocator.num_free_blocks() * blk_sz;
+        let free_kv = tail_free + alloc_free;
+        15.min(rem_new).min(rem_ctx).min(free_kv)
+    }
+
+    async fn draft_tokens_for_single_pass(
+        &mut self,
+        req_id: u64,
+        pos: usize,
+        current_input_tok: u32,
+        max_draft: usize,
+    ) -> (Vec<u32>, Option<usize>) {
+        if max_draft == 0 {
+            return (Vec::new(), None);
+        }
+        let Some(ctx) = self.scheduler.context_tokens(req_id) else {
+            return (Vec::new(), None);
+        };
+        if ctx.len() != pos + 1 {
+            return (Vec::new(), None);
+        }
+
+        if let Some(dflash) = self.dflash_drafter.as_mut() {
+            let drafted = dflash
+                .draft_block(
+                    &self.executor,
+                    req_id,
+                    current_input_tok,
+                    pos as u32,
+                    max_draft,
+                )
+                .await
+                .unwrap_or_default();
+            return (drafted, None);
+        }
+
+        if self.draft_model.is_some() {
+            const DRAFT_MODEL_STEPS: usize = 5;
+            let eos_id = self.tokenizer.eos_token_id;
+            let draft_limit = max_draft.min(DRAFT_MODEL_STEPS);
+            let Some((draft_desc, draft_exec, draft_kv)) = self.draft_model.as_mut() else {
+                return (Vec::new(), None);
+            };
+            let greedy_cfg = SamplingConfig {
+                vocab_size: draft_desc.vocab_size,
+                greedy: 1,
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                rng_seed: 0,
+            };
+
+            if !draft_kv.contains_sequence(req_id) {
+                let prefix_toks = &ctx[..pos];
+                if draft_kv.allocate_sequence(req_id, prefix_toks).is_ok()
+                    && !prefix_toks.is_empty()
+                {
+                    let positions: Vec<u32> = (0..pos as u32).collect();
+                    if let Ok(prefill_plan) =
+                        draft_kv.build_deduplicated_prefill_layout(req_id, 0, pos as u32, 64)
+                    {
+                        let _ = draft_exec
+                            .forward_prefill_batch(
+                                draft_desc,
+                                prefix_toks,
+                                &positions,
+                                &prefill_plan,
+                                greedy_cfg,
+                            )
+                            .await;
+                    }
+                }
+            } else if let Some(cur_len) = draft_kv.sequence_len(req_id) {
+                let cur_len = cur_len as usize;
+                if cur_len > pos {
+                    let _ = draft_kv.rollback_sequence(req_id, pos as u32);
+                } else if cur_len < pos {
+                    for (offset, &tok) in ctx[cur_len..pos].iter().enumerate() {
+                        let abs_pos = (cur_len + offset) as u32;
+                        if draft_kv.append_token_slot(req_id).is_ok()
+                            && let Ok(plan) = draft_kv.build_schedule_plan(&[req_id], 64)
+                        {
+                            let _ = draft_exec
+                                .forward_and_sample(
+                                    draft_desc,
+                                    &plan,
+                                    &[tok],
+                                    &[abs_pos],
+                                    greedy_cfg,
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+
+            let mut drafted = Vec::with_capacity(draft_limit);
+            let mut cur_tok = current_input_tok;
+            for step in 0..draft_limit {
+                let step_pos = (pos + step) as u32;
+                if draft_kv.append_token_slot(req_id).is_err() {
+                    break;
+                }
+                let Ok(plan) = draft_kv.build_schedule_plan(&[req_id], 64) else {
+                    break;
+                };
+                match draft_exec
+                    .forward_and_sample(draft_desc, &plan, &[cur_tok], &[step_pos], greedy_cfg)
+                    .await
+                {
+                    Ok(next_tok) => {
+                        drafted.push(next_tok);
+                        if next_tok == eos_id {
+                            break;
+                        }
+                        cur_tok = next_tok;
+                    }
+                    Err(_) => break,
+                }
+            }
+            return (drafted, Some(pos));
+        }
+
+        if let Some(drafter) = self.prompt_lookup.as_ref() {
+            if max_draft < drafter.min_draft_len {
+                return (Vec::new(), None);
+            }
+            let state = self.prompt_lookup_states.entry(req_id).or_default();
+            let drafted = drafter.sync_and_draft_with_limit(state, &ctx, max_draft);
+            return (drafted, None);
+        }
+
+        (Vec::new(), None)
+    }
+
+    async fn verify_and_extract_linear_chain(
+        &mut self,
+        req_id: u64,
+        pos: usize,
+        verify_tokens: &[u32],
+        draft_tokens: &[u32],
+        stream_state: &ActiveStreamState,
+    ) -> Result<(Vec<u32>, usize), String> {
+        let prefix_plan = self
+            .scheduler
+            .kv_manager
+            .build_prefix_schedule_plan(req_id, pos as u32, self.scheduler.max_blocks_per_cta)
+            .map_err(|e| format!("prefix schedule plan failed: {e}"))?;
+
+        let n = verify_tokens.len();
         let mut tree_mask = vec![false; n * n];
         for i in 0..n {
             for j in 0..=i {
                 tree_mask[i * n + j] = true;
             }
         }
+        let tree_positions: Vec<u32> = (0..n).map(|i| (pos + i) as u32).collect();
+        let eos_id = self.tokenizer.eos_token_id;
+        let rep_pen = stream_state.repetition_penalty;
 
-        let Ok(plan) = self
-            .scheduler
-            .kv_manager
-            .build_schedule_plan(&[req_id], self.scheduler.max_blocks_per_cta)
-        else {
-            return 0;
-        };
+        if stream_state.temperature <= 1e-5 && (rep_pen - 1.0).abs() <= 1e-4 {
+            let preds = self
+                .executor
+                .forward_tree_verify_greedy(
+                    &self.descriptor,
+                    &prefix_plan,
+                    verify_tokens,
+                    &tree_mask,
+                    &tree_positions,
+                )
+                .await
+                .map_err(|e| format!("greedy tree verification failed: {e}"))?;
 
-        let Ok((target_logits, _)) = self
+            let mut accepted = 0usize;
+            let mut emitted = Vec::with_capacity(n);
+            for (i, &dtok) in draft_tokens.iter().enumerate() {
+                let t_i = preds[i];
+                emitted.push(t_i);
+                if t_i != dtok || t_i == eos_id {
+                    break;
+                }
+                accepted += 1;
+            }
+            if accepted == draft_tokens.len() {
+                emitted.push(preds[draft_tokens.len()]);
+            }
+            return Ok((emitted, accepted));
+        }
+
+        let (target_logits, _) = self
             .executor
-            .forward_tree_logits(&self.descriptor, &plan, &tree_tokens, &tree_mask)
+            .forward_tree_logits(
+                &self.descriptor,
+                &prefix_plan,
+                verify_tokens,
+                &tree_mask,
+                &tree_positions,
+            )
             .await
-        else {
-            return 0;
+            .map_err(|e| format!("tree logits verification failed: {e}"))?;
+
+        let mut hist = if (rep_pen - 1.0).abs() > 1e-4 {
+            self.scheduler.context_tokens(req_id).unwrap_or_default()
+        } else {
+            Vec::new()
         };
 
-        let mut accepted = Vec::new();
-        let mut accepted_node_indices = Vec::new();
-        for (i, &dtok) in draft_tokens.iter().enumerate() {
-            let Some(logits) = target_logits.get(i) else {
+        let mut accepted = 0usize;
+        let mut emitted = Vec::with_capacity(n);
+        for i in 0..=draft_tokens.len() {
+            let samp_cfg = self.make_sampling_config(
+                req_id,
+                (pos + i) as u32,
+                stream_state.temperature,
+                stream_state.top_p,
+                stream_state.top_k,
+                stream_state.seed,
+            );
+            let probs = MetalExecutor::build_filtered_token_probs(
+                &target_logits[i],
+                &samp_cfg,
+                rep_pen,
+                &hist,
+            );
+
+            if samp_cfg.greedy != 0 || stream_state.temperature <= 1e-5 || probs.len() == 1 {
+                let t_i = probs.first().map(|&(t, _)| t).unwrap_or(0);
+                emitted.push(t_i);
+                if i < draft_tokens.len() {
+                    if t_i != draft_tokens[i] || t_i == eos_id {
+                        break;
+                    }
+                    accepted += 1;
+                    if !hist.is_empty() {
+                        hist.push(t_i);
+                    }
+                }
+                continue;
+            }
+
+            if i < draft_tokens.len() {
+                let dtok = draft_tokens[i];
+                let p_d = probs
+                    .iter()
+                    .find(|&&(t, _)| t == dtok)
+                    .map(|&(_, p)| p)
+                    .unwrap_or(0.0);
+                let u = self.draft_rng.next_f32();
+                if u < p_d && dtok != eos_id {
+                    emitted.push(dtok);
+                    accepted += 1;
+                    if !hist.is_empty() {
+                        hist.push(dtok);
+                    }
+                    continue;
+                }
+
+                // Sample correction token from residual distribution (p - 1_d)_+.
+                let res_sum: f32 = probs
+                    .iter()
+                    .filter(|&&(t, _)| t != dtok)
+                    .map(|&(_, p)| p)
+                    .sum();
+                let correction = if res_sum > 1e-12 {
+                    let mut target = self.draft_rng.next_f32() * res_sum;
+                    let mut chosen = probs
+                        .iter()
+                        .find(|&&(t, _)| t != dtok)
+                        .map(|&(t, _)| t)
+                        .unwrap_or(probs[0].0);
+                    for &(t, p) in &probs {
+                        if t == dtok {
+                            continue;
+                        }
+                        target -= p;
+                        if target <= 0.0 {
+                            chosen = t;
+                            break;
+                        }
+                    }
+                    chosen
+                } else {
+                    probs[0].0
+                };
+                emitted.push(correction);
                 break;
-            };
-            let best_tok = logits
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(idx, _)| idx as u32)
-                .unwrap_or(dtok);
-            if best_tok == dtok {
-                accepted.push(dtok);
-                accepted_node_indices.push((i + 1) as u32);
             } else {
-                break;
+                let mut target = self.draft_rng.next_f32();
+                let mut bonus = probs[0].0;
+                for &(t, p) in &probs {
+                    target -= p;
+                    if target <= 0.0 {
+                        bonus = t;
+                        break;
+                    }
+                }
+                emitted.push(bonus);
             }
         }
 
-        let accepted_count = accepted.len();
-        if accepted_count == 0 {
-            return 0;
+        Ok((emitted, accepted))
+    }
+
+    async fn try_single_pass_linear_speculation(
+        &mut self,
+        active_streams: &mut HashMap<u64, ActiveStreamState>,
+        req_id: u64,
+        current_input_tok: u32,
+    ) -> Option<bool> {
+        let stream_snapshot = active_streams.get(&req_id).cloned()?;
+        let pos = stream_snapshot.start_pos;
+        if pos == 0 {
+            return None;
+        }
+        let max_draft = self.max_linear_draft_budget(req_id, pos);
+        let (draft_tokens, prev_draft_prefix_len) = self
+            .draft_tokens_for_single_pass(req_id, pos, current_input_tok, max_draft)
+            .await;
+
+        let min_req = if self.dflash_drafter.is_some() || self.draft_model.is_some() {
+            1
+        } else {
+            self.prompt_lookup
+                .as_ref()
+                .map(|d| d.min_draft_len)
+                .unwrap_or(1)
+        };
+        if draft_tokens.len() < min_req || draft_tokens.is_empty() {
+            return None;
         }
 
-        let Ok((committed, finished)) = self
+        let should_emit = self
             .scheduler
-            .commit_speculative_bonus_tokens(req_id, &accepted)
-        else {
-            return 0;
-        };
-        let Some(state) = active_streams.get(&req_id).cloned() else {
-            return accepted_count;
-        };
-        let tx = state.tx;
-        let start_pos = state.start_pos;
+            .will_emit_current_iteration_token(req_id)
+            .unwrap_or(false);
+        if let Some(state) = active_streams.get_mut(&req_id) {
+            state.start_pos += 1;
+        }
 
-        if finished.is_none() {
-            let accepted_nodes: Vec<_> = committed
-                .iter()
-                .enumerate()
-                .filter_map(|(index, _)| {
-                    let cache_pos = (start_pos + index) as u32;
-                    let (phys_blk_id, slot_in_blk) = self
-                        .scheduler
-                        .kv_manager
-                        .block_for_position(req_id, cache_pos)
-                        .ok()?;
-                    let tree_node_idx = accepted_node_indices.get(index).copied().unwrap_or(0);
-                    Some((tree_node_idx, phys_blk_id, slot_in_blk))
-                })
-                .collect();
-            if !accepted_nodes.is_empty()
-                && self
-                    .executor
-                    .commit_speculative_kv(&self.descriptor, &accepted_nodes)
-                    .is_err()
-            {
+        let mut verify_tokens = Vec::with_capacity(draft_tokens.len() + 1);
+        verify_tokens.push(current_input_tok);
+        verify_tokens.extend_from_slice(&draft_tokens);
+
+        let (emitted, accepted) = match self
+            .verify_and_extract_linear_chain(
+                req_id,
+                pos,
+                &verify_tokens,
+                &draft_tokens,
+                &stream_snapshot,
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!("Vyom single-pass speculative verify failed for request {req_id}: {err}");
                 let _ = self.scheduler.abort_request(req_id);
                 active_streams.remove(&req_id);
-                return accepted_count;
+                self.cleanup_request_spec_state(req_id);
+                return Some(true);
             }
-        }
+        };
 
-        let mut client_disconnected = false;
-        for &bonus_tok in &committed {
-            if tx.send(bonus_tok).is_err() {
-                client_disconnected = true;
-                break;
+        let primary_tok = emitted[0];
+        let finished_primary = match self
+            .scheduler
+            .commit_iteration_outputs(&[(req_id, primary_tok)], current_timestamp_us())
+        {
+            Ok((done, _)) => done,
+            Err(err) => {
+                eprintln!("Vyom speculative primary commit failed for request {req_id}: {err}");
+                let _ = self.scheduler.abort_request(req_id);
+                active_streams.remove(&req_id);
+                self.cleanup_request_spec_state(req_id);
+                return Some(true);
+            }
+        };
+
+        if should_emit && let Some(state) = active_streams.get(&req_id) {
+            if state.tx.send(primary_tok).is_err() {
+                let _ = self.scheduler.abort_request(req_id);
+                active_streams.remove(&req_id);
+                self.cleanup_request_spec_state(req_id);
+                return Some(true);
             }
             self.total_tokens_emitted += 1;
         }
-        if client_disconnected {
-            let _ = self.scheduler.abort_request(req_id);
+
+        if !finished_primary.is_empty() {
+            if let Some(state) = self.prompt_lookup_states.get_mut(&req_id) {
+                state.record_outcome(draft_tokens.len(), accepted);
+            }
+            self.spec_steps += 1;
+            self.total_drafted += draft_tokens.len() as u64;
+            self.total_accepted += accepted as u64;
+            self.spec_decode_steps += 1;
+            self.spec_decode_tokens_emitted += 1;
             active_streams.remove(&req_id);
-            return accepted_count;
+            self.cleanup_request_spec_state(req_id);
+            return Some(true);
         }
-        if let Some(state) = active_streams.get_mut(&req_id) {
-            state.start_pos += committed.len();
-        }
-        if finished.is_some() {
-            active_streams.remove(&req_id);
-            if let Some((_, _, draft_kv)) = self.draft_model.as_mut() {
-                let _ = draft_kv.free_sequence(req_id);
+
+        let bonus_slice = &emitted[1..];
+        let (committed_bonus, finished_bonus) = if !bonus_slice.is_empty() {
+            match self
+                .scheduler
+                .commit_speculative_bonus_tokens(req_id, bonus_slice)
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    eprintln!("Vyom speculative bonus commit failed for request {req_id}: {err}");
+                    let _ = self.scheduler.abort_request(req_id);
+                    active_streams.remove(&req_id);
+                    self.cleanup_request_spec_state(req_id);
+                    return Some(true);
+                }
+            }
+        } else {
+            (Vec::new(), None)
+        };
+
+        // Commit GPU K/V for nodes `0..=committed_bonus.len()` into slots `pos..=pos+committed_bonus.len()`.
+        // Crucially, even when `accepted == 0` (`committed_bonus.is_empty()`), node `0` MUST be
+        // written to slot `pos` because the single-token M=1 pass was skipped.
+        if finished_bonus.is_none() {
+            let mut kv_nodes = Vec::with_capacity(committed_bonus.len() + 1);
+            for node_idx in 0..=committed_bonus.len() {
+                let cache_pos = (pos + node_idx) as u32;
+                let Ok((phys_blk_id, slot_in_blk)) = self
+                    .scheduler
+                    .kv_manager
+                    .block_for_position(req_id, cache_pos)
+                else {
+                    let _ = self.scheduler.abort_request(req_id);
+                    active_streams.remove(&req_id);
+                    self.cleanup_request_spec_state(req_id);
+                    return Some(true);
+                };
+                kv_nodes.push((node_idx as u32, phys_blk_id, slot_in_blk));
+            }
+            if let Err(err) = self
+                .executor
+                .commit_speculative_kv(&self.descriptor, &kv_nodes)
+            {
+                eprintln!("Vyom GPU KV scatter failed for request {req_id}: {err}");
+                let _ = self.scheduler.abort_request(req_id);
+                active_streams.remove(&req_id);
+                self.cleanup_request_spec_state(req_id);
+                return Some(true);
             }
         }
-        accepted_count
+
+        if let Some(state) = active_streams.get(&req_id).cloned() {
+            for &bonus_tok in &committed_bonus {
+                if state.tx.send(bonus_tok).is_err() {
+                    let _ = self.scheduler.abort_request(req_id);
+                    active_streams.remove(&req_id);
+                    self.cleanup_request_spec_state(req_id);
+                    return Some(true);
+                }
+                self.total_tokens_emitted += 1;
+            }
+        }
+        if let Some(state) = active_streams.get_mut(&req_id) {
+            state.start_pos += committed_bonus.len();
+        }
+
+        if let Some(state) = self.prompt_lookup_states.get_mut(&req_id) {
+            state.record_outcome(draft_tokens.len(), accepted);
+        }
+        self.spec_steps += 1;
+        self.total_drafted += draft_tokens.len() as u64;
+        self.total_accepted += accepted as u64;
+        self.spec_decode_steps += 1;
+        self.spec_decode_tokens_emitted += (1 + committed_bonus.len()) as u64;
+
+        if finished_bonus.is_some() {
+            active_streams.remove(&req_id);
+            self.cleanup_request_spec_state(req_id);
+        } else {
+            if let Some(dflash) = self.dflash_drafter.as_mut() {
+                dflash.record_pending_target_hidden(req_id, pos as u32, 1 + committed_bonus.len());
+            }
+            if let (Some((_, _, draft_kv)), Some(base)) =
+                (self.draft_model.as_mut(), prev_draft_prefix_len)
+                && let Some(cur_len) = draft_kv.sequence_len(req_id)
+            {
+                let keep_len = ((base + 1 + committed_bonus.len()) as u32).min(cur_len);
+                let _ = draft_kv.rollback_sequence(req_id, keep_len);
+            }
+        }
+
+        Some(true)
     }
 
     #[inline]
@@ -498,6 +975,26 @@ impl EngineRuntime {
         };
 
         let batch_size = batch.selective_batch.scheduled_req_ids.len();
+        let single_decode_spec_active = batch_size == 1
+            && batch.selective_batch.attention_request_slices.len() == 1
+            && !batch.selective_batch.attention_request_slices[0].3
+            && self.draft_engine.is_none()
+            && (self.dflash_drafter.is_some()
+                || self.prompt_lookup.is_some()
+                || self.draft_model.is_some());
+
+        if single_decode_spec_active && self.supports_linear_speculation() {
+            let (req_id, tok_offset, _num_toks, _) =
+                batch.selective_batch.attention_request_slices[0];
+            let current_input_tok = batch.selective_batch.flattened_input_tokens[tok_offset];
+            if let Some(done) = self
+                .try_single_pass_linear_speculation(active_streams, req_id, current_input_tok)
+                .await
+            {
+                return done;
+            }
+        }
+
         let mut primary_outputs = Vec::with_capacity(batch_size);
         let mut client_visible_tokens = HashMap::with_capacity(batch_size);
 
@@ -510,6 +1007,8 @@ impl EngineRuntime {
         let mut decode_req_to_output_idx: HashMap<u64, usize> = HashMap::new();
         let mut req_to_root_feature: HashMap<u64, Vec<f32>> = HashMap::new();
 
+        let mut dflash_captured_node: Option<(u64, u32)> = None;
+        let single_req_in_iteration = batch.selective_batch.attention_request_slices.len() == 1;
         let mut prefill_results: Vec<(u64, u32, bool)> = Vec::new();
 
         for (req_id, tok_offset, num_toks, _is_prefill) in
@@ -576,6 +1075,10 @@ impl EngineRuntime {
                     .await
                 {
                     Ok(target_tok) => {
+                        if single_req_in_iteration && self.dflash_drafter.is_some() {
+                            dflash_captured_node =
+                                Some((*req_id, (start_pos + req_tokens.len() - 1) as u32));
+                        }
                         prefill_results.push((*req_id, target_tok, should_emit));
                     }
                     Err(err) => {
@@ -596,6 +1099,9 @@ impl EngineRuntime {
                 decode_req_ids.push(*req_id);
                 decode_tokens.push(input_token);
                 decode_positions.push(position);
+                if single_req_in_iteration && self.dflash_drafter.is_some() {
+                    dflash_captured_node = Some((*req_id, position));
+                }
                 decode_samplings.push(samp_cfg);
                 decode_rep_penalties.push(rep_pen);
                 if (rep_pen - 1.0).abs() > 1e-4 {
@@ -701,16 +1207,23 @@ impl EngineRuntime {
                 eprintln!("Vyom: client disconnected for request {req_id}; reclaiming KV cache");
                 let _ = self.scheduler.abort_request(req_id);
                 active_streams.remove(&req_id);
-                if let Some((_, _, draft_kv)) = self.draft_model.as_mut() {
-                    let _ = draft_kv.free_sequence(req_id);
-                }
+                self.cleanup_request_spec_state(req_id);
             }
             for done in finished_primary {
                 active_streams.remove(&done.req_id);
-                if let Some((_, _, draft_kv)) = self.draft_model.as_mut() {
-                    let _ = draft_kv.free_sequence(done.req_id);
-                }
+                self.cleanup_request_spec_state(done.req_id);
             }
+            if let Some((cap_req_id, cap_abs_pos)) = dflash_captured_node
+                && active_streams.contains_key(&cap_req_id)
+                && let Some(dflash) = self.dflash_drafter.as_mut()
+            {
+                dflash.record_pending_target_hidden(cap_req_id, cap_abs_pos, 1);
+            }
+        }
+
+        if single_decode_spec_active && !decode_req_ids.is_empty() {
+            self.spec_decode_steps += 1;
+            self.spec_decode_tokens_emitted += 1;
         }
 
         if let Some(ref mut draft_engine) = self.draft_engine
@@ -823,143 +1336,6 @@ impl EngineRuntime {
                     }
                     _ => {}
                 }
-            }
-        } else if !self.executor.kv_quant_int8 && self.draft_model.is_some() && batch_size == 1 {
-            const DRAFT_STEPS: usize = 4;
-            for &(req_id, primary_tok) in &primary_outputs {
-                if !self.scheduler.is_request_decoding(req_id) {
-                    continue;
-                }
-                let Some(ctx) = self.scheduler.context_tokens(req_id) else {
-                    continue;
-                };
-                if ctx.is_empty() {
-                    continue;
-                }
-                let prefix_len = ctx.len() - 1;
-                let eos_id = self.tokenizer.eos_token_id;
-
-                let (draft_tokens, prev_prefix_len) = {
-                    let Some((draft_desc, draft_exec, draft_kv)) = self.draft_model.as_mut() else {
-                        continue;
-                    };
-                    let greedy_cfg = SamplingConfig {
-                        vocab_size: draft_desc.vocab_size,
-                        greedy: 1,
-                        temperature: 0.0,
-                        top_p: 1.0,
-                        top_k: 0,
-                        rng_seed: 0,
-                    };
-
-                    if !draft_kv.contains_sequence(req_id) {
-                        let prefix_toks = &ctx[..prefix_len];
-                        if draft_kv.allocate_sequence(req_id, prefix_toks).is_ok() && prefix_len > 0
-                        {
-                            let positions: Vec<u32> = (0..prefix_len as u32).collect();
-                            if let Ok(prefill_plan) = draft_kv.build_deduplicated_prefill_layout(
-                                req_id,
-                                0,
-                                prefix_len as u32,
-                                64,
-                            ) {
-                                let _ = draft_exec
-                                    .forward_prefill_batch(
-                                        draft_desc,
-                                        prefix_toks,
-                                        &positions,
-                                        &prefill_plan,
-                                        greedy_cfg,
-                                    )
-                                    .await;
-                            }
-                        }
-                    } else if let Some(cur_len) = draft_kv.sequence_len(req_id) {
-                        let cur_len = cur_len as usize;
-                        if cur_len > prefix_len {
-                            let _ = draft_kv.rollback_sequence(req_id, prefix_len as u32);
-                        } else if cur_len < prefix_len {
-                            for (pos, &tok) in ctx[cur_len..prefix_len].iter().enumerate() {
-                                let abs_pos = (cur_len + pos) as u32;
-                                if draft_kv.append_token_slot(req_id).is_ok()
-                                    && let Ok(plan) = draft_kv.build_schedule_plan(&[req_id], 64)
-                                {
-                                    let _ = draft_exec
-                                        .forward_and_sample(
-                                            draft_desc,
-                                            &plan,
-                                            &[tok],
-                                            &[abs_pos],
-                                            greedy_cfg,
-                                        )
-                                        .await;
-                                }
-                            }
-                        }
-                    }
-
-                    let mut drafted = Vec::with_capacity(DRAFT_STEPS);
-                    let mut cur_tok = primary_tok;
-                    for step in 0..DRAFT_STEPS {
-                        let pos = (prefix_len + step) as u32;
-                        if draft_kv.append_token_slot(req_id).is_err() {
-                            break;
-                        }
-                        let Ok(plan) = draft_kv.build_schedule_plan(&[req_id], 64) else {
-                            break;
-                        };
-                        match draft_exec
-                            .forward_and_sample(draft_desc, &plan, &[cur_tok], &[pos], greedy_cfg)
-                            .await
-                        {
-                            Ok(next_tok) => {
-                                drafted.push(next_tok);
-                                if next_tok == eos_id {
-                                    break;
-                                }
-                                cur_tok = next_tok;
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    (drafted, prefix_len)
-                };
-
-                let accepted = self
-                    .verify_and_commit_linear_draft(
-                        active_streams,
-                        req_id,
-                        primary_tok,
-                        &draft_tokens,
-                    )
-                    .await;
-                if let Some((_, _, draft_kv)) = self.draft_model.as_mut()
-                    && draft_kv.contains_sequence(req_id)
-                {
-                    let keep_len = (prev_prefix_len + 1 + accepted) as u32;
-                    let _ = draft_kv.rollback_sequence(req_id, keep_len);
-                }
-            }
-        } else if !self.executor.kv_quant_int8
-            && let Some(drafter) = self.prompt_lookup
-            && batch_size == 1
-        {
-            for &(req_id, primary_tok) in &primary_outputs {
-                if !self.scheduler.is_request_decoding(req_id) {
-                    continue;
-                }
-                let Some(ctx) = self.scheduler.context_tokens(req_id) else {
-                    continue;
-                };
-                let draft_tokens = drafter.draft_from_context(&ctx);
-                let _ = self
-                    .verify_and_commit_linear_draft(
-                        active_streams,
-                        req_id,
-                        primary_tok,
-                        &draft_tokens,
-                    )
-                    .await;
             }
         }
         true
@@ -1093,6 +1469,7 @@ impl EngineRuntime {
                     },
                 );
 
+                self.reset_spec_telemetry();
                 let prefill_start = Instant::now();
                 while active_streams.contains_key(&req_id)
                     && !self.scheduler.is_request_decoding(req_id)
@@ -1258,6 +1635,7 @@ impl EngineRuntime {
             },
         );
 
+        self.reset_spec_telemetry();
         let prefill_start = Instant::now();
         while active_streams.contains_key(&req_id) && !self.scheduler.is_request_decoding(req_id) {
             if !self.step_orca_iteration(&mut active_streams).await {
@@ -1369,6 +1747,20 @@ impl EngineRuntime {
             "Generation  : {:4} tokens | Time: {:7.2} ms ({:7.1} tok/s, {:5.2} ms/tok)",
             gen_count, decode_ms, decode_tok_s, tpot_ms
         );
+        if (self.dflash_drafter.is_some()
+            || self.prompt_lookup.is_some()
+            || self.draft_model.is_some())
+            && self.spec_decode_steps > 0
+        {
+            println!(
+                "Speculation : {:.2} tok/step, {:.1}% acceptance ({}/{} drafts, {} spec steps)",
+                self.mean_tokens_per_step(),
+                self.speculative_acceptance_pct(),
+                self.total_accepted,
+                self.total_drafted,
+                self.spec_steps,
+            );
+        }
         println!(
             "------------------------------------------------------------------------------------------\n"
         );

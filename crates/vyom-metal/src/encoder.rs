@@ -213,6 +213,80 @@ pub struct TreeVerifyGqaParams {
     pub prefix_kv_blocks: u32,
     pub prefix_last_len: u32,
     pub sm_scale: f32,
+    pub logit_softcap: f32,
+    pub sliding_window: u32,
+    pub prefix_total_tokens: u32,
+    pub num_splits: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct ScatterAcceptedKvEntry {
+    pub tree_node_idx: u32,
+    pub phys_blk_id: u32,
+    pub slot_in_blk: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct ScatterAcceptedKvParams {
+    pub num_accepted: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub block_size_tokens: u32,
+    pub src_node_stride: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct TreeKvCopyParams {
+    pub num_nodes: u32,
+    pub kv_dim: u32,
+    pub dst_node_stride: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct HiddenCaptureParams {
+    pub num_tokens: u32,
+    pub hidden_size: u32,
+    pub src_row_offset: u32,
+    pub slot_idx: u32,
+    pub num_captured_layers: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct DFlash2ConvParams {
+    pub num_tokens: u32,
+    pub hidden_size: u32,
+    pub conv_group_size: u32,
+    pub num_groups: u32,
+    pub has_prev_state: u32,
+    pub has_base_kernel: u32,
+    pub k_row_stride: u32,
+    pub k0_offset: u32,
+    pub k1_offset: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Bf16LinearParams {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub has_bias: u32,
 }
 
 #[repr(C)]
@@ -458,7 +532,7 @@ impl ModelGpuWeights {
         )))
     }
 
-    fn has_tensor_prefix(loader: &ShardedCheckpointLoader, prefix: &str) -> bool {
+    pub(crate) fn has_tensor_prefix(loader: &ShardedCheckpointLoader, prefix: &str) -> bool {
         loader.get_tensor(&format!("{prefix}.weight")).is_ok() || loader.get_tensor(prefix).is_ok()
     }
 
@@ -514,7 +588,7 @@ impl ModelGpuWeights {
         Ok(Some((w_buf, sb_buf)))
     }
 
-    fn bind_quantized_split_buffer(
+    pub(crate) fn bind_quantized_split_buffer(
         loader: &ShardedCheckpointLoader,
         device: &Device,
         prefix: &str,
@@ -707,7 +781,7 @@ impl ModelGpuWeights {
         Ok(())
     }
 
-    fn tensor_view_to_bf16_bytes(
+    pub(crate) fn tensor_view_to_bf16_bytes(
         view: &vyom_core::tensor::TensorView,
     ) -> Result<Vec<u8>, MetalError> {
         match view.descriptor.dtype {
@@ -786,7 +860,7 @@ impl ModelGpuWeights {
     /// pointer is 16 KB virtual-memory page-aligned, eliminating unified memory copies.
     /// Gracefully falls back to `new_buffer_with_data` when unaligned.
     #[inline]
-    fn bind_buffer_zero_copy_or_copy(
+    pub(crate) fn bind_buffer_zero_copy_or_copy(
         device: &Device,
         raw_bytes: &[u8],
         shared: MTLResourceOptions,
@@ -808,7 +882,7 @@ impl ModelGpuWeights {
         }
     }
 
-    fn bind_q4_buffer(
+    pub(crate) fn bind_q4_buffer(
         loader: &ShardedCheckpointLoader,
         device: &Device,
         prefix: &str,
@@ -864,7 +938,7 @@ impl ModelGpuWeights {
         }
     }
 
-    fn bind_bf16_buffer(
+    pub(crate) fn bind_bf16_buffer(
         loader: &ShardedCheckpointLoader,
         device: &Device,
         name: &str,
@@ -1901,6 +1975,8 @@ pub struct MetalExecutor {
     /// committed to the KV cache without re-running the full forward pass.
     pub tree_k_buf: Buffer,
     pub tree_v_buf: Buffer,
+    /// Pre-allocated GPU buffer of `ScatterAcceptedKvEntry` for speculative KV commit.
+    pub scatter_entries_buf: Buffer,
     /// Ping-pong scratch toggle for double-buffered CPU/GPU overlap.
     /// Iteration N encodes into scratch[idx], iteration N+1 encodes into scratch[idx^1].
     pub scratch_ping_pong_idx: u32,
@@ -1921,6 +1997,8 @@ pub struct MetalExecutor {
     pub rope_max_seq_len: u32,
     pub rope_table_secondary: Option<(f32, u32, Buffer, u32)>,
     pub attn_gate_buf: Buffer,
+    pub capture_target_layers: Vec<usize>,
+    pub captured_hidden_buf: Option<Buffer>,
     pub weight_dtype: vyom_core::tensor::DType,
     pub dispatches_per_layer: std::sync::atomic::AtomicUsize,
     pub hardware_profile: vyom_core::hardware::HardwareProfile,
@@ -2039,7 +2117,24 @@ impl MetalExecutor {
             "q8_aligned_decode_gemv_sub8_accumulate_4row",
             "q8_aligned_decode_qkv_gemv_2row",
             "q8_aligned_decode_gate_up_swiglu_gemv_sub8_2chan",
-            "q8_aligned_decode_skinny_gemm",
+            "q4_aligned_small_m_gemm_m2",
+            "q4_aligned_small_m_gemm_m4",
+            "q4_aligned_small_m_gemm_m8",
+            "q8_aligned_small_m_gemm_m2",
+            "q8_aligned_small_m_gemm_m4",
+            "q8_aligned_small_m_gemm_m8",
+            "q4_aligned_small_m_qkv_gemm_m2",
+            "q4_aligned_small_m_qkv_gemm_m4",
+            "q4_aligned_small_m_qkv_gemm_m8",
+            "q8_aligned_small_m_qkv_gemm_m2",
+            "q8_aligned_small_m_qkv_gemm_m4",
+            "q8_aligned_small_m_qkv_gemm_m8",
+            "q4_aligned_small_m_gate_up_swiglu_gemm_m2",
+            "q4_aligned_small_m_gate_up_swiglu_gemm_m4",
+            "q4_aligned_small_m_gate_up_swiglu_gemm_m8",
+            "q8_aligned_small_m_gate_up_swiglu_gemm_m2",
+            "q8_aligned_small_m_gate_up_swiglu_gemm_m4",
+            "q8_aligned_small_m_gate_up_swiglu_gemm_m8",
             "q8_aligned_batched_simdgroup_gemm_m32_n64",
             "q8_aligned_batched_simdgroup_gemm_m64_n64",
             "q8_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64",
@@ -2053,6 +2148,11 @@ impl MetalExecutor {
             "bsr_paged_gqa_prefill_d256",
             "bsr_paged_gqa_tiled_mma_prefill",
             "bsr_paged_gqa_tiled_mma_prefill_4warp",
+            "copy_tree_kv_layer_bf16",
+            "copy_hidden_slice_bf16",
+            "dflash2_two_tap_conv_bf16",
+            "bf16_linear_gemm",
+            "scatter_accepted_kv_bf16",
             "gpu_token_sampler_stage1",
             "gpu_token_sampler_stage2",
         ] {
@@ -2095,7 +2195,17 @@ impl MetalExecutor {
             "bsr_paged_gqa_prefill_stage1_bq8",
             "bsr_paged_gqa_tiled_mma_prefill",
             "bsr_paged_gqa_split_k_reduce",
-            "bsr_paged_gqa_tree_verify",
+            "bsr_paged_gqa_verify_small_m",
+            "bsr_paged_gqa_verify_small_m_int8",
+            "bsr_paged_gqa_verify_small_m_stage1_d64",
+            "bsr_paged_gqa_verify_small_m_stage1_d128",
+            "bsr_paged_gqa_verify_small_m_stage1_d256",
+            "bsr_paged_gqa_verify_small_m_stage1_int8_d64",
+            "bsr_paged_gqa_verify_small_m_stage1_int8_d128",
+            "bsr_paged_gqa_verify_small_m_stage1_int8_d256",
+            "bsr_paged_gqa_verify_small_m_reduce",
+            "scatter_accepted_kv_bf16",
+            "scatter_accepted_kv_int8",
             "gated_deltanet_recurrent_step",
             "apply_rope_inplace",
             "fused_residual_add_rms_norm_bf16",
@@ -2352,6 +2462,7 @@ impl MetalExecutor {
             // Layout: [num_layers, max_tree_nodes, max_kv_dim] in BF16
             tree_k_buf: alloc(num_layers * 16 * max_kv_dim * 2),
             tree_v_buf: alloc(num_layers * 16 * max_kv_dim * 2),
+            scatter_entries_buf: alloc(16 * std::mem::size_of::<ScatterAcceptedKvEntry>()),
             scratch_ping_pong_idx: 0,
             residual_buf_ping: alloc(256),
             residual_buf_pong: alloc(256),
@@ -2377,6 +2488,8 @@ impl MetalExecutor {
             rope_max_seq_len,
             rope_table_secondary,
             attn_gate_buf: alloc(max_batch_toks * max_q_heads * 2),
+            capture_target_layers: Vec::new(),
+            captured_hidden_buf: None,
             weight_dtype: descriptor.weight_dtype,
             dispatches_per_layer: std::sync::atomic::AtomicUsize::new(5),
             hardware_profile,
@@ -2417,6 +2530,99 @@ impl MetalExecutor {
         (layer_idx as u64) * self.layer_kv_scales_stride_bytes
     }
 
+    /// Configures target transformer layer indices whose post-MLP residual hidden states
+    /// are copied on-GPU into `captured_hidden_buf` (`[16, num_captured_layers, hidden_size]` BF16)
+    /// during prefill (last token) and tree verification (all `M` nodes).
+    ///
+    /// Passing an empty `layer_ids` disables capture with **0 bytes** allocated and **0 dispatches**.
+    pub fn set_capture_target_layers(&mut self, layer_ids: Vec<usize>) -> Result<(), MetalError> {
+        if layer_ids.is_empty() {
+            self.capture_target_layers.clear();
+            self.captured_hidden_buf = None;
+            return Ok(());
+        }
+        for &id in &layer_ids {
+            if id >= self.kv_num_layers {
+                return Err(MetalError::InvalidExecutionInput(format!(
+                    "target capture layer index {id} is out of range for model with {} layers",
+                    self.kv_num_layers
+                )));
+            }
+        }
+        let bytes = layer_ids.len() * 16 * self.hidden_size * std::mem::size_of::<u16>();
+        let shared = MTLResourceOptions::StorageModeShared;
+        self.captured_hidden_buf = Some(self.device.new_buffer(bytes.max(256) as u64, shared));
+        self.capture_target_layers = layer_ids;
+        Ok(())
+    }
+
+    /// Reads one captured post-MLP hidden state slice (`[hidden_size]` BF16 -> `Vec<f32>`)
+    /// for `(node_idx, slot_idx)` when target hidden-state capture is enabled.
+    pub fn read_captured_hidden_slice(&self, node_idx: usize, slot_idx: usize) -> Option<Vec<f32>> {
+        let cap_buf = self.captured_hidden_buf.as_ref()?;
+        let num_slots = self.capture_target_layers.len();
+        if node_idx >= 16 || slot_idx >= num_slots {
+            return None;
+        }
+        let elem_offset = (node_idx * num_slots + slot_idx) * self.hidden_size;
+        Some(self.read_u16_slice_as_f32_from_buffer(
+            cap_buf,
+            elem_offset * std::mem::size_of::<u16>(),
+            self.hidden_size,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_capture_target_layer_if_active(
+        pipeline_cache: &mut MetalPipelineCache,
+        enc: &ComputeCommandEncoderRef,
+        capture_target_layers: &[usize],
+        captured_hidden_buf: Option<&Buffer>,
+        residual_buf: &Buffer,
+        layer_idx: usize,
+        num_tokens_to_copy: u32,
+        src_row_offset: u32,
+        hidden_size: u32,
+    ) -> Result<(), MetalError> {
+        if capture_target_layers.is_empty() || num_tokens_to_copy == 0 {
+            return Ok(());
+        }
+        let Some(cap_buf) = captured_hidden_buf else {
+            return Ok(());
+        };
+        let Some(slot_idx) = capture_target_layers.iter().position(|&id| id == layer_idx) else {
+            return Ok(());
+        };
+        let pso = pipeline_cache.get_or_compile("copy_hidden_slice_bf16")?;
+        let params = HiddenCaptureParams {
+            num_tokens: num_tokens_to_copy.min(16),
+            hidden_size,
+            src_row_offset,
+            slot_idx: slot_idx as u32,
+            num_captured_layers: capture_target_layers.len() as u32,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(residual_buf), 0);
+        enc.set_buffer(1, Some(cap_buf), 0);
+        enc.set_bytes(
+            2,
+            std::mem::size_of::<HiddenCaptureParams>() as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(
+                hidden_size.div_ceil(256).max(1) as u64,
+                params.num_tokens as u64,
+                1,
+            ),
+            MTLSize::new(256, 1, 1),
+        );
+        Ok(())
+    }
+
     /// Toggles per-head INT8 KV-cache compression (2x KV memory & bandwidth savings).
     /// Must be called before issuing requests (or when KV cache is empty).
     pub fn set_kv_quant_int8(&mut self, enabled: bool) -> Result<(), MetalError> {
@@ -2441,6 +2647,12 @@ impl MetalExecutor {
                 "fused_qknorm_rope_and_kv_append_int8",
                 "bsr_paged_gqa_decode_stage1_int8",
                 "bsr_paged_gqa_prefill_stage1_int8",
+                "bsr_paged_gqa_verify_small_m_int8",
+                "bsr_paged_gqa_verify_small_m_stage1_int8_d64",
+                "bsr_paged_gqa_verify_small_m_stage1_int8_d128",
+                "bsr_paged_gqa_verify_small_m_stage1_int8_d256",
+                "bsr_paged_gqa_verify_small_m_reduce",
+                "scatter_accepted_kv_int8",
             ] {
                 let _ = self.pipeline_cache.get_or_compile(k)?;
             }
@@ -2527,7 +2739,7 @@ impl MetalExecutor {
     }
 
     #[inline]
-    fn select_rope_table<'a>(
+    pub(crate) fn select_rope_table<'a>(
         primary_buf: &'a Buffer,
         primary_len: u32,
         secondary: &'a Option<(f32, u32, Buffer, u32)>,
@@ -2545,7 +2757,7 @@ impl MetalExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_embedding_lookup(
+    pub(crate) fn encode_embedding_lookup(
         pipeline_cache: &mut MetalPipelineCache,
         enc: &ComputeCommandEncoderRef,
         weights: &ModelGpuWeights,
@@ -2655,7 +2867,7 @@ impl MetalExecutor {
 
     /// Registers an OS Metal completion callback BEFORE committing `cmd_buf` when inside a
     /// Tokio runtime, returning a oneshot receiver so host waiting consumes ~0% CPU.
-    fn commit_and_prepare_wait(
+    pub(crate) fn commit_and_prepare_wait(
         cmd_buf: &CommandBufferRef,
     ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -2677,7 +2889,7 @@ impl MetalExecutor {
         }
     }
 
-    async fn wait_for_committed_gpu(
+    pub(crate) async fn wait_for_committed_gpu(
         cmd_buf: &CommandBufferRef,
         completion_rx: Option<tokio::sync::oneshot::Receiver<bool>>,
     ) -> Result<(), MetalError> {
@@ -2854,7 +3066,7 @@ impl MetalExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_rmsnorm(
+    pub(crate) fn encode_rmsnorm(
         pipeline_cache: &mut MetalPipelineCache,
         encoder: &ComputeCommandEncoderRef,
         in_buf: &Buffer,
@@ -2895,7 +3107,7 @@ impl MetalExecutor {
         Ok(())
     }
 
-    fn encode_residual_add(
+    pub(crate) fn encode_residual_add(
         pipeline_cache: &mut MetalPipelineCache,
         encoder: &ComputeCommandEncoderRef,
         residual_buf: &Buffer,
@@ -2917,7 +3129,7 @@ impl MetalExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_fused_residual_add_rmsnorm(
+    pub(crate) fn encode_fused_residual_add_rmsnorm(
         pipeline_cache: &mut MetalPipelineCache,
         encoder: &ComputeCommandEncoderRef,
         residual_inout: &Buffer,
@@ -2988,7 +3200,34 @@ impl MetalExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_linear_typed(
+    #[inline]
+    fn small_m_kernel_and_grid(
+        format: QuantizedWeightFormat,
+        q4_m2: &'static str,
+        q4_m4: &'static str,
+        q4_m8: &'static str,
+        q8_m2: &'static str,
+        q8_m4: &'static str,
+        q8_m8: &'static str,
+        m: u32,
+        total_rows: u32,
+        m2_m4_rows_per_tg: u32,
+        m8_rows_per_tg: u32,
+    ) -> (&'static str, MTLSize, MTLSize) {
+        let (name, rows_per_tg) = match (format, m) {
+            (QuantizedWeightFormat::Q4G64, 0..=2) => (q4_m2, m2_m4_rows_per_tg),
+            (QuantizedWeightFormat::Q4G64, 3..=4) => (q4_m4, m2_m4_rows_per_tg),
+            (QuantizedWeightFormat::Q4G64, _) => (q4_m8, m8_rows_per_tg),
+            (QuantizedWeightFormat::Q8G64, 0..=2) => (q8_m2, m2_m4_rows_per_tg),
+            (QuantizedWeightFormat::Q8G64, 3..=4) => (q8_m4, m2_m4_rows_per_tg),
+            (QuantizedWeightFormat::Q8G64, _) => (q8_m8, m8_rows_per_tg),
+        };
+        let total_tgs = (total_rows.div_ceil(rows_per_tg) as u64).max(1);
+        (name, MTLSize::new(total_tgs, 1, 1), MTLSize::new(128, 1, 1))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_linear_typed(
         pipeline_cache: &mut MetalPipelineCache,
         encoder: &ComputeCommandEncoderRef,
         weight_buf: &Buffer,
@@ -3009,69 +3248,52 @@ impl MetalExecutor {
         };
 
         if let Some(scales) = scales_buf {
-            let (kernel_name, grid, threads) = match format {
-                QuantizedWeightFormat::Q8G64 => {
-                    if m == 1 {
-                        let total_tgs = n.div_ceil(16) as u64;
-                        let persistent_tgs = total_tgs.clamp(1, 1024);
-                        (
-                            "q8_aligned_decode_gemv_sub8_4row",
-                            MTLSize::new(persistent_tgs, 1, 1),
-                            MTLSize::new(128, 1, 1),
-                        )
-                    } else if m <= 8 {
-                        let total_tgs = n.div_ceil(4) as u64;
-                        let persistent_tgs = total_tgs.clamp(1, 1024);
-                        (
-                            "q8_aligned_decode_skinny_gemm",
-                            MTLSize::new(persistent_tgs, 1, 1),
-                            MTLSize::new(128, 1, 1),
-                        )
-                    } else if m <= 32 {
-                        (
-                            "q8_aligned_batched_simdgroup_gemm_m32_n64",
-                            MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(32) as u64, 1),
-                            MTLSize::new(128, 1, 1),
-                        )
-                    } else {
-                        (
-                            "q8_aligned_batched_simdgroup_gemm_m64_n64",
-                            MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(64) as u64, 1),
-                            MTLSize::new(256, 1, 1),
-                        )
-                    }
-                }
-                QuantizedWeightFormat::Q4G64 => {
-                    if m == 1 {
-                        let total_tgs = n.div_ceil(16) as u64;
-                        let persistent_tgs = total_tgs.clamp(1, 1024);
-                        (
-                            "q4_aligned_decode_gemv_sub8_4row",
-                            MTLSize::new(persistent_tgs, 1, 1),
-                            MTLSize::new(128, 1, 1),
-                        )
-                    } else if m <= 8 {
-                        let total_tgs = n.div_ceil(4) as u64;
-                        let persistent_tgs = total_tgs.clamp(1, 1024);
-                        (
-                            "q4_aligned_decode_skinny_gemm",
-                            MTLSize::new(persistent_tgs, 1, 1),
-                            MTLSize::new(128, 1, 1),
-                        )
-                    } else if m <= 32 {
-                        (
-                            "q4_aligned_batched_simdgroup_gemm_m32_n64",
-                            MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(32) as u64, 1),
-                            MTLSize::new(128, 1, 1),
-                        )
-                    } else {
-                        (
-                            "q4_aligned_batched_simdgroup_gemm_m64_n64",
-                            MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(64) as u64, 1),
-                            MTLSize::new(256, 1, 1),
-                        )
-                    }
-                }
+            let (kernel_name, grid, threads) = if m == 1 {
+                let total_tgs = n.div_ceil(16) as u64;
+                let persistent_tgs = total_tgs.clamp(1, 1024);
+                let name = match format {
+                    QuantizedWeightFormat::Q8G64 => "q8_aligned_decode_gemv_sub8_4row",
+                    QuantizedWeightFormat::Q4G64 => "q4_aligned_decode_gemv_sub8_4row",
+                };
+                (
+                    name,
+                    MTLSize::new(persistent_tgs, 1, 1),
+                    MTLSize::new(128, 1, 1),
+                )
+            } else if m <= 8 {
+                Self::small_m_kernel_and_grid(
+                    format,
+                    "q4_aligned_small_m_gemm_m2",
+                    "q4_aligned_small_m_gemm_m4",
+                    "q4_aligned_small_m_gemm_m8",
+                    "q8_aligned_small_m_gemm_m2",
+                    "q8_aligned_small_m_gemm_m4",
+                    "q8_aligned_small_m_gemm_m8",
+                    m,
+                    n,
+                    16,
+                    64,
+                )
+            } else if m <= 32 {
+                let name = match format {
+                    QuantizedWeightFormat::Q8G64 => "q8_aligned_batched_simdgroup_gemm_m32_n64",
+                    QuantizedWeightFormat::Q4G64 => "q4_aligned_batched_simdgroup_gemm_m32_n64",
+                };
+                (
+                    name,
+                    MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(32) as u64, 1),
+                    MTLSize::new(128, 1, 1),
+                )
+            } else {
+                let name = match format {
+                    QuantizedWeightFormat::Q8G64 => "q8_aligned_batched_simdgroup_gemm_m64_n64",
+                    QuantizedWeightFormat::Q4G64 => "q4_aligned_batched_simdgroup_gemm_m64_n64",
+                };
+                (
+                    name,
+                    MTLSize::new(n.div_ceil(64) as u64, m.div_ceil(64) as u64, 1),
+                    MTLSize::new(256, 1, 1),
+                )
             };
 
             let pso = pipeline_cache.get_or_compile(kernel_name)?;
@@ -3158,6 +3380,91 @@ impl MetalExecutor {
             n,
             k,
         )
+    }
+
+    /// Encodes `bf16_linear_gemm`: `output[m, n] = input_x[m, k] @ weights[n, k]^T (+ bias[n])`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_bf16_linear(
+        pipeline_cache: &mut MetalPipelineCache,
+        encoder: &ComputeCommandEncoderRef,
+        weight_buf: &Buffer,
+        bias_buf: Option<&Buffer>,
+        input_buf: &Buffer,
+        input_byte_offset: u64,
+        output_buf: &Buffer,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> Result<(), MetalError> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let pso = pipeline_cache.get_or_compile("bf16_linear_gemm")?;
+        let params = Bf16LinearParams {
+            m,
+            n,
+            k,
+            has_bias: u32::from(bias_buf.is_some()),
+        };
+        encoder.set_compute_pipeline_state(&pso);
+        encoder.set_buffer(0, Some(weight_buf), 0);
+        encoder.set_buffer(1, Some(input_buf), input_byte_offset);
+        encoder.set_buffer(2, Some(bias_buf.unwrap_or(weight_buf)), 0);
+        encoder.set_buffer(3, Some(output_buf), 0);
+        encoder.set_bytes(
+            4,
+            std::mem::size_of::<Bf16LinearParams>() as u64,
+            &params as *const _ as *const _,
+        );
+        encoder.dispatch_thread_groups(
+            MTLSize::new(n.div_ceil(4).max(1) as u64, m as u64, 1),
+            MTLSize::new(128, 1, 1),
+        );
+        Ok(())
+    }
+
+    /// Encodes `dflash2_two_tap_conv_bf16` for DFlash 2 grouped dynamic causal convolutions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_dflash2_two_tap_conv_bf16(
+        pipeline_cache: &mut MetalPipelineCache,
+        encoder: &ComputeCommandEncoderRef,
+        x_buf: &Buffer,
+        prev_state_buf: Option<&Buffer>,
+        k0_buf: &Buffer,
+        k1_buf: &Buffer,
+        base_k0_buf: Option<&Buffer>,
+        base_k0_byte_offset: u64,
+        base_k1_buf: Option<&Buffer>,
+        base_k1_byte_offset: u64,
+        y_out_buf: &Buffer,
+        params: &DFlash2ConvParams,
+    ) -> Result<(), MetalError> {
+        if params.num_tokens == 0 || params.hidden_size == 0 {
+            return Ok(());
+        }
+        let pso = pipeline_cache.get_or_compile("dflash2_two_tap_conv_bf16")?;
+        encoder.set_compute_pipeline_state(&pso);
+        encoder.set_buffer(0, Some(x_buf), 0);
+        encoder.set_buffer(1, Some(prev_state_buf.unwrap_or(x_buf)), 0);
+        encoder.set_buffer(2, Some(k0_buf), 0);
+        encoder.set_buffer(3, Some(k1_buf), 0);
+        encoder.set_buffer(4, Some(base_k0_buf.unwrap_or(k0_buf)), base_k0_byte_offset);
+        encoder.set_buffer(5, Some(base_k1_buf.unwrap_or(k1_buf)), base_k1_byte_offset);
+        encoder.set_buffer(6, Some(y_out_buf), 0);
+        encoder.set_bytes(
+            7,
+            std::mem::size_of::<DFlash2ConvParams>() as u64,
+            params as *const _ as *const _,
+        );
+        encoder.dispatch_thread_groups(
+            MTLSize::new(
+                params.hidden_size.div_ceil(256).max(1) as u64,
+                params.num_tokens as u64,
+                1,
+            ),
+            MTLSize::new(256, 1, 1),
+        );
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3383,7 +3690,7 @@ impl MetalExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_consolidated_qkv(
+    pub(crate) fn encode_consolidated_qkv(
         pipeline_cache: &mut MetalPipelineCache,
         encoder: &ComputeCommandEncoderRef,
         qkv_weight: &Buffer,
@@ -3446,27 +3753,43 @@ impl MetalExecutor {
                 );
                 return Ok(());
             } else {
-                let (kernel_name, grid, threads) = match (qkv_format, m <= 32) {
-                    (QuantizedWeightFormat::Q8G64, true) => (
-                        "q8_aligned_batched_simdgroup_qkv_gemm_m32_n64",
-                        MTLSize::new(total_rows.div_ceil(64) as u64, m.div_ceil(32) as u64, 1),
-                        MTLSize::new(128, 1, 1),
-                    ),
-                    (QuantizedWeightFormat::Q8G64, false) => (
-                        "q8_aligned_batched_simdgroup_qkv_gemm_m64_n64",
-                        MTLSize::new(total_rows.div_ceil(64) as u64, m.div_ceil(64) as u64, 1),
-                        MTLSize::new(256, 1, 1),
-                    ),
-                    (QuantizedWeightFormat::Q4G64, true) => (
-                        "q4_aligned_batched_simdgroup_qkv_gemm_m32_n64",
-                        MTLSize::new(total_rows.div_ceil(64) as u64, m.div_ceil(32) as u64, 1),
-                        MTLSize::new(128, 1, 1),
-                    ),
-                    (QuantizedWeightFormat::Q4G64, false) => (
-                        "q4_aligned_batched_simdgroup_qkv_gemm_m64_n64",
-                        MTLSize::new(total_rows.div_ceil(64) as u64, m.div_ceil(64) as u64, 1),
-                        MTLSize::new(256, 1, 1),
-                    ),
+                let (kernel_name, grid, threads) = if m <= 8 {
+                    Self::small_m_kernel_and_grid(
+                        qkv_format,
+                        "q4_aligned_small_m_qkv_gemm_m2",
+                        "q4_aligned_small_m_qkv_gemm_m4",
+                        "q4_aligned_small_m_qkv_gemm_m8",
+                        "q8_aligned_small_m_qkv_gemm_m2",
+                        "q8_aligned_small_m_qkv_gemm_m4",
+                        "q8_aligned_small_m_qkv_gemm_m8",
+                        m,
+                        total_rows,
+                        8,
+                        32,
+                    )
+                } else {
+                    match (qkv_format, m <= 32) {
+                        (QuantizedWeightFormat::Q8G64, true) => (
+                            "q8_aligned_batched_simdgroup_qkv_gemm_m32_n64",
+                            MTLSize::new(total_rows.div_ceil(64) as u64, m.div_ceil(32) as u64, 1),
+                            MTLSize::new(128, 1, 1),
+                        ),
+                        (QuantizedWeightFormat::Q8G64, false) => (
+                            "q8_aligned_batched_simdgroup_qkv_gemm_m64_n64",
+                            MTLSize::new(total_rows.div_ceil(64) as u64, m.div_ceil(64) as u64, 1),
+                            MTLSize::new(256, 1, 1),
+                        ),
+                        (QuantizedWeightFormat::Q4G64, true) => (
+                            "q4_aligned_batched_simdgroup_qkv_gemm_m32_n64",
+                            MTLSize::new(total_rows.div_ceil(64) as u64, m.div_ceil(32) as u64, 1),
+                            MTLSize::new(128, 1, 1),
+                        ),
+                        (QuantizedWeightFormat::Q4G64, false) => (
+                            "q4_aligned_batched_simdgroup_qkv_gemm_m64_n64",
+                            MTLSize::new(total_rows.div_ceil(64) as u64, m.div_ceil(64) as u64, 1),
+                            MTLSize::new(256, 1, 1),
+                        ),
+                    }
                 };
                 let pso = pipeline_cache.get_or_compile(kernel_name)?;
                 encoder.set_compute_pipeline_state(&pso);
@@ -3650,40 +3973,56 @@ impl MetalExecutor {
                 _pad1: 0,
                 _pad2: 0,
             };
-            let (kernel_name, grid, threads) = match (gate_format, m) {
-                (QuantizedWeightFormat::Q4G64, 2..=16) => (
-                    "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m16",
-                    MTLSize::new(intermediate_size.div_ceil(32) as u64, 1, 1),
-                    MTLSize::new(128, 1, 1),
-                ),
-                (QuantizedWeightFormat::Q4G64, 17..=32) => (
-                    "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64",
-                    MTLSize::new(intermediate_size.div_ceil(64) as u64, 1, 1),
-                    MTLSize::new(128, 1, 1),
-                ),
-                (QuantizedWeightFormat::Q4G64, _) => (
-                    "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m64_n32",
-                    MTLSize::new(
-                        intermediate_size.div_ceil(32) as u64,
-                        m.div_ceil(64) as u64,
-                        1,
+            let (kernel_name, grid, threads) = if m <= 8 {
+                Self::small_m_kernel_and_grid(
+                    gate_format,
+                    "q4_aligned_small_m_gate_up_swiglu_gemm_m2",
+                    "q4_aligned_small_m_gate_up_swiglu_gemm_m4",
+                    "q4_aligned_small_m_gate_up_swiglu_gemm_m8",
+                    "q8_aligned_small_m_gate_up_swiglu_gemm_m2",
+                    "q8_aligned_small_m_gate_up_swiglu_gemm_m4",
+                    "q8_aligned_small_m_gate_up_swiglu_gemm_m8",
+                    m,
+                    intermediate_size,
+                    8,
+                    32,
+                )
+            } else {
+                match (gate_format, m) {
+                    (QuantizedWeightFormat::Q4G64, 9..=16) => (
+                        "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m16",
+                        MTLSize::new(intermediate_size.div_ceil(32) as u64, 1, 1),
+                        MTLSize::new(128, 1, 1),
                     ),
-                    MTLSize::new(128, 1, 1),
-                ),
-                (QuantizedWeightFormat::Q8G64, 2..=32) => (
-                    "q8_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64",
-                    MTLSize::new(intermediate_size.div_ceil(64) as u64, 1, 1),
-                    MTLSize::new(128, 1, 1),
-                ),
-                (QuantizedWeightFormat::Q8G64, _) => (
-                    "q8_aligned_batched_simdgroup_gate_up_swiglu_gemm_m64_n32",
-                    MTLSize::new(
-                        intermediate_size.div_ceil(32) as u64,
-                        m.div_ceil(64) as u64,
-                        1,
+                    (QuantizedWeightFormat::Q4G64, 17..=32) => (
+                        "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64",
+                        MTLSize::new(intermediate_size.div_ceil(64) as u64, 1, 1),
+                        MTLSize::new(128, 1, 1),
                     ),
-                    MTLSize::new(128, 1, 1),
-                ),
+                    (QuantizedWeightFormat::Q4G64, _) => (
+                        "q4_aligned_batched_simdgroup_gate_up_swiglu_gemm_m64_n32",
+                        MTLSize::new(
+                            intermediate_size.div_ceil(32) as u64,
+                            m.div_ceil(64) as u64,
+                            1,
+                        ),
+                        MTLSize::new(128, 1, 1),
+                    ),
+                    (QuantizedWeightFormat::Q8G64, 9..=32) => (
+                        "q8_aligned_batched_simdgroup_gate_up_swiglu_gemm_m32_n64",
+                        MTLSize::new(intermediate_size.div_ceil(64) as u64, 1, 1),
+                        MTLSize::new(128, 1, 1),
+                    ),
+                    (QuantizedWeightFormat::Q8G64, _) => (
+                        "q8_aligned_batched_simdgroup_gate_up_swiglu_gemm_m64_n32",
+                        MTLSize::new(
+                            intermediate_size.div_ceil(32) as u64,
+                            m.div_ceil(64) as u64,
+                            1,
+                        ),
+                        MTLSize::new(128, 1, 1),
+                    ),
+                }
             };
             let pso = pipeline_cache.get_or_compile(kernel_name)?;
             encoder.set_compute_pipeline_state(&pso);
@@ -3812,7 +4151,7 @@ impl MetalExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_dense_mlp(
+    pub(crate) fn encode_dense_mlp(
         pipeline_cache: &mut MetalPipelineCache,
         encoder: &ComputeCommandEncoderRef,
         lw: &LayerGpuBuffers,
@@ -3891,7 +4230,345 @@ impl MetalExecutor {
         self.read_hidden_feature_at(hidden_size, num_tokens.saturating_sub(1))
     }
 
-    /// Blocker 2 Fix: Dispatches `bsr_paged_gqa_tree_verify` on the GPU to evaluate all
+    #[inline]
+    fn compute_prefix_total_tokens(
+        schedule_plan: &FlashInferSchedulePlan,
+        block_size_tokens: u32,
+    ) -> u32 {
+        let prefix_kv_blocks = schedule_plan.bsr_layout.page_indices.len() as u32;
+        if prefix_kv_blocks == 0 {
+            return 0;
+        }
+        let prefix_last_len = schedule_plan
+            .bsr_layout
+            .last_page_len
+            .first()
+            .copied()
+            .unwrap_or(1)
+            .max(1) as u32;
+        (prefix_kv_blocks - 1) * block_size_tokens + prefix_last_len
+    }
+
+    #[inline]
+    fn compute_tree_abs_positions(
+        tree_mask: &[bool],
+        num_tree_nodes: usize,
+        prefix_total_tokens: u32,
+    ) -> Vec<u32> {
+        (0..num_tree_nodes)
+            .map(|i| {
+                let ancestors = (0..num_tree_nodes)
+                    .filter(|&j| {
+                        tree_mask
+                            .get(i * num_tree_nodes + j)
+                            .copied()
+                            .unwrap_or(false)
+                    })
+                    .count() as u32;
+                prefix_total_tokens + ancestors.saturating_sub(1)
+            })
+            .collect()
+    }
+
+    #[inline]
+    pub fn choose_verify_small_m_splits(
+        num_tree_nodes: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        prefix_kv_blocks: u32,
+    ) -> u32 {
+        if num_tree_nodes == 0
+            || num_tree_nodes > 16
+            || prefix_kv_blocks < 4
+            || !matches!(head_dim, 64 | 128 | 256)
+        {
+            return 1;
+        }
+        let q_tiles = num_tree_nodes.div_ceil(2).max(1);
+        let base_tgs = q_tiles * num_kv_heads.max(1);
+        let target_tgs = if prefix_kv_blocks >= 24 { 48u32 } else { 32u32 };
+        let desired = target_tgs.div_ceil(base_tgs).max(1);
+        desired.min(prefix_kv_blocks.max(1)).min(16)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_verify_small_m_attention(
+        pipeline_cache: &mut MetalPipelineCache,
+        enc: &ComputeCommandEncoderRef,
+        kv_quant_int8: bool,
+        q_buf: &Buffer,
+        k_buf: &Buffer,
+        v_buf: &Buffer,
+        kv_cache_k_buf: &Buffer,
+        kv_cache_v_buf: &Buffer,
+        layer_kv_offset: u64,
+        kv_cache_k_scales_buf: &Buffer,
+        kv_cache_v_scales_buf: &Buffer,
+        layer_kv_scales_offset: u64,
+        indices_buf: &Buffer,
+        tree_mask_buf: &Buffer,
+        tree_positions_buf: &Buffer,
+        attn_out_buf: &Buffer,
+        partial_attn_out_buf: &Buffer,
+        partial_attn_lse_buf: &Buffer,
+        params: &TreeVerifyGqaParams,
+    ) -> Result<(), MetalError> {
+        let gqa_ratio = (params.num_q_heads / params.num_kv_heads.max(1)).max(1) as u64;
+
+        let stage1_kernel = match (kv_quant_int8, params.head_dim) {
+            (false, 64) => Some("bsr_paged_gqa_verify_small_m_stage1_d64"),
+            (false, 128) => Some("bsr_paged_gqa_verify_small_m_stage1_d128"),
+            (false, 256) => Some("bsr_paged_gqa_verify_small_m_stage1_d256"),
+            (true, 64) => Some("bsr_paged_gqa_verify_small_m_stage1_int8_d64"),
+            (true, 128) => Some("bsr_paged_gqa_verify_small_m_stage1_int8_d128"),
+            (true, 256) => Some("bsr_paged_gqa_verify_small_m_stage1_int8_d256"),
+            _ => None,
+        };
+
+        if let Some(kernel) = stage1_kernel
+            && params.num_tree_nodes <= 16
+        {
+            let mut local_params = *params;
+            let num_splits = if local_params.num_splits == 0 {
+                Self::choose_verify_small_m_splits(
+                    local_params.num_tree_nodes,
+                    local_params.num_kv_heads,
+                    local_params.head_dim,
+                    local_params.prefix_kv_blocks,
+                )
+            } else {
+                local_params
+                    .num_splits
+                    .min(local_params.prefix_kv_blocks.max(1))
+                    .min(16)
+            };
+            local_params.num_splits = num_splits;
+
+            let pso = pipeline_cache.get_or_compile(kernel)?;
+            enc.set_compute_pipeline_state(&pso);
+            enc.set_buffer(0, Some(q_buf), 0);
+            enc.set_buffer(1, Some(k_buf), 0);
+            enc.set_buffer(2, Some(v_buf), 0);
+            enc.set_buffer(3, Some(kv_cache_k_buf), layer_kv_offset);
+            enc.set_buffer(4, Some(kv_cache_v_buf), layer_kv_offset);
+            if kv_quant_int8 {
+                enc.set_buffer(5, Some(kv_cache_k_scales_buf), layer_kv_scales_offset);
+                enc.set_buffer(6, Some(kv_cache_v_scales_buf), layer_kv_scales_offset);
+                enc.set_buffer(7, Some(indices_buf), 0);
+                enc.set_buffer(8, Some(tree_mask_buf), 0);
+                enc.set_buffer(9, Some(tree_positions_buf), 0);
+                enc.set_buffer(10, Some(attn_out_buf), 0);
+                enc.set_buffer(11, Some(partial_attn_out_buf), 0);
+                enc.set_buffer(12, Some(partial_attn_lse_buf), 0);
+                enc.set_bytes(
+                    13,
+                    std::mem::size_of::<TreeVerifyGqaParams>() as u64,
+                    &local_params as *const _ as *const _,
+                );
+            } else {
+                enc.set_buffer(5, Some(indices_buf), 0);
+                enc.set_buffer(6, Some(tree_mask_buf), 0);
+                enc.set_buffer(7, Some(tree_positions_buf), 0);
+                enc.set_buffer(8, Some(attn_out_buf), 0);
+                enc.set_buffer(9, Some(partial_attn_out_buf), 0);
+                enc.set_buffer(10, Some(partial_attn_lse_buf), 0);
+                enc.set_bytes(
+                    11,
+                    std::mem::size_of::<TreeVerifyGqaParams>() as u64,
+                    &local_params as *const _ as *const _,
+                );
+            }
+            enc.dispatch_thread_groups(
+                MTLSize::new(
+                    local_params.num_tree_nodes.div_ceil(2) as u64,
+                    local_params.num_kv_heads as u64,
+                    num_splits as u64,
+                ),
+                MTLSize::new(32 * gqa_ratio, 1, 1),
+            );
+
+            if num_splits > 1 {
+                let reduce_pso =
+                    pipeline_cache.get_or_compile("bsr_paged_gqa_verify_small_m_reduce")?;
+                enc.set_compute_pipeline_state(&reduce_pso);
+                enc.set_buffer(0, Some(q_buf), 0);
+                enc.set_buffer(1, Some(k_buf), 0);
+                enc.set_buffer(2, Some(v_buf), 0);
+                enc.set_buffer(3, Some(tree_mask_buf), 0);
+                enc.set_buffer(4, Some(tree_positions_buf), 0);
+                enc.set_buffer(5, Some(partial_attn_out_buf), 0);
+                enc.set_buffer(6, Some(partial_attn_lse_buf), 0);
+                enc.set_buffer(7, Some(attn_out_buf), 0);
+                enc.set_bytes(
+                    8,
+                    std::mem::size_of::<TreeVerifyGqaParams>() as u64,
+                    &local_params as *const _ as *const _,
+                );
+                enc.dispatch_thread_groups(
+                    MTLSize::new(
+                        local_params.num_q_heads as u64,
+                        local_params.num_tree_nodes as u64,
+                        1,
+                    ),
+                    MTLSize::new(32, 1, 1),
+                );
+            }
+            return Ok(());
+        }
+
+        let kernel = if kv_quant_int8 {
+            "bsr_paged_gqa_verify_small_m_int8"
+        } else {
+            "bsr_paged_gqa_verify_small_m"
+        };
+        let pso = pipeline_cache.get_or_compile(kernel)?;
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(q_buf), 0);
+        enc.set_buffer(1, Some(k_buf), 0);
+        enc.set_buffer(2, Some(v_buf), 0);
+        enc.set_buffer(3, Some(kv_cache_k_buf), layer_kv_offset);
+        enc.set_buffer(4, Some(kv_cache_v_buf), layer_kv_offset);
+        if kv_quant_int8 {
+            enc.set_buffer(5, Some(kv_cache_k_scales_buf), layer_kv_scales_offset);
+            enc.set_buffer(6, Some(kv_cache_v_scales_buf), layer_kv_scales_offset);
+            enc.set_buffer(7, Some(indices_buf), 0);
+            enc.set_buffer(8, Some(tree_mask_buf), 0);
+            enc.set_buffer(9, Some(tree_positions_buf), 0);
+            enc.set_buffer(10, Some(attn_out_buf), 0);
+            enc.set_bytes(
+                11,
+                std::mem::size_of::<TreeVerifyGqaParams>() as u64,
+                params as *const _ as *const _,
+            );
+        } else {
+            enc.set_buffer(5, Some(indices_buf), 0);
+            enc.set_buffer(6, Some(tree_mask_buf), 0);
+            enc.set_buffer(7, Some(tree_positions_buf), 0);
+            enc.set_buffer(8, Some(attn_out_buf), 0);
+            enc.set_bytes(
+                9,
+                std::mem::size_of::<TreeVerifyGqaParams>() as u64,
+                params as *const _ as *const _,
+            );
+        }
+        let b_q = if params.head_dim == 64 || params.head_dim == 128 {
+            8u32
+        } else {
+            4u32
+        };
+        enc.dispatch_thread_groups(
+            MTLSize::new(
+                params.num_tree_nodes.div_ceil(b_q) as u64,
+                params.num_kv_heads as u64,
+                1,
+            ),
+            MTLSize::new(32 * gqa_ratio, 1, 1),
+        );
+        Ok(())
+    }
+
+    /// Encodes `copy_tree_kv_layer_bf16` to capture one layer's flat `[num_nodes, kv_dim]`
+    /// K and V tensors into `[16, dst_node_stride]` slots in `tree_k_buf` / `tree_v_buf`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_copy_tree_kv_layer(
+        pipeline_cache: &mut MetalPipelineCache,
+        enc: &ComputeCommandEncoderRef,
+        src_k_buf: &Buffer,
+        src_v_buf: &Buffer,
+        dst_tree_k_buf: &Buffer,
+        dst_tree_k_byte_offset: u64,
+        dst_tree_v_buf: &Buffer,
+        dst_tree_v_byte_offset: u64,
+        num_nodes: u32,
+        kv_dim: u32,
+        dst_node_stride: u32,
+    ) -> Result<(), MetalError> {
+        if num_nodes == 0 || kv_dim == 0 {
+            return Ok(());
+        }
+        let pso = pipeline_cache.get_or_compile("copy_tree_kv_layer_bf16")?;
+        let params = TreeKvCopyParams {
+            num_nodes,
+            kv_dim,
+            dst_node_stride,
+            _pad: 0,
+        };
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(src_k_buf), 0);
+        enc.set_buffer(1, Some(src_v_buf), 0);
+        enc.set_buffer(2, Some(dst_tree_k_buf), dst_tree_k_byte_offset);
+        enc.set_buffer(3, Some(dst_tree_v_buf), dst_tree_v_byte_offset);
+        enc.set_bytes(
+            4,
+            std::mem::size_of::<TreeKvCopyParams>() as u64,
+            &params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(kv_dim.div_ceil(256).max(1) as u64, num_nodes as u64, 1),
+            MTLSize::new(256, 1, 1),
+        );
+        Ok(())
+    }
+
+    /// Encodes `scatter_accepted_kv_bf16` or `scatter_accepted_kv_int8` to copy selected
+    /// speculative `(tree_node_idx -> phys_blk_id, slot_in_blk)` entries directly on the GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_scatter_accepted_kv(
+        pipeline_cache: &mut MetalPipelineCache,
+        enc: &ComputeCommandEncoderRef,
+        kv_quant_int8: bool,
+        tree_k_buf: &Buffer,
+        tree_k_byte_offset: u64,
+        tree_v_buf: &Buffer,
+        tree_v_byte_offset: u64,
+        kv_cache_k_buf: &Buffer,
+        kv_cache_v_buf: &Buffer,
+        layer_kv_offset: u64,
+        kv_cache_k_scales_buf: &Buffer,
+        kv_cache_v_scales_buf: &Buffer,
+        layer_kv_scales_offset: u64,
+        entries_buf: &Buffer,
+        params: &ScatterAcceptedKvParams,
+    ) -> Result<(), MetalError> {
+        if params.num_accepted == 0 || params.num_kv_heads == 0 {
+            return Ok(());
+        }
+        let kernel = if kv_quant_int8 {
+            "scatter_accepted_kv_int8"
+        } else {
+            "scatter_accepted_kv_bf16"
+        };
+        let pso = pipeline_cache.get_or_compile(kernel)?;
+        enc.set_compute_pipeline_state(&pso);
+        enc.set_buffer(0, Some(tree_k_buf), tree_k_byte_offset);
+        enc.set_buffer(1, Some(tree_v_buf), tree_v_byte_offset);
+        enc.set_buffer(2, Some(kv_cache_k_buf), layer_kv_offset);
+        enc.set_buffer(3, Some(kv_cache_v_buf), layer_kv_offset);
+        if kv_quant_int8 {
+            enc.set_buffer(4, Some(kv_cache_k_scales_buf), layer_kv_scales_offset);
+            enc.set_buffer(5, Some(kv_cache_v_scales_buf), layer_kv_scales_offset);
+            enc.set_buffer(6, Some(entries_buf), 0);
+            enc.set_bytes(
+                7,
+                std::mem::size_of::<ScatterAcceptedKvParams>() as u64,
+                params as *const _ as *const _,
+            );
+        } else {
+            enc.set_buffer(4, Some(entries_buf), 0);
+            enc.set_bytes(
+                5,
+                std::mem::size_of::<ScatterAcceptedKvParams>() as u64,
+                params as *const _ as *const _,
+            );
+        }
+        enc.dispatch_thread_groups(
+            MTLSize::new(params.num_kv_heads as u64, params.num_accepted as u64, 1),
+            MTLSize::new(32, 1, 1),
+        );
+        Ok(())
+    }
+
+    /// Blocker 2 Fix: Dispatches `bsr_paged_gqa_verify_small_m` on the GPU to evaluate all
     /// `tree_tokens` (e.g., 11-node EAGLE draft tree) in a single GPU pass using `tree_mask`.
     pub async fn verify_eagle_draft_tree_gpu(
         &mut self,
@@ -3901,12 +4578,24 @@ impl MetalExecutor {
         tree_mask: &[bool],
     ) -> Result<Vec<u32>, MetalError> {
         let num_tree_nodes = tree_tokens.len().max(1) as u32;
+        let prefix_total_tokens =
+            Self::compute_prefix_total_tokens(schedule_plan, self.block_size_tokens);
+        let tree_abs_positions = Self::compute_tree_abs_positions(
+            tree_mask,
+            num_tree_nodes as usize,
+            prefix_total_tokens,
+        );
         let mask_u8: Vec<u8> = tree_mask.iter().map(|&b| u8::from(b)).collect();
         unsafe {
             std::ptr::copy_nonoverlapping(
                 mask_u8.as_ptr(),
                 self.tree_mask_buf.contents() as *mut u8,
                 mask_u8.len(),
+            );
+            std::ptr::copy_nonoverlapping(
+                tree_abs_positions.as_ptr(),
+                self.seq_positions_buf.contents() as *mut u32,
+                tree_abs_positions.len(),
             );
             if !schedule_plan.bsr_layout.page_indices.is_empty() {
                 std::ptr::copy_nonoverlapping(
@@ -3927,13 +4616,17 @@ impl MetalExecutor {
                 num_q_heads,
                 num_kv_heads,
                 head_dim,
+                mask_variant,
+                attn_logit_softcap,
                 ..
             } = layer.seq_mixer
             {
                 let layer_kv_offset = self.layer_kv_byte_offset(l_idx);
-                let pso = self
-                    .pipeline_cache
-                    .get_or_compile("bsr_paged_gqa_tree_verify")?;
+                let layer_kv_scales_offset = self.layer_kv_scales_byte_offset(l_idx);
+                let sliding_window = match mask_variant {
+                    AttentionMaskVariant::SlidingWindowCausal { window_size } => window_size,
+                    AttentionMaskVariant::Causal => 0,
+                };
                 let params = TreeVerifyGqaParams {
                     num_tree_nodes,
                     num_q_heads,
@@ -3948,27 +4641,32 @@ impl MetalExecutor {
                         .copied()
                         .unwrap_or(1) as u32,
                     sm_scale: 1.0 / (head_dim as f32).sqrt(),
+                    logit_softcap: attn_logit_softcap.unwrap_or(0.0),
+                    sliding_window,
+                    prefix_total_tokens,
+                    num_splits: 0,
                 };
-
-                enc.set_compute_pipeline_state(&pso);
-                enc.set_buffer(0, Some(&self.q_buf), 0);
-                enc.set_buffer(1, Some(&self.k_buf), 0);
-                enc.set_buffer(2, Some(&self.v_buf), 0);
-                enc.set_buffer(3, Some(&self.kv_cache_k_buf), layer_kv_offset);
-                enc.set_buffer(4, Some(&self.kv_cache_v_buf), layer_kv_offset);
-                enc.set_buffer(5, Some(&self.indices_buf), 0);
-                enc.set_buffer(6, Some(&self.tree_mask_buf), 0);
-                enc.set_buffer(7, Some(&self.attn_out_buf), 0);
-                enc.set_bytes(
-                    8,
-                    std::mem::size_of::<TreeVerifyGqaParams>() as u64,
-                    &params as *const _ as *const _,
-                );
-                let gqa_ratio = (num_q_heads / num_kv_heads).max(1) as u64;
-                enc.dispatch_thread_groups(
-                    MTLSize::new(num_tree_nodes as u64, num_kv_heads as u64, 1),
-                    MTLSize::new(32 * gqa_ratio, 1, 1),
-                );
+                Self::encode_verify_small_m_attention(
+                    &mut self.pipeline_cache,
+                    enc,
+                    self.kv_quant_int8,
+                    &self.q_buf,
+                    &self.k_buf,
+                    &self.v_buf,
+                    &self.kv_cache_k_buf,
+                    &self.kv_cache_v_buf,
+                    layer_kv_offset,
+                    &self.kv_cache_k_scales_buf,
+                    &self.kv_cache_v_scales_buf,
+                    layer_kv_scales_offset,
+                    &self.indices_buf,
+                    &self.tree_mask_buf,
+                    &self.seq_positions_buf,
+                    &self.attn_out_buf,
+                    &self.partial_attn_out_buf,
+                    &self.partial_attn_lse_buf,
+                    &params,
+                )?;
             }
 
             layers_in_chunk += 1;
@@ -4035,26 +4733,49 @@ impl MetalExecutor {
         Ok(dequantized)
     }
 
-    /// Runs the full transformer stack for all EAGLE draft tree nodes in a single
-    /// GPU pass using tree-attention verification. Returns per-node logits AND
-    /// per-node hidden states (after final RMSNorm, before LM Head).
-    ///
-    /// Unlike `forward_and_sample`, this does NOT write to the KV cache — tree
-    /// nodes are speculative candidates that may be rejected. They attend to the
-    /// historical paged KV prefix and to ancestor tree nodes via `tree_mask`.
-    pub async fn forward_tree_logits(
+    #[inline]
+    fn max_kv_dim_for_descriptor(descriptor: &ModelArchDescriptor, fallback_h: usize) -> usize {
+        descriptor
+            .layers
+            .iter()
+            .map(|l| match l.seq_mixer {
+                SequenceMixerDescriptor::GroupedQueryAttention {
+                    num_kv_heads,
+                    head_dim,
+                    ..
+                } => (num_kv_heads as usize) * (head_dim as usize),
+                SequenceMixerDescriptor::GatedDeltaNetRecurrence {
+                    num_heads,
+                    head_key_dim,
+                    head_val_dim,
+                    ..
+                } => (num_heads as usize) * ((head_key_dim as usize) * 2 + (head_val_dim as usize)),
+            })
+            .max()
+            .unwrap_or(fallback_h)
+    }
+
+    fn encode_tree_transformer_pass(
         &mut self,
+        enc: &ComputeCommandEncoderRef,
         descriptor: &ModelArchDescriptor,
         schedule_plan: &FlashInferSchedulePlan,
         tree_tokens: &[u32],
         tree_mask: &[bool],
-    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), MetalError> {
+        tree_positions: &[u32],
+    ) -> Result<(usize, usize, usize), MetalError> {
         if tree_tokens.is_empty() {
             return Err(MetalError::InvalidExecutionInput(
                 "tree_tokens must not be empty".into(),
             ));
         }
         let num_tree_nodes = tree_tokens.len();
+        if tree_positions.len() != num_tree_nodes {
+            return Err(MetalError::InvalidExecutionInput(format!(
+                "tree_positions has {} entries; expected {num_tree_nodes}",
+                tree_positions.len()
+            )));
+        }
         let expected_mask_len = num_tree_nodes.checked_mul(num_tree_nodes).ok_or_else(|| {
             MetalError::InvalidExecutionInput("tree mask dimensions overflow usize".into())
         })?;
@@ -4073,12 +4794,17 @@ impl MetalExecutor {
                 Ok(())
             }
         };
-        // Tree K/V scratch space is deliberately bounded to the supported EAGLE tree.
+        // Tree K/V scratch space is deliberately bounded to max 16 tree nodes.
         check_capacity("tree_tokens", num_tree_nodes, 16)?;
         check_capacity(
             "tree_tokens",
             num_tree_nodes,
             self.input_tokens_buf.length() as usize / std::mem::size_of::<u32>(),
+        )?;
+        check_capacity(
+            "tree_positions",
+            tree_positions.len(),
+            self.seq_positions_buf.length() as usize / std::mem::size_of::<u32>(),
         )?;
         check_capacity(
             "tree_mask",
@@ -4103,18 +4829,21 @@ impl MetalExecutor {
         let h = descriptor.hidden_size as usize;
         let vocab_capped = descriptor.vocab_size as usize;
         let num_k_blocks = h.div_ceil(64);
-        let _logits_bytes = num_tree_nodes * vocab_capped * 2;
+        let max_kv_dim = Self::max_kv_dim_for_descriptor(descriptor, h);
+        let prefix_total_tokens =
+            Self::compute_prefix_total_tokens(schedule_plan, self.block_size_tokens);
 
-        // Use pre-allocated tree logits buffer (avoids per-call allocation on hot path).
-        // Sized for max 16 tree nodes; validated by check_capacity above.
-        let logits_tmp = self.tree_logits_buf.clone();
-
-        // Copy tree tokens, mask, and BSR layout to GPU buffers
+        // Copy tree tokens, mask, positions, and BSR layout to GPU buffers
         unsafe {
             std::ptr::copy_nonoverlapping(
                 tree_tokens.as_ptr(),
                 self.input_tokens_buf.contents() as *mut u32,
                 tree_tokens.len(),
+            );
+            std::ptr::copy_nonoverlapping(
+                tree_positions.as_ptr(),
+                self.seq_positions_buf.contents() as *mut u32,
+                tree_positions.len(),
             );
             let mask_u8: Vec<u8> = tree_mask.iter().map(|&b| u8::from(b)).collect();
             std::ptr::copy_nonoverlapping(
@@ -4145,9 +4874,6 @@ impl MetalExecutor {
             }
         }
 
-        let cmd_buf = self.command_queue.new_command_buffer();
-        let enc = cmd_buf.new_compute_command_encoder();
-
         // 1. Token Embedding Lookup for all tree nodes
         Self::encode_embedding_lookup(
             &mut self.pipeline_cache,
@@ -4160,11 +4886,12 @@ impl MetalExecutor {
             num_k_blocks as u32,
         )?;
 
-        // 2. Execute all Transformer layers (tree mode — no KV cache writes)
+        // 2. Execute all Transformer layers (tree mode — K/V captured to tree buffers, not paged KV)
         for (l_idx, layer) in descriptor.layers.iter().enumerate() {
             let lw = self.weights.layer(l_idx);
             let layer_kv_offset = self.layer_kv_byte_offset(l_idx);
             let eps = Self::norm_eps(&layer.attn_norm);
+
             // 2a. Pre-Attention RMSNorm
             Self::encode_rmsnorm(
                 &mut self.pipeline_cache,
@@ -4185,11 +4912,18 @@ impl MetalExecutor {
                     num_kv_heads,
                     head_dim,
                     pos_encoding,
+                    mask_variant,
                     qk_norm,
+                    qkv_bias,
+                    attn_logit_softcap,
                     ..
                 } => {
                     let q_dim = num_q_heads * head_dim;
                     let kv_dim = num_kv_heads * head_dim;
+                    let sliding_window = match mask_variant {
+                        AttentionMaskVariant::SlidingWindowCausal { window_size } => window_size,
+                        AttentionMaskVariant::Causal => 0,
+                    };
 
                     // Consolidated Q/K/V projections
                     Self::encode_consolidated_qkv(
@@ -4204,7 +4938,7 @@ impl MetalExecutor {
                         &self.k_buf,
                         &self.v_buf,
                         &lw.qkv_bias,
-                        false,
+                        qkv_bias,
                         num_tree_nodes as u32,
                         h as u32,
                         q_dim,
@@ -4246,15 +4980,6 @@ impl MetalExecutor {
                         _pad0: 0,
                         _pad1: 0,
                     };
-                    // Tree positions are all 0 (relative positions within the draft tree)
-                    let zero_positions: Vec<u32> = vec![0; num_tree_nodes];
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            zero_positions.as_ptr(),
-                            self.seq_positions_buf.contents() as *mut u32,
-                            zero_positions.len(),
-                        );
-                    }
                     enc.set_compute_pipeline_state(&rope_pso);
                     enc.set_buffer(0, Some(&self.q_buf), 0);
                     enc.set_buffer(1, Some(&self.k_buf), 0);
@@ -4268,16 +4993,34 @@ impl MetalExecutor {
                         &rope_params as *const _ as *const _,
                     );
                     enc.set_buffer(12, Some(rope_table), 0);
-                    let grid_size = (num_q_heads.max(num_kv_heads) * num_tree_nodes as u32).max(1);
                     enc.dispatch_thread_groups(
-                        MTLSize::new(grid_size as u64, 1, 1),
+                        MTLSize::new(
+                            (num_q_heads + num_kv_heads) as u64,
+                            num_tree_nodes as u64,
+                            1,
+                        ),
                         MTLSize::new(32, 1, 1),
                     );
 
-                    // Tree-attention verification (single pass over all tree nodes)
-                    let tree_verify_pso = self
-                        .pipeline_cache
-                        .get_or_compile("bsr_paged_gqa_tree_verify")?;
+                    // Capture post-RoPE K and V vectors into per-layer tree buffers ON GPU
+                    // for later zero-recompute speculative KV commit.
+                    let layer_tree_offset = (l_idx * 16 * max_kv_dim * 2) as u64;
+                    Self::encode_copy_tree_kv_layer(
+                        &mut self.pipeline_cache,
+                        enc,
+                        &self.k_buf,
+                        &self.v_buf,
+                        &self.tree_k_buf,
+                        layer_tree_offset,
+                        &self.tree_v_buf,
+                        layer_tree_offset,
+                        num_tree_nodes as u32,
+                        kv_dim,
+                        max_kv_dim as u32,
+                    )?;
+
+                    // Shared-KV small-M tree/chain verification attention
+                    let layer_kv_scales_offset = self.layer_kv_scales_byte_offset(l_idx);
                     let params = TreeVerifyGqaParams {
                         num_tree_nodes: num_tree_nodes as u32,
                         num_q_heads,
@@ -4292,73 +5035,32 @@ impl MetalExecutor {
                             .copied()
                             .unwrap_or(1) as u32,
                         sm_scale: 1.0 / (head_dim as f32).sqrt(),
+                        logit_softcap: attn_logit_softcap.unwrap_or(0.0),
+                        sliding_window,
+                        prefix_total_tokens,
+                        num_splits: 0,
                     };
-                    enc.set_compute_pipeline_state(&tree_verify_pso);
-                    enc.set_buffer(0, Some(&self.q_buf), 0); // tree_q
-                    enc.set_buffer(1, Some(&self.k_buf), 0); // tree_k
-                    enc.set_buffer(2, Some(&self.v_buf), 0); // tree_v
-                    enc.set_buffer(3, Some(&self.kv_cache_k_buf), layer_kv_offset);
-                    enc.set_buffer(4, Some(&self.kv_cache_v_buf), layer_kv_offset);
-                    enc.set_buffer(5, Some(&self.indices_buf), 0);
-                    enc.set_buffer(6, Some(&self.tree_mask_buf), 0);
-                    enc.set_buffer(7, Some(&self.attn_out_buf), 0);
-                    enc.set_bytes(
-                        8,
-                        std::mem::size_of::<TreeVerifyGqaParams>() as u64,
-                        &params as *const _ as *const _,
-                    );
-                    let gqa_ratio = (num_q_heads / num_kv_heads).max(1) as u64;
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(num_tree_nodes as u64, num_kv_heads as u64, 1),
-                        MTLSize::new(32 * gqa_ratio, 1, 1),
-                    );
-
-                    // Write K/V for each tree node to commit buffers (for speculative KV commit)
-                    // Tree node n is at position base_pos + n in the accepted path.
-                    // Buffer layout: [num_layers, 16, max_q_dim] BF16
-                    let kv_dim = num_kv_heads * head_dim;
-                    let max_kv_dim = descriptor
-                        .layers
-                        .iter()
-                        .map(|l| match l.seq_mixer {
-                            SequenceMixerDescriptor::GroupedQueryAttention {
-                                num_kv_heads,
-                                head_dim,
-                                ..
-                            } => (num_kv_heads as usize) * (head_dim as usize),
-                            SequenceMixerDescriptor::GatedDeltaNetRecurrence {
-                                num_heads,
-                                head_key_dim,
-                                head_val_dim,
-                                ..
-                            } => {
-                                (num_heads as usize)
-                                    * ((head_key_dim as usize) * 2 + (head_val_dim as usize))
-                            }
-                        })
-                        .max()
-                        .unwrap_or(h);
-                    let layer_tree_offset = l_idx * 16 * max_kv_dim * 2;
-                    let node_stride = max_kv_dim * 2;
-                    for n in 0..num_tree_nodes {
-                        let src_k = self.k_buf.contents() as *const u8;
-                        let src_v = self.v_buf.contents() as *const u8;
-                        let dst_k = self.tree_k_buf.contents() as *mut u8;
-                        let dst_v = self.tree_v_buf.contents() as *mut u8;
-                        let node_bytes = (kv_dim as usize) * 2;
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                src_k.add(n * node_bytes),
-                                dst_k.add(layer_tree_offset + n * node_stride),
-                                node_bytes,
-                            );
-                            std::ptr::copy_nonoverlapping(
-                                src_v.add(n * node_bytes),
-                                dst_v.add(layer_tree_offset + n * node_stride),
-                                node_bytes,
-                            );
-                        }
-                    }
+                    Self::encode_verify_small_m_attention(
+                        &mut self.pipeline_cache,
+                        enc,
+                        self.kv_quant_int8,
+                        &self.q_buf,
+                        &self.k_buf,
+                        &self.v_buf,
+                        &self.kv_cache_k_buf,
+                        &self.kv_cache_v_buf,
+                        layer_kv_offset,
+                        &self.kv_cache_k_scales_buf,
+                        &self.kv_cache_v_scales_buf,
+                        layer_kv_scales_offset,
+                        &self.indices_buf,
+                        &self.tree_mask_buf,
+                        &self.seq_positions_buf,
+                        &self.attn_out_buf,
+                        &self.partial_attn_out_buf,
+                        &self.partial_attn_lse_buf,
+                        &params,
+                    )?;
 
                     if let (Some(gate_mode), Some(g_proj)) =
                         (descriptor.attn_output_gate, lw.g_proj.as_ref())
@@ -4395,16 +5097,9 @@ impl MetalExecutor {
                     )?;
                 }
                 SequenceMixerDescriptor::GatedDeltaNetRecurrence { .. } => {
-                    // For tree verification, pass through identity (DeltaNet not used
-                    // in speculative path for now)
-                    let total_elems = num_tree_nodes * h;
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            self.norm_out_buf.contents() as *const u8,
-                            self.proj_out_buf.contents() as *mut u8,
-                            total_elems * 2,
-                        );
-                    }
+                    return Err(MetalError::InvalidExecutionInput(
+                        "GatedDeltaNet is not supported in speculative tree verification".into(),
+                    ));
                 }
             }
 
@@ -4478,7 +5173,9 @@ impl MetalExecutor {
                     )?;
                 }
                 ChannelMixerDescriptor::SparseMoE { .. } => {
-                    // MoE tree verification not yet implemented — identity pass-through
+                    return Err(MetalError::InvalidExecutionInput(
+                        "SparseMoE is not supported in speculative tree verification".into(),
+                    ));
                 }
             }
 
@@ -4503,7 +5200,7 @@ impl MetalExecutor {
                     num_tree_nodes as u32,
                     h as u32,
                 )?;
-            } else {
+            } else if num_tree_nodes > 1 {
                 Self::encode_residual_add(
                     &mut self.pipeline_cache,
                     enc,
@@ -4513,6 +5210,18 @@ impl MetalExecutor {
                     h as u32,
                 )?;
             }
+
+            Self::encode_capture_target_layer_if_active(
+                &mut self.pipeline_cache,
+                enc,
+                &self.capture_target_layers,
+                self.captured_hidden_buf.as_ref(),
+                &self.residual_buf,
+                l_idx,
+                num_tree_nodes as u32,
+                0,
+                h as u32,
+            )?;
         }
 
         // 3. Final RMSNorm (per tree node) — output in norm_out_buf.
@@ -4528,7 +5237,7 @@ impl MetalExecutor {
             &descriptor.final_norm,
         )?;
 
-        // 4. LM Head Projection -> logits per tree node (writes to temp buffer)
+        // 4. LM Head Projection -> logits per tree node (writes to pre-allocated tree_logits_buf)
         let (lm_w, lm_s) = if let (Some(a), Some(s)) = (
             self.weights.lm_head_aligned.as_ref(),
             self.weights.lm_head_scales.as_ref(),
@@ -4545,118 +5254,291 @@ impl MetalExecutor {
             self.weights.lm_head_format,
             &self.norm_out_buf,
             0,
-            &logits_tmp,
+            &self.tree_logits_buf,
             num_tree_nodes as u32,
             vocab_capped as u32,
             h as u32,
         )?;
 
+        Ok((num_tree_nodes, h, vocab_capped))
+    }
+
+    /// Evaluates a tree or chain of `tree_tokens` in ONE parallel GPU forward pass at explicit
+    /// sequence positions `tree_positions`, returning full logits and hidden features per node.
+    ///
+    /// Unlike `forward_and_sample`, this does NOT write directly to the paged KV cache — tree
+    /// K/V vectors are captured GPU-side into `tree_k_buf` / `tree_v_buf` so accepted paths
+    /// can be scattered via `commit_speculative_kv`.
+    pub async fn forward_tree_logits(
+        &mut self,
+        descriptor: &ModelArchDescriptor,
+        schedule_plan: &FlashInferSchedulePlan,
+        tree_tokens: &[u32],
+        tree_mask: &[bool],
+        tree_positions: &[u32],
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), MetalError> {
+        let cmd_queue = self.command_queue.clone();
+        let cmd_buf = cmd_queue.new_command_buffer();
+        let enc = cmd_buf.new_compute_command_encoder();
+        let (num_tree_nodes, h, vocab_capped) = match self.encode_tree_transformer_pass(
+            enc,
+            descriptor,
+            schedule_plan,
+            tree_tokens,
+            tree_mask,
+            tree_positions,
+        ) {
+            Ok(dims) => dims,
+            Err(err) => {
+                enc.end_encoding();
+                return Err(err);
+            }
+        };
         enc.end_encoding();
         let gpu_wait = Self::commit_and_prepare_wait(cmd_buf);
         Self::wait_for_committed_gpu(cmd_buf, gpu_wait).await?;
 
         // Read back hidden states per tree node (BF16 -> F32) after GPU execution.
-        // These are the ACTUAL target model hidden states — needed for correct EAGLE acceptance.
         let hidden_data =
             self.read_u16_slice_as_f32_from_buffer(&self.norm_out_buf, 0, num_tree_nodes * h);
-        let mut target_features = Vec::with_capacity(num_tree_nodes);
-        for node in 0..num_tree_nodes {
-            let start = node * h;
-            let end = start + h;
-            let node_feat: Vec<f32> = hidden_data[start..end].to_vec();
-            target_features.push(node_feat);
-        }
+        let target_features: Vec<Vec<f32>> =
+            hidden_data.chunks_exact(h).map(|c| c.to_vec()).collect();
 
         // Read back logits for all tree nodes (BF16 -> F32)
-        let logits_data =
-            self.read_u16_slice_as_f32_from_buffer(&logits_tmp, 0, num_tree_nodes * vocab_capped);
-        let mut all_logits = Vec::with_capacity(num_tree_nodes);
-        for node in 0..num_tree_nodes {
-            let start = node * vocab_capped;
-            let end = start + vocab_capped;
-            all_logits.push(logits_data[start..end].to_vec());
-        }
+        let logits_data = self.read_u16_slice_as_f32_from_buffer(
+            &self.tree_logits_buf,
+            0,
+            num_tree_nodes * vocab_capped,
+        );
+        let all_logits: Vec<Vec<f32>> = logits_data
+            .chunks_exact(vocab_capped)
+            .map(|c| c.to_vec())
+            .collect();
 
         Ok((all_logits, target_features))
     }
 
-    /// Commits accepted speculative tokens' K/V to the KV cache without re-running
-    /// the full forward pass. K/V for each tree node was already computed during
-    /// `forward_tree_logits` and stored in `tree_k_buf` / `tree_v_buf`.
+    /// Thin wrapper over [`Self::forward_tree_logits`] that derives absolute positions from
+    /// `tree_mask` ancestry depth + `prefix_total_tokens`.
+    pub async fn forward_tree_logits_auto_positions(
+        &mut self,
+        descriptor: &ModelArchDescriptor,
+        schedule_plan: &FlashInferSchedulePlan,
+        tree_tokens: &[u32],
+        tree_mask: &[bool],
+    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<f32>>), MetalError> {
+        let prefix_total_tokens =
+            Self::compute_prefix_total_tokens(schedule_plan, self.block_size_tokens);
+        let tree_abs_positions =
+            Self::compute_tree_abs_positions(tree_mask, tree_tokens.len(), prefix_total_tokens);
+        self.forward_tree_logits(
+            descriptor,
+            schedule_plan,
+            tree_tokens,
+            tree_mask,
+            &tree_abs_positions,
+        )
+        .await
+    }
+
+    /// Fast GPU-argmax tree/chain verification for greedy decoding (`temp <= 1e-5`,
+    /// `repetition_penalty == 1.0`): executes the exact tree forward pass plus per-node
+    /// `gpu_token_sampler_stage1` + `gpu_token_sampler_stage2` in the same command buffer,
+    /// reading back only `M <= 16` `u32` token IDs (`<= 64` bytes).
+    pub async fn forward_tree_verify_greedy(
+        &mut self,
+        descriptor: &ModelArchDescriptor,
+        schedule_plan: &FlashInferSchedulePlan,
+        tree_tokens: &[u32],
+        tree_mask: &[bool],
+        tree_positions: &[u32],
+    ) -> Result<Vec<u32>, MetalError> {
+        let cmd_queue = self.command_queue.clone();
+        let cmd_buf = cmd_queue.new_command_buffer();
+        let enc = cmd_buf.new_compute_command_encoder();
+        let (num_tree_nodes, _h, vocab_capped) = match self.encode_tree_transformer_pass(
+            enc,
+            descriptor,
+            schedule_plan,
+            tree_tokens,
+            tree_mask,
+            tree_positions,
+        ) {
+            Ok(dims) => dims,
+            Err(err) => {
+                enc.end_encoding();
+                return Err(err);
+            }
+        };
+
+        let pso1 = match self
+            .pipeline_cache
+            .get_or_compile("gpu_token_sampler_stage1")
+        {
+            Ok(pso) => pso,
+            Err(err) => {
+                enc.end_encoding();
+                return Err(err);
+            }
+        };
+        let pso2 = match self
+            .pipeline_cache
+            .get_or_compile("gpu_token_sampler_stage2")
+        {
+            Ok(pso) => pso,
+            Err(err) => {
+                enc.end_encoding();
+                return Err(err);
+            }
+        };
+
+        let samp = SamplingConfig {
+            vocab_size: vocab_capped as u32,
+            greedy: 1,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            rng_seed: 0,
+        };
+        let num_chunks = 64u32;
+
+        for node in 0..num_tree_nodes {
+            let logits_offset = (node * vocab_capped * std::mem::size_of::<u16>()) as u64;
+            let sample_offset = (node * std::mem::size_of::<u32>()) as u64;
+
+            enc.set_compute_pipeline_state(&pso1);
+            enc.set_buffer(0, Some(&self.tree_logits_buf), logits_offset);
+            enc.set_buffer(1, Some(&self.sampler_partial_vals_buf), 0);
+            enc.set_buffer(2, Some(&self.sampler_partial_idxs_buf), 0);
+            enc.set_bytes(
+                3,
+                std::mem::size_of::<SamplingConfig>() as u64,
+                &samp as *const _ as *const _,
+            );
+            enc.dispatch_thread_groups(
+                MTLSize::new(num_chunks as u64, 1, 1),
+                MTLSize::new(256, 1, 1),
+            );
+
+            enc.set_compute_pipeline_state(&pso2);
+            enc.set_buffer(0, Some(&self.sampler_partial_vals_buf), 0);
+            enc.set_buffer(1, Some(&self.sampler_partial_idxs_buf), 0);
+            enc.set_buffer(2, Some(&self.sampled_token_buf), sample_offset);
+            enc.set_bytes(3, 4, &num_chunks as *const u32 as *const _);
+            enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(64, 1, 1));
+        }
+
+        enc.end_encoding();
+        let gpu_wait = Self::commit_and_prepare_wait(cmd_buf);
+        Self::wait_for_committed_gpu(cmd_buf, gpu_wait).await?;
+
+        let mut preds = Vec::with_capacity(num_tree_nodes);
+        for node in 0..num_tree_nodes {
+            preds.push(self.read_u32_from_buffer(&self.sampled_token_buf, node * 4));
+        }
+        Ok(preds)
+    }
+
+    /// Commits accepted speculative tokens' K/V to the paged KV cache on the GPU
+    /// (supports both BF16 KV and INT8 KV with per-head scale calculation) without
+    /// re-running the forward pass. K/V for each tree node was captured into
+    /// `tree_k_buf` / `tree_v_buf` during `forward_tree_logits` / `forward_tree_verify_greedy`.
     ///
-    /// `accepted_nodes` is a list of (tree_node_idx, phys_blk_id, slot_in_blk) tuples
-    /// for each accepted bonus token, computed by the server via
-    /// `PagedKvCacheManager::append_token_slot` and `block_for_position`.
+    /// Waits for GPU command buffer completion before returning so `scatter_entries_buf`
+    /// and the updated KV cache are immediately safe to consume.
     pub fn commit_speculative_kv(
         &mut self,
         descriptor: &ModelArchDescriptor,
         accepted_nodes: &[(u32, u32, u32)], // (tree_node_idx, phys_blk_id, slot_in_blk)
     ) -> Result<(), MetalError> {
-        let num_layers = descriptor.layers.len();
-        let h = descriptor.hidden_size as usize;
-        let max_kv_dim = descriptor
-            .layers
-            .iter()
-            .map(|l| match l.seq_mixer {
-                SequenceMixerDescriptor::GroupedQueryAttention {
-                    num_kv_heads,
-                    head_dim,
-                    ..
-                } => (num_kv_heads as usize) * (head_dim as usize),
-                SequenceMixerDescriptor::GatedDeltaNetRecurrence {
-                    num_heads,
-                    head_key_dim,
-                    head_val_dim,
-                    ..
-                } => (num_heads as usize) * ((head_key_dim as usize) * 2 + (head_val_dim as usize)),
-            })
-            .max()
-            .unwrap_or(h);
+        if accepted_nodes.is_empty() {
+            return Ok(());
+        }
+        if accepted_nodes.len() > 16 {
+            return Err(MetalError::InvalidExecutionInput(format!(
+                "commit_speculative_kv accepts at most 16 nodes, got {}",
+                accepted_nodes.len()
+            )));
+        }
 
-        for &(node_idx, phys_blk_id, slot_in_blk) in accepted_nodes {
-            for (l_idx, layer) in descriptor.layers.iter().enumerate().take(num_layers) {
-                let (num_kv_heads, head_dim) = match layer.seq_mixer {
-                    SequenceMixerDescriptor::GroupedQueryAttention {
-                        num_kv_heads,
-                        head_dim,
-                        ..
-                    } => (num_kv_heads as usize, head_dim as usize),
-                    SequenceMixerDescriptor::GatedDeltaNetRecurrence {
-                        num_heads,
-                        head_key_dim,
-                        ..
-                    } => (num_heads as usize, head_key_dim as usize),
-                };
-                let kv_dim = num_kv_heads * head_dim;
-                let layer_kv_offset = self.layer_kv_byte_offset(l_idx);
-
-                // Offset into KV cache for this (block, slot)
-                let kv_offset = ((phys_blk_id as usize * self.block_size_tokens as usize
-                    + slot_in_blk as usize)
-                    * kv_dim)
-                    * 2;
-
-                // Offset into tree buffer for this (layer, node)
-                let tree_offset = (l_idx * 16 + node_idx as usize) * max_kv_dim * 2;
-                let node_bytes = kv_dim * 2;
-
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        self.tree_k_buf.contents().add(tree_offset),
-                        self.kv_cache_k_buf
-                            .contents()
-                            .add(layer_kv_offset as usize + kv_offset),
-                        node_bytes,
-                    );
-                    std::ptr::copy_nonoverlapping(
-                        self.tree_v_buf.contents().add(tree_offset),
-                        self.kv_cache_v_buf
-                            .contents()
-                            .add(layer_kv_offset as usize + kv_offset),
-                        node_bytes,
-                    );
-                }
+        let mut entries = [ScatterAcceptedKvEntry::zeroed(); 16];
+        for (idx, &(tree_node_idx, phys_blk_id, slot_in_blk)) in accepted_nodes.iter().enumerate() {
+            if tree_node_idx >= 16 {
+                return Err(MetalError::InvalidExecutionInput(format!(
+                    "tree_node_idx {tree_node_idx} exceeds 16-node tree capacity"
+                )));
             }
+            entries[idx] = ScatterAcceptedKvEntry {
+                tree_node_idx,
+                phys_blk_id,
+                slot_in_blk,
+                _pad: 0,
+            };
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                entries.as_ptr(),
+                self.scatter_entries_buf.contents() as *mut ScatterAcceptedKvEntry,
+                accepted_nodes.len(),
+            );
+        }
+
+        let max_kv_dim = Self::max_kv_dim_for_descriptor(descriptor, self.hidden_size);
+        let cmd_queue = self.command_queue.clone();
+        let cmd_buf = cmd_queue.new_command_buffer();
+        let enc = cmd_buf.new_compute_command_encoder();
+
+        for (l_idx, layer) in descriptor.layers.iter().enumerate() {
+            let SequenceMixerDescriptor::GroupedQueryAttention {
+                num_kv_heads,
+                head_dim,
+                ..
+            } = layer.seq_mixer
+            else {
+                continue;
+            };
+            let layer_tree_offset = (l_idx * 16 * max_kv_dim * 2) as u64;
+            let layer_kv_offset = self.layer_kv_byte_offset(l_idx);
+            let layer_kv_scales_offset = self.layer_kv_scales_byte_offset(l_idx);
+            let params = ScatterAcceptedKvParams {
+                num_accepted: accepted_nodes.len() as u32,
+                num_kv_heads,
+                head_dim,
+                block_size_tokens: self.block_size_tokens,
+                src_node_stride: max_kv_dim as u32,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            if let Err(err) = Self::encode_scatter_accepted_kv(
+                &mut self.pipeline_cache,
+                enc,
+                self.kv_quant_int8,
+                &self.tree_k_buf,
+                layer_tree_offset,
+                &self.tree_v_buf,
+                layer_tree_offset,
+                &self.kv_cache_k_buf,
+                &self.kv_cache_v_buf,
+                layer_kv_offset,
+                &self.kv_cache_k_scales_buf,
+                &self.kv_cache_v_scales_buf,
+                layer_kv_scales_offset,
+                &self.scatter_entries_buf,
+                &params,
+            ) {
+                enc.end_encoding();
+                return Err(err);
+            }
+        }
+
+        enc.end_encoding();
+        cmd_buf.commit();
+        cmd_buf.wait_until_completed();
+        if cmd_buf.status() == MTLCommandBufferStatus::Error {
+            return Err(MetalError::ExecutionError(
+                "Metal command buffer failed during speculative KV scatter".into(),
+            ));
         }
 
         Ok(())
@@ -4749,7 +5631,8 @@ impl MetalExecutor {
             *(self.input_tokens_buf.contents() as *mut u32) = token_id;
         }
 
-        let cmd_buf = self.command_queue.new_command_buffer();
+        let cmd_queue = self.command_queue.clone();
+        let cmd_buf = cmd_queue.new_command_buffer();
         let enc = cmd_buf.new_compute_command_encoder();
 
         // 2. Embedding lookup for advanced token
@@ -5033,7 +5916,7 @@ impl MetalExecutor {
 
         // Verify the tree against the target model (single GPU pass)
         let (target_logits, target_features) = self
-            .forward_tree_logits(descriptor, schedule_plan, &tree_tokens, &tree_mask)
+            .forward_tree_logits_auto_positions(descriptor, schedule_plan, &tree_tokens, &tree_mask)
             .await?;
 
         // Compute target probabilities for each node
@@ -5750,6 +6633,18 @@ impl MetalExecutor {
                 )?;
             }
 
+            Self::encode_capture_target_layer_if_active(
+                &mut self.pipeline_cache,
+                enc,
+                &self.capture_target_layers,
+                self.captured_hidden_buf.as_ref(),
+                &self.residual_buf,
+                l_idx,
+                1,
+                num_tokens - 1,
+                h,
+            )?;
+
             layers_in_chunk += 1;
             let is_last_layer = l_idx + 1 == num_layers;
             let max_chunk = if self.weights.is_streaming() {
@@ -5963,13 +6858,15 @@ impl MetalExecutor {
         Ok(tokens)
     }
 
-    fn sample_logits_host(
-        raw_bf16: &[u16],
+    /// Builds the normalized candidate `(token_id, probability)` distribution after
+    /// applying repetition penalty, temperature, top-k, and nucleus top-p filtering.
+    pub fn build_filtered_token_probs(
+        raw_f32: &[f32],
         cfg: &SamplingConfig,
         repetition_penalty: f32,
         history: &[u32],
-    ) -> u32 {
-        let mut logits: Vec<f32> = raw_bf16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+    ) -> Vec<(u32, f32)> {
+        let mut logits = raw_f32.to_vec();
         if (repetition_penalty - 1.0).abs() > 1e-4 && !history.is_empty() {
             let mut seen = history.to_vec();
             seen.sort_unstable();
@@ -5986,12 +6883,13 @@ impl MetalExecutor {
         }
 
         if cfg.greedy != 0 || cfg.temperature <= 1e-5 {
-            return logits
+            let best = logits
                 .iter()
                 .enumerate()
                 .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
                 .map(|(idx, _)| idx as u32)
                 .unwrap_or(0);
+            return vec![(best, 1.0)];
         }
 
         let inv_temp = 1.0 / cfg.temperature.max(1e-5);
@@ -6036,14 +6934,31 @@ impl MetalExecutor {
             }
         }
         probs.truncate(cutoff.max(1));
-
         let norm: f32 = probs.iter().map(|(_, p)| *p).sum::<f32>().max(1e-12);
+        for (_, p) in &mut probs {
+            *p /= norm;
+        }
+        probs
+    }
+
+    fn sample_logits_host(
+        raw_bf16: &[u16],
+        cfg: &SamplingConfig,
+        repetition_penalty: f32,
+        history: &[u32],
+    ) -> u32 {
+        let logits: Vec<f32> = raw_bf16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+        let probs = Self::build_filtered_token_probs(&logits, cfg, repetition_penalty, history);
+        if probs.len() == 1 {
+            return probs[0].0;
+        }
+
         let mut state = (cfg.rng_seed as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
         state = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         state = (state ^ (state >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         let u = ((state ^ (state >> 31)) >> 40) as f32 / (1u64 << 24) as f32;
 
-        let mut target = u * norm;
+        let mut target = u;
         for (tok, p) in &probs {
             target -= *p;
             if target <= 0.0 {
@@ -6183,7 +7098,8 @@ impl MetalExecutor {
             }
         }
 
-        let cmd_buf = self.command_queue.new_command_buffer();
+        let cmd_queue = self.command_queue.clone();
+        let cmd_buf = cmd_queue.new_command_buffer();
         let enc = cmd_buf.new_compute_command_encoder();
 
         // 1. Token Embedding Lookup (Q4_G64 / Q8_G64 -> BF16 residual stream)
@@ -6878,6 +7794,18 @@ impl MetalExecutor {
                     h,
                 )?;
             }
+
+            Self::encode_capture_target_layer_if_active(
+                &mut self.pipeline_cache,
+                enc,
+                &self.capture_target_layers,
+                self.captured_hidden_buf.as_ref(),
+                &self.residual_buf,
+                l_idx,
+                num_tokens.min(16),
+                0,
+                h,
+            )?;
         }
 
         // 3. Final RMSNorm
@@ -6922,37 +7850,24 @@ impl MetalExecutor {
             h,
         )?;
 
-        // 5. GPU-Resident Token Sampler
+        // 5. GPU-Resident Parallel Two-Stage Token Sampler
         {
-            if sample_all && samplings.len() > 1 {
-                let pso = self.pipeline_cache.get_or_compile("gpu_token_sampler")?;
-                for (i, samp_cfg) in samplings.iter().enumerate() {
-                    let mut samp = *samp_cfg;
-                    samp.vocab_size = vocab_capped;
-                    let logit_offset = (i * vocab_capped as usize * 2) as u64;
-                    let sample_offset = (i * 4) as u64;
-                    enc.set_compute_pipeline_state(&pso);
-                    enc.set_buffer(0, Some(&self.logits_buf), logit_offset);
-                    enc.set_buffer(1, Some(&self.sampled_token_buf), sample_offset);
-                    enc.set_bytes(
-                        2,
-                        std::mem::size_of::<SamplingConfig>() as u64,
-                        &samp as *const _ as *const _,
-                    );
-                    enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
-                }
-            } else {
-                let pso1 = self
-                    .pipeline_cache
-                    .get_or_compile("gpu_token_sampler_stage1")?;
-                let pso2 = self
-                    .pipeline_cache
-                    .get_or_compile("gpu_token_sampler_stage2")?;
-                let mut samp = samplings[0];
+            let pso1 = self
+                .pipeline_cache
+                .get_or_compile("gpu_token_sampler_stage1")?;
+            let pso2 = self
+                .pipeline_cache
+                .get_or_compile("gpu_token_sampler_stage2")?;
+            let num_chunks = 64u32;
+            let num_to_sample = if sample_all { samplings.len() } else { 1 };
+            for (i, samp_cfg) in samplings.iter().take(num_to_sample).enumerate() {
+                let mut samp = *samp_cfg;
                 samp.vocab_size = vocab_capped;
-                let num_chunks = 64u32;
+                let logit_offset = (i * vocab_capped as usize * 2) as u64;
+                let sample_offset = (i * 4) as u64;
+
                 enc.set_compute_pipeline_state(&pso1);
-                enc.set_buffer(0, Some(&self.logits_buf), 0);
+                enc.set_buffer(0, Some(&self.logits_buf), logit_offset);
                 enc.set_buffer(1, Some(&self.sampler_partial_vals_buf), 0);
                 enc.set_buffer(2, Some(&self.sampler_partial_idxs_buf), 0);
                 enc.set_bytes(
@@ -6968,7 +7883,7 @@ impl MetalExecutor {
                 enc.set_compute_pipeline_state(&pso2);
                 enc.set_buffer(0, Some(&self.sampler_partial_vals_buf), 0);
                 enc.set_buffer(1, Some(&self.sampler_partial_idxs_buf), 0);
-                enc.set_buffer(2, Some(&self.sampled_token_buf), 0);
+                enc.set_buffer(2, Some(&self.sampled_token_buf), sample_offset);
                 enc.set_bytes(3, 4, &num_chunks as *const u32 as *const _);
                 enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(64, 1, 1));
             }

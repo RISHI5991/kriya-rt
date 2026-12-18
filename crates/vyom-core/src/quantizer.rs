@@ -563,11 +563,14 @@ pub fn write_quantized_safetensors<P: AsRef<Path>>(
 /// Returns true if a tensor is a 1D normalization scale or bias that must stay in unquantized BF16.
 #[inline]
 pub fn should_preserve_in_bf16(tensor_name: &str, shape: &[usize]) -> bool {
-    shape.len() <= 1
+    shape.len() != 2
         || tensor_name.contains("norm")
         || tensor_name.ends_with(".bias")
         || tensor_name.ends_with(".scales")
         || tensor_name.ends_with(".biases")
+        || tensor_name.contains("base_kernel")
+        || tensor_name.contains("kernel_projection")
+        || tensor_name.contains("candidate_selector")
 }
 
 /// Mixed-precision payload for `.safetensors` serialization.
@@ -763,6 +766,10 @@ pub fn auto_convert_hf_dir_to_q4(src_dir: &Path, dst_dir: &Path) -> Result<PathB
         "model.layers.0.self_attn.q_proj.weight",
         "model.layers.0.self_attn.q_k_v_proj.weight",
         "model.layers.0.mlp.gate_proj.weight",
+        "fc.weight",
+        "model.fc.weight",
+        "layers.0.self_attn.q_proj.weight",
+        "layers.0.mlp.gate_proj.weight",
     ];
     let already_q4 = probe_names.iter().any(|name| {
         loader
@@ -797,7 +804,9 @@ pub fn auto_convert_hf_dir_to_q4(src_dir: &Path, dst_dir: &Path) -> Result<PathB
         let Some(mut f32_vals) = decode_raw_floats_to_f32(view.data, view.descriptor.dtype) else {
             continue;
         };
-        if should_preserve_in_bf16(&name, &view.descriptor.shape) {
+        if should_preserve_in_bf16(&name, &view.descriptor.shape)
+            || (view.descriptor.shape.len() == 2 && view.descriptor.shape[1] % 64 != 0)
+        {
             let bf16_vals: Vec<u16> = f32_vals.iter().map(|&v| f32_to_bf16_bits(v)).collect();
             output_tensors.push((
                 name,

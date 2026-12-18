@@ -1,0 +1,237 @@
+{
+  "schema_version": 1,
+  "git_sha": "a5672f2",
+  "measured_at": "2026-12-18T05:15:48.623476+00:00",
+  "hardware": {
+    "chip": "Apple M1",
+    "unified_memory_bytes": 8589934592,
+    "unified_memory_gb": 8.0
+  },
+  "models": [
+    {
+      "label": "Qwen2.5-1.5B-Instruct-4bit",
+      "model_dir": "/Users/rishisharma/.cache/huggingface/hub/models--mlx-community--Qwen2.5-1.5B-Instruct-4bit/snapshots/8b403126fc14f14cfc99bb4cfa72ecbc129ea677",
+      "ctx_size": 4096,
+      "kv_quant": "bf16",
+      "lengths": [
+        {
+          "prompt_tokens": 128.0,
+          "completion_tokens": 64.0,
+          "ttft_ms": 283.7253750039963,
+          "prefill_tok_per_s": 451.14047341799125,
+          "tpot_ms": 19.901250000065563,
+          "decode_tok_per_s": 50.24809999355345,
+          "total_time_ms": 1537.5041250081267,
+          "target_prompt_tokens": 128,
+          "calibrated_prompt_tokens": 128
+        },
+        {
+          "prompt_tokens": 1024.0,
+          "completion_tokens": 53.0,
+          "ttft_ms": 2522.9881669947645,
+          "prefill_tok_per_s": 405.8679360433659,
+          "tpot_ms": 20.202253192390064,
+          "decode_tok_per_s": 49.49942912193019,
+          "total_time_ms": 3573.505332999048,
+          "target_prompt_tokens": 1024,
+          "calibrated_prompt_tokens": 1024
+        },
+        {
+          "prompt_tokens": 2048.0,
+          "completion_tokens": 53.0,
+          "ttft_ms": 5937.559666999732,
+          "prefill_tok_per_s": 344.9228495980506,
+          "tpot_ms": 21.474269230776162,
+          "decode_tok_per_s": 46.567358788947075,
+          "total_time_ms": 7054.221667000093,
+          "target_prompt_tokens": 2048,
+          "calibrated_prompt_tokens": 2048
+        }
+      ],
+      "radix_prefix_replay": {
+        "prefix_tokens": 1024,
+        "turn_append_total_tokens": 1087,
+        "cold_ttft_ms": 2522.3878340038937,
+        "exact_replay_ttft_ms": 2509.1673330025515,
+        "turn_append_64_ttft_ms": 2770.9380419983063
+      },
+      "concurrent_4x": {
+        "concurrency": 4,
+        "total_completion_tokens": 256,
+        "wall_time_s": 4.050592915999005,
+        "decode_window_s": 3.586175500007812,
+        "aggregate_end_to_end_tok_per_s": 63.20062403428716,
+        "aggregate_decode_tok_per_s": 70.26984596806572
+      },
+      "memory": {
+        "max_rss_bytes": 2108456960,
+        "peak_memory_footprint_bytes": 1271187520,
+        "time_l_swaps": 0,
+        "sysctl_swap_delta_bytes": 0
+      }
+    },
+    {
+      "label": "Qwen2.5-3B-Instruct-4bit",
+      "model_dir": "/Users/rishisharma/.cache/huggingface/hub/models--mlx-community--Qwen2.5-3B-Instruct-4bit/snapshots/4f83f8f146fdf28b512a06562b671d7af4fab457",
+      "ctx_size": 4096,
+      "kv_quant": "bf16",
+      "lengths": [
+        {
+          "prompt_tokens": 128.0,
+          "completion_tokens": 64.0,
+          "ttft_ms": 600.6923749955604,
+          "prefill_tok_per_s": 213.08743930859123,
+          "tpot_ms": 36.16702315879853,
+          "decode_tok_per_s": 27.649497046226355,
+          "total_time_ms": 2879.2148339998676,
+          "target_prompt_tokens": 128,
+          "calibrated_prompt_tokens": 128
+        },
+        {
+          "prompt_tokens": 1024.0,
+          "completion_tokens": 64.0,
+          "ttft_ms": 5239.424375002272,
+          "prefill_tok_per_s": 195.44131696710593,
+          "tpot_ms": 36.675083333402796,
+          "decode_tok_per_s": 27.266468378797757,
+          "total_time_ms": 7549.954625006649,
+          "target_prompt_tokens": 1024,
+          "calibrated_prompt_tokens": 1024
+        },
+        {
+          "prompt_tokens": 2048.0,
+          "completion_tokens": 64.0,
+          "ttft_ms": 12677.444999993895,
+          "prefill_tok_per_s": 161.54674699838858,
+          "tpot_ms": 39.076322746012245,
+          "decode_tok_per_s": 25.590944329633743,
+          "total_time_ms": 15139.253332992666,
+          "target_prompt_tokens": 2048,
+          "calibrated_prompt_tokens": 2048
+        }
+      ],
+      "radix_prefix_replay": {
+        "prefix_tokens": 1024,
+        "turn_append_total_tokens": 1087,
+        "cold_ttft_ms": 5287.5492079911055,
+        "exact_replay_ttft_ms": 5303.723000004538,
+        "turn_append_64_ttft_ms": 5833.200791996205
+      },
+      "concurrent_4x": {
+        "concurrency": 4,
+        "total_completion_tokens": 256,
+        "wall_time_s": 7.9537711669981945,
+        "decode_window_s": 7.023526874996605,
+        "aggregate_end_to_end_tok_per_s": 32.18599009513824,
+        "aggregate_decode_tok_per_s": 35.8794099438997
+      },
+      "memory": {
+        "max_rss_bytes": 1952432128,
+        "peak_memory_footprint_bytes": 2233781608,
+        "time_l_swaps": 0,
+        "sysctl_swap_delta_bytes": 60943237
+      }
+    },
+    {
+      "label": "Spark-X2.5-4B-OptiQ-4bit (INT8 KV)",
+      "model_dir": "/Users/rishisharma/.cache/huggingface/hub/models--mlx-community--Spark-X2.5-4B-OptiQ-4bit/snapshots/105b628431dd078933c969a89cba78066dfa86b5",
+      "ctx_size": 4096,
+      "kv_quant": "int8",
+      "lengths": [
+        {
+          "prompt_tokens": 128.0,
+          "completion_tokens": 64.0,
+          "ttft_ms": 790.2203330013435,
+          "prefill_tok_per_s": 161.98013978435856,
+          "tpot_ms": 60.277085317509425,
+          "decode_tok_per_s": 16.590052334689076,
+          "total_time_ms": 4587.676708004437,
+          "target_prompt_tokens": 128,
+          "calibrated_prompt_tokens": 128
+        },
+        {
+          "prompt_tokens": 1024.0,
+          "completion_tokens": 64.0,
+          "ttft_ms": 6861.8477909767535,
+          "prefill_tok_per_s": 149.23094058520908,
+          "tpot_ms": 61.22580754001521,
+          "decode_tok_per_s": 16.332981796057688,
+          "total_time_ms": 10719.073665997712,
+          "target_prompt_tokens": 1024,
+          "calibrated_prompt_tokens": 1024
+        },
+        {
+          "prompt_tokens": 2049.0,
+          "completion_tokens": 64.0,
+          "ttft_ms": 14487.071166979149,
+          "prefill_tok_per_s": 141.43645574616573,
+          "tpot_ms": 63.25906547643836,
+          "decode_tok_per_s": 15.808010954136886,
+          "total_time_ms": 18472.392291994765,
+          "target_prompt_tokens": 2048,
+          "calibrated_prompt_tokens": 2049
+        }
+      ],
+      "radix_prefix_replay": {
+        "prefix_tokens": 1024,
+        "turn_append_total_tokens": 1088,
+        "cold_ttft_ms": 6803.624666994438,
+        "exact_replay_ttft_ms": 6824.002582987305,
+        "turn_append_64_ttft_ms": 7322.249707998708
+      },
+      "concurrent_4x": {
+        "concurrency": 4,
+        "total_completion_tokens": 256,
+        "wall_time_s": 12.376889540988486,
+        "decode_window_s": 8.63967762500397,
+        "aggregate_end_to_end_tok_per_s": 20.683710487372938,
+        "aggregate_decode_tok_per_s": 29.167754971631158
+      },
+      "memory": {
+        "max_rss_bytes": 2525282304,
+        "peak_memory_footprint_bytes": 3587413008,
+        "time_l_swaps": 0,
+        "sysctl_swap_delta_bytes": 634189250
+      }
+    },
+    {
+      "label": "Spark-X2.5-4B-OptiQ-4bit (BF16 KV Spot-Check)",
+      "model_dir": "/Users/rishisharma/.cache/huggingface/hub/models--mlx-community--Spark-X2.5-4B-OptiQ-4bit/snapshots/105b628431dd078933c969a89cba78066dfa86b5",
+      "ctx_size": 2048,
+      "kv_quant": "bf16",
+      "lengths": [
+        {
+          "prompt_tokens": 128.0,
+          "completion_tokens": 64.0,
+          "ttft_ms": 787.6403330010362,
+          "prefill_tok_per_s": 162.51072302544415,
+          "tpot_ms": 61.06514617429292,
+          "decode_tok_per_s": 16.375953594637885,
+          "total_time_ms": 4634.74454198149,
+          "target_prompt_tokens": 128,
+          "calibrated_prompt_tokens": 128
+        },
+        {
+          "prompt_tokens": 1024.0,
+          "completion_tokens": 64.0,
+          "ttft_ms": 6842.368749988964,
+          "prefill_tok_per_s": 149.6557752754339,
+          "tpot_ms": 61.93747485725446,
+          "decode_tok_per_s": 16.145314323915716,
+          "total_time_ms": 10744.429665995995,
+          "target_prompt_tokens": 1024,
+          "calibrated_prompt_tokens": 1024
+        }
+      ],
+      "radix_prefix_replay": {},
+      "concurrent_4x": {},
+      "memory": {
+        "max_rss_bytes": 2511028224,
+        "peak_memory_footprint_bytes": 3582743544,
+        "time_l_swaps": 0,
+        "sysctl_swap_delta_bytes": 724503101
+      }
+    }
+  ],
+  "markdown_table": "| Model | KV | Prompt | Cold Prefill (tok/s / TTFT ms) | Decode (tok/s / TPOT ms) | Radix Replay (cold / exact / +64 ms) | 4x Conc Decode (tok/s) | Peak Footprint (GiB) | Swaps |\n| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n| Qwen2.5-1.5B-Instruct-4bit | BF16 | 128 | 451.1 / 283.7 | 50.2 / 19.90 | 2522.4 / 2509.2 / 2770.9 | 70.3 | 1.18 | 0 |\n| \u21b3 | BF16 | 1024 | 405.9 / 2523.0 | 49.5 / 20.20 | \u2014 | \u2014 | \u2014 | \u2014 |\n| \u21b3 | BF16 | 2048 | 344.9 / 5937.6 | 46.6 / 21.47 | \u2014 | \u2014 | \u2014 | \u2014 |\n| Qwen2.5-3B-Instruct-4bit | BF16 | 128 | 213.1 / 600.7 | 27.6 / 36.17 | 5287.5 / 5303.7 / 5833.2 | 35.9 | 2.08 | 0 |\n| \u21b3 | BF16 | 1024 | 195.4 / 5239.4 | 27.3 / 36.68 | \u2014 | \u2014 | \u2014 | \u2014 |\n| \u21b3 | BF16 | 2048 | 161.5 / 12677.4 | 25.6 / 39.08 | \u2014 | \u2014 | \u2014 | \u2014 |\n| Spark-X2.5-4B-OptiQ-4bit (INT8 KV) | INT8 | 128 | 162.0 / 790.2 | 16.6 / 60.28 | 6803.6 / 6824.0 / 7322.2 | 29.2 | 3.34 | 0 |\n| \u21b3 | INT8 | 1024 | 149.2 / 6861.8 | 16.3 / 61.23 | \u2014 | \u2014 | \u2014 | \u2014 |\n| \u21b3 | INT8 | 2049 | 141.4 / 14487.1 | 15.8 / 63.26 | \u2014 | \u2014 | \u2014 | \u2014 |\n| Spark-X2.5-4B-OptiQ-4bit (BF16 KV Spot-Check) | BF16 | 128 | 162.5 / 787.6 | 16.4 / 61.07 | \u2014 | \u2014 | 3.34 | 0 |\n| \u21b3 | BF16 | 1024 | 149.7 / 6842.4 | 16.1 / 61.94 | \u2014 | \u2014 | \u2014 | \u2014 |"
+}

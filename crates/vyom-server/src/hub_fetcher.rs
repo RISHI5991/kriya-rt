@@ -14,9 +14,17 @@ pub enum HubError {
     IndexParse(String),
 }
 
-/// Downloads `config.json`, `tokenizer.json`, and either single-file `model.safetensors`
-/// or ALL referenced shard files from `model.safetensors.index.json`.
+/// Downloads `config.json`, optional or required `tokenizer.json`, and either single-file
+/// `model.safetensors` or ALL referenced shard files from `model.safetensors.index.json`.
 pub async fn fetch_hf_model_files(repo_id: &str) -> Result<PathBuf, HubError> {
+    fetch_hf_model_files_with_options(repo_id, true).await
+}
+
+/// Variant of `fetch_hf_model_files` allowing draft-only checkpoints without `tokenizer.json`.
+pub async fn fetch_hf_model_files_with_options(
+    repo_id: &str,
+    require_tokenizer: bool,
+) -> Result<PathBuf, HubError> {
     let api = Api::new().map_err(|e| HubError::Api(e.to_string()))?;
     let repo = api.model(repo_id.to_string());
 
@@ -25,10 +33,14 @@ pub async fn fetch_hf_model_files(repo_id: &str) -> Result<PathBuf, HubError> {
         .await
         .map_err(|e| HubError::Api(format!("config.json: {e}")))?;
 
-    let _tokenizer_path = repo
-        .get("tokenizer.json")
-        .await
-        .map_err(|e| HubError::Api(format!("tokenizer.json: {e}")))?;
+    if require_tokenizer {
+        let _tokenizer_path = repo
+            .get("tokenizer.json")
+            .await
+            .map_err(|e| HubError::Api(format!("tokenizer.json: {e}")))?;
+    } else {
+        let _ = repo.get("tokenizer.json").await;
+    }
 
     // 1. Try single-file checkpoint first
     if let Ok(single_weights) = repo.get("model.safetensors").await {

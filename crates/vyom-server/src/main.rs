@@ -30,6 +30,9 @@ async fn main() {
         println!("  --host <addr>            Host to bind HTTP/OpenAI server (default: 127.0.0.1)");
         println!("  --port <port>            Port to bind HTTP/OpenAI server (default: 8080)");
         println!("  --prompt <text>          Run prompt directly via CLI and exit");
+        println!("  --kv-quant <bf16|int8>   Select KV cache precision (default: bf16)");
+        println!("  --prompt-lookup          Enable O(1) prompt-lookup speculative decoding");
+        println!("  --dflash-draft <path>    Enable DFlash 2 block-diffusion speculative decoding");
         println!("  --draft-weights <path>   Enable EAGLE speculative decoding with draft head");
         println!(
             "  --allow-untrained-draft  Allow loading untrained EAGLE draft head (is_trained=0)"
@@ -192,12 +195,77 @@ async fn main() {
         }
     }
 
+    let dflash_draft_arg = args
+        .windows(2)
+        .find(|w| w[0] == "--dflash-draft")
+        .map(|w| PathBuf::from(&w[1]));
+
     if args.iter().any(|arg| arg == "--no-speculation") {
         runtime.draft_engine = None;
+        runtime.prompt_lookup = None;
+        runtime.draft_model = None;
+    } else if let Some(dflash_path) = dflash_draft_arg {
+        let mut resolved_dir = if dflash_path.exists() {
+            dflash_path
+        } else {
+            let repo_id = dflash_path.to_str().unwrap_or_default();
+            println!(
+                "[Vyom Hub] DFlash 2 path '{}' not found locally. Fetching from Hugging Face Hub...",
+                repo_id
+            );
+            hub_fetcher::fetch_hf_model_files_with_options(repo_id, false)
+                .await
+                .unwrap_or_else(|err| {
+                    eprintln!("Vyom: failed to fetch --dflash-draft '{repo_id}': {err}");
+                    std::process::exit(1);
+                })
+        };
+
+        if resolved_dir.is_dir()
+            && (resolved_dir.join("model.safetensors").is_file()
+                || resolved_dir.join("model.safetensors.index.json").is_file())
+        {
+            let q4_cache = resolved_dir.join(".vyom-q4");
+            match vyom_core::quantizer::auto_convert_hf_dir_to_q4(&resolved_dir, &q4_cache) {
+                Ok(converted) => {
+                    if converted != resolved_dir {
+                        println!(
+                            "[Vyom AutoQuant] Converted DFlash 2 BF16 checkpoint -> {}",
+                            converted.display()
+                        );
+                    }
+                    resolved_dir = converted;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Vyom: DFlash 2 auto-quantization failed for {}: {err}",
+                        resolved_dir.display()
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        if let Err(err) = runtime.enable_dflash2_draft(&shader_dir, &resolved_dir, ctx_tokens) {
+            eprintln!("Vyom: failed to load --dflash-draft: {err}");
+            std::process::exit(1);
+        }
     }
 
-    if runtime.draft_engine.is_some() {
+    if let Some(dflash) = runtime.dflash_drafter.as_ref() {
+        println!(
+            "Vyom: DFlash 2 block-diffusion speculation ACTIVE (--dflash-draft, block_size={}, sliding_window={}).",
+            dflash.config.dflash_config.block_size,
+            dflash.config.effective_sliding_window(),
+        );
+    } else if runtime.draft_engine.is_some() {
         println!("Vyom: Speculative decoding ACTIVE with EAGLE draft head.");
+    } else if runtime.prompt_lookup.is_some() {
+        println!(
+            "Vyom: Prompt-lookup speculative decoding ACTIVE (O(1) n-gram index, 0 MB extra VRAM)."
+        );
+    } else if runtime.draft_model.is_some() {
+        println!("Vyom: Speculative decoding ACTIVE with external --draft-model.");
     } else {
         println!(
             "Vyom: Speculative decoding INACTIVE (standard single-token autoregressive decode). Pass --draft-weights to enable EAGLE."

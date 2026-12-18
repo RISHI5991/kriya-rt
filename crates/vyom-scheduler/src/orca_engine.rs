@@ -500,6 +500,12 @@ impl OrcaMachineScheduler {
         ctx.extend_from_slice(&req.generated_tokens);
         Some(ctx)
     }
+
+    /// Returns `(generated_tokens_len, max_new_tokens)` for an active request.
+    pub fn request_generation_progress(&self, req_id: u64) -> Option<(usize, usize)> {
+        let req = self.requests.get(&req_id)?;
+        Some((req.generated_tokens.len(), req.max_new_tokens))
+    }
 }
 
 #[cfg(test)]
