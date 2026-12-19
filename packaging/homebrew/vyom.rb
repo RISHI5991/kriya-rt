@@ -7,7 +7,7 @@ class Vyom < Formula
   on_macos do
     on_arm do
       url "https://github.com/RISHI5991/vyom-rt/releases/download/v0.4.0/vyom-v0.4.0-aarch64-apple-darwin.tar.gz"
-      sha256 "3f535865c38b8db33652b60fded2ffcf712b461848b21319d150d20674d63b03"
+      sha256 "3bb645629e28e207023cbf9cc46b933099c2e1273229b95112bb7db1ccdc162a"
     end
   end
 
