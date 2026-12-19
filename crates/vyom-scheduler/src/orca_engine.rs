@@ -158,8 +158,8 @@ pub struct SelectiveBatchPlan {
     pub scheduled_req_ids: Vec<u64>,
     /// Total tokens across all scheduled requests (`sum(l_i)`), defining `[total_tokens, H]` for Linear/MLP.
     pub total_flattened_tokens: usize,
-    /// Per-request `(req_id, token_offset_in_flat_tensor, num_tokens, is_prefill)` for split Attention.
-    pub attention_request_slices: Vec<(u64, usize, usize, bool)>,
+    /// Per-request `(req_id, token_offset_in_flat_tensor, num_tokens, is_prefill, start_pos)` for split Attention.
+    pub attention_request_slices: Vec<(u64, usize, usize, bool, usize)>,
     /// Flattened input token IDs `[total_flattened_tokens]` fed into the embedding lookup.
     pub flattened_input_tokens: Vec<u32>,
 }
@@ -181,9 +181,12 @@ pub struct OrcaMachineScheduler {
     pub max_blocks_per_cta: u32,
     pub slo: ServiceLevelObjective,
     pub kv_manager: PagedKvCacheManager,
+    pub radix_prefix_hits_tokens: u64,
+    pub radix_prefix_total_prompt_tokens: u64,
     pending_queue: VecDeque<u64>,
     running_requests: Vec<u64>,
     requests: HashMap<u64, InferenceRequest>,
+    newly_committed_prefix_blocks: Vec<(u64, Vec<u32>, u32)>,
 }
 
 impl OrcaMachineScheduler {
@@ -202,10 +205,31 @@ impl OrcaMachineScheduler {
             max_blocks_per_cta,
             slo,
             kv_manager,
+            radix_prefix_hits_tokens: 0,
+            radix_prefix_total_prompt_tokens: 0,
             pending_queue: VecDeque::new(),
             running_requests: Vec::new(),
             requests: HashMap::new(),
+            newly_committed_prefix_blocks: Vec::new(),
         }
+    }
+
+    /// Peeks the prompt token slice of the next pending request that has not yet been
+    /// allocated KV blocks (excluding chunked-prefill continuations).
+    pub fn peek_next_pending_prompt(&self) -> Option<&[u32]> {
+        let &cand_id = self.pending_queue.front()?;
+        if self.kv_manager.contains_sequence(cand_id) {
+            return None;
+        }
+        self.requests
+            .get(&cand_id)
+            .map(|r| r.prompt_tokens.as_slice())
+    }
+
+    /// Drains newly committed `(prefix_hash, block_tokens, phys_blk)` entries from prefill commits
+    /// for asynchronous or synchronous persistence to the SSD prefix cache.
+    pub fn take_newly_committed_prefix_blocks(&mut self) -> Vec<(u64, Vec<u32>, u32)> {
+        std::mem::take(&mut self.newly_committed_prefix_blocks)
     }
 
     /// Submits a new client request into the pending queue (can arrive at any time between iterations).
@@ -292,7 +316,29 @@ impl OrcaMachineScheduler {
         let mut scheduled_req_ids = self.running_requests.clone();
 
         while let Some(&cand_id) = self.pending_queue.front() {
-            let is_first_chunk = self.requests[&cand_id].prefill_tokens_processed == 0;
+            if token_budget == 0 {
+                break;
+            }
+            if !self.kv_manager.contains_sequence(cand_id) {
+                let prompt_clone = self.requests[&cand_id].prompt_tokens.clone();
+                if prompt_clone.is_empty() {
+                    self.pending_queue.pop_front();
+                    self.requests.remove(&cand_id);
+                    continue;
+                }
+                match self.kv_manager.allocate_sequence(cand_id, &prompt_clone) {
+                    Ok(matched_prefix_len) => {
+                        self.radix_prefix_hits_tokens += matched_prefix_len as u64;
+                        self.radix_prefix_total_prompt_tokens += prompt_clone.len() as u64;
+                        if let Some(req) = self.requests.get_mut(&cand_id) {
+                            req.prefill_tokens_processed = matched_prefix_len;
+                        }
+                    }
+                    Err(KvCacheError::OutOfBlocks { .. }) => break,
+                    Err(e) => return Err(SchedulerError::KvError(e)),
+                }
+            }
+
             let chunk_len = self.requests[&cand_id]
                 .remaining_prefill_tokens()
                 .min(self.requests[&cand_id].prefill_chunk_limit)
@@ -300,15 +346,6 @@ impl OrcaMachineScheduler {
 
             if chunk_len == 0 {
                 break;
-            }
-
-            if is_first_chunk {
-                let prompt_clone = self.requests[&cand_id].prompt_tokens.clone();
-                match self.kv_manager.allocate_sequence(cand_id, &prompt_clone) {
-                    Ok(_matched_prefix_len) => {}
-                    Err(KvCacheError::OutOfBlocks { .. }) => break,
-                    Err(e) => return Err(SchedulerError::KvError(e)),
-                }
             }
 
             self.pending_queue.pop_front();
@@ -336,8 +373,19 @@ impl OrcaMachineScheduler {
             let req = &self.requests[&req_id];
             let num_toks = req.iteration_token_count();
             let is_prefill = req.phase == RequestPhase::Prefill;
+            let start_pos = if is_prefill {
+                req.prefill_tokens_processed
+            } else {
+                req.prompt_tokens.len() + req.generated_tokens.len().saturating_sub(1)
+            };
 
-            attention_request_slices.push((req_id, total_flattened_tokens, num_toks, is_prefill));
+            attention_request_slices.push((
+                req_id,
+                total_flattened_tokens,
+                num_toks,
+                is_prefill,
+                start_pos,
+            ));
             total_flattened_tokens += num_toks;
 
             if is_prefill {
@@ -381,10 +429,19 @@ impl OrcaMachineScheduler {
                 let chunk_done = req.current_prefill_chunk().len();
                 req.prefill_tokens_processed += chunk_done;
                 req.prefill_chunk_limit = DEFAULT_PREFILL_CHUNK_SIZE;
+                let commit_len = req.prefill_tokens_processed;
+                let remaining = req.remaining_prefill_tokens();
+                // Insert only GPU-computed full blocks into the Radix prefix tree.
+                let newly = self.kv_manager.commit_computed_prefix_returning_new(
+                    req_id,
+                    &req.prompt_tokens,
+                    commit_len,
+                )?;
+                self.newly_committed_prefix_blocks.extend(newly);
 
                 // If more prefill chunks remain, preempt back to front of pending_queue
                 // so ongoing decode requests never wait on the rest of a huge prompt!
-                if req.remaining_prefill_tokens() > 0 {
+                if remaining > 0 {
                     self.pending_queue.push_front(req_id);
                     continue;
                 }
@@ -479,8 +536,15 @@ impl OrcaMachineScheduler {
         (
             self.pending_queue.len(),
             self.running_requests.len(),
-            self.kv_manager.gpu_allocator.num_free_blocks(),
+            self.kv_manager.gpu_allocator.num_available_blocks(),
         )
+    }
+
+    /// Returns the starting token position for the request's next prefill chunk.
+    pub fn request_prefill_start_pos(&self, req_id: u64) -> Option<usize> {
+        self.requests
+            .get(&req_id)
+            .map(|r| r.prefill_tokens_processed)
     }
 
     /// Returns true if the given request is currently in the `Decode` phase
@@ -702,5 +766,138 @@ mod tests {
 
         let completed = finished_req.expect("Request should complete after bonus token 104");
         assert_eq!(completed.generated_tokens, vec![101, 102, 103, 104]);
+    }
+
+    #[test]
+    fn test_radix_cross_turn_compute_skipping_and_telemetry() {
+        let kv_mgr = PagedKvCacheManager::new(32, 0, 16);
+        let mut sched = OrcaMachineScheduler::new(
+            InstanceRole::ColocatedHybrid,
+            4,
+            1024,
+            8,
+            ServiceLevelObjective::default(),
+            kv_mgr,
+        );
+
+        // Turn 1: cold 64-token prompt (4 blocks), max_new_tokens = 1 so it frees on prefill commit
+        let prompt_64: Vec<u32> = (1..=64).collect();
+        sched.submit_request(InferenceRequest::new(1, prompt_64.clone(), 1, 999, 100));
+        let b1 = sched.schedule_next_iteration().unwrap().unwrap();
+        assert_eq!(
+            b1.selective_batch.attention_request_slices,
+            vec![(1, 0, 64, true, 0)]
+        );
+        assert_eq!(b1.selective_batch.flattened_input_tokens, prompt_64);
+        assert_eq!(sched.radix_prefix_hits_tokens, 0);
+        assert_eq!(sched.radix_prefix_total_prompt_tokens, 64);
+        let (done1, _) = sched.commit_iteration_outputs(&[(1, 500)], 110).unwrap();
+        assert_eq!(done1.len(), 1);
+
+        // Turn 2: exact 64-token replay skips 64 - 16 = 48 tokens, prefills last 16 at start_pos = 48
+        sched.submit_request(InferenceRequest::new(2, prompt_64.clone(), 1, 999, 200));
+        let b2 = sched.schedule_next_iteration().unwrap().unwrap();
+        assert_eq!(
+            b2.selective_batch.attention_request_slices,
+            vec![(2, 0, 16, true, 48)]
+        );
+        assert_eq!(b2.selective_batch.flattened_input_tokens, prompt_64[48..64]);
+        assert_eq!(sched.request_prefill_start_pos(2), Some(48));
+        assert_eq!(sched.radix_prefix_hits_tokens, 48);
+        assert_eq!(sched.radix_prefix_total_prompt_tokens, 128);
+        let (done2, _) = sched.commit_iteration_outputs(&[(2, 500)], 210).unwrap();
+        assert_eq!(done2.len(), 1);
+
+        // Turn 3: +64 append (128 tokens) skips all 64 cached tokens, prefills [64..128] at start_pos = 64
+        let mut prompt_128 = prompt_64.clone();
+        prompt_128.extend(1001..=1064);
+        sched.submit_request(InferenceRequest::new(3, prompt_128.clone(), 1, 999, 300));
+        let b3 = sched.schedule_next_iteration().unwrap().unwrap();
+        assert_eq!(
+            b3.selective_batch.attention_request_slices,
+            vec![(3, 0, 64, true, 64)]
+        );
+        assert_eq!(
+            b3.selective_batch.flattened_input_tokens,
+            prompt_128[64..128]
+        );
+        assert_eq!(sched.radix_prefix_hits_tokens, 112);
+        assert_eq!(sched.radix_prefix_total_prompt_tokens, 256);
+        let (done3, _) = sched.commit_iteration_outputs(&[(3, 500)], 310).unwrap();
+        assert_eq!(done3.len(), 1);
+
+        // Turn 4: remaining == 1 token edge case (129 tokens) skips all 128, runs 1 prefill token at start_pos = 128
+        let mut prompt_129 = prompt_128;
+        prompt_129.push(777);
+        sched.submit_request(InferenceRequest::new(4, prompt_129, 2, 999, 400));
+        let b4 = sched.schedule_next_iteration().unwrap().unwrap();
+        assert_eq!(
+            b4.selective_batch.attention_request_slices,
+            vec![(4, 0, 1, true, 128)]
+        );
+        assert_eq!(b4.selective_batch.flattened_input_tokens, vec![777]);
+    }
+
+    #[test]
+    fn test_radix_aborted_request_before_prefill_never_pollutes() {
+        let kv_mgr = PagedKvCacheManager::new(16, 0, 4);
+        let mut sched = OrcaMachineScheduler::new(
+            InstanceRole::ColocatedHybrid,
+            4,
+            256,
+            8,
+            ServiceLevelObjective::default(),
+            kv_mgr,
+        );
+
+        let prompt: Vec<u32> = (1..=16).collect();
+        sched.submit_request(InferenceRequest::new(1, prompt.clone(), 2, 999, 100));
+        let _ = sched.schedule_next_iteration().unwrap().unwrap();
+        // Abort before commit_iteration_outputs (no GPU prefill ran)
+        sched.abort_request(1).unwrap();
+
+        assert_eq!(sched.kv_manager.gpu_allocator.num_free_blocks(), 16);
+        assert_eq!(sched.kv_manager.gpu_allocator.num_evictable_blocks(), 0);
+
+        sched.submit_request(InferenceRequest::new(2, prompt.clone(), 2, 999, 200));
+        let b2 = sched.schedule_next_iteration().unwrap().unwrap();
+        assert_eq!(
+            b2.selective_batch.attention_request_slices,
+            vec![(2, 0, 16, true, 0)]
+        );
+        assert_eq!(b2.selective_batch.flattened_input_tokens, prompt);
+    }
+
+    #[test]
+    fn test_radix_lru_eviction_under_scheduler_tight_budget() {
+        // 4 blocks * 4 tokens/block = 16 tokens total capacity
+        let kv_mgr = PagedKvCacheManager::new(4, 0, 4);
+        let mut sched = OrcaMachineScheduler::new(
+            InstanceRole::ColocatedHybrid,
+            2,
+            256,
+            8,
+            ServiceLevelObjective::default(),
+            kv_mgr,
+        );
+
+        // Turn 1 uses all 4 blocks (16 tokens) and finishes -> all 4 blocks stay in evictable LRU pool
+        let p1: Vec<u32> = (1..=16).collect();
+        sched.submit_request(InferenceRequest::new(1, p1, 1, 999, 100));
+        let _ = sched.schedule_next_iteration().unwrap().unwrap();
+        let (done1, _) = sched.commit_iteration_outputs(&[(1, 500)], 110).unwrap();
+        assert_eq!(done1.len(), 1);
+        assert_eq!(sched.kv_manager.gpu_allocator.num_free_blocks(), 0);
+        assert_eq!(sched.kv_manager.gpu_allocator.num_available_blocks(), 4);
+
+        // Turn 2 arrives with a totally different 16-token prompt -> transparently evicts all 4 LRU blocks
+        let p2: Vec<u32> = (101..=116).collect();
+        sched.submit_request(InferenceRequest::new(2, p2.clone(), 1, 999, 200));
+        let b2 = sched.schedule_next_iteration().unwrap().unwrap();
+        assert_eq!(
+            b2.selective_batch.attention_request_slices,
+            vec![(2, 0, 16, true, 0)]
+        );
+        assert_eq!(b2.selective_batch.flattened_input_tokens, p2);
     }
 }

@@ -1,8 +1,9 @@
 //! Inference Engine Runtime and ORCA Batching Worker.
 
 use crate::server::admission::{ActiveStreamState, EnqueueRequestCmd};
-use crate::server::metrics::current_timestamp_us;
+use crate::server::metrics::{ServerMetrics, current_timestamp_us};
 use serde::Serialize;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use std::{collections::HashMap, path::Path, sync::Arc};
@@ -10,6 +11,9 @@ use tokio::sync::mpsc;
 use vyom_core::descriptor::ModelArchDescriptor;
 use vyom_core::tokenizer::VyomTokenizer;
 use vyom_kv::bsr_paged::{FlashInferSchedulePlan, PagedKvCacheManager};
+use vyom_kv::ssd_cache::{
+    SsdPrefixCache, compute_model_cache_key, compute_prefix_hashes, default_ssd_cache_dir,
+};
 use vyom_metal::dflash2::MetalDFlash2Drafter;
 use vyom_metal::encoder::{MetalExecutor, SamplingConfig};
 use vyom_scheduler::orca_engine::{
@@ -30,6 +34,13 @@ pub struct EngineRuntime {
     pub dflash_drafter: Option<MetalDFlash2Drafter>,
     pub draft_rng: DeterministicRng,
     pub decode_plan_workspace: FlashInferSchedulePlan,
+    pub metrics: Arc<ServerMetrics>,
+    pub checkpoint_dir: Option<PathBuf>,
+    pub ssd_cache: Option<SsdPrefixCache>,
+    pub ssd_cache_hit_blocks: u64,
+    last_synced_radix_hits: u64,
+    last_synced_radix_total: u64,
+    last_synced_ssd_hits: u64,
     pub total_tokens_emitted: usize,
     pub spec_steps: u64,
     pub total_drafted: u64,
@@ -87,6 +98,28 @@ pub struct BenchmarkReport {
     pub samples: Vec<BenchmarkSample>,
 }
 
+/// Configuration options for [`EngineRuntime::new_with_options`].
+#[derive(Debug, Clone)]
+pub struct EngineRuntimeOptions {
+    pub num_kv_blocks: u32,
+    pub kv_quant_int8: bool,
+    pub persistent_cache: bool,
+    pub cache_dir: Option<PathBuf>,
+    pub max_cache_disk_bytes: u64,
+}
+
+impl Default for EngineRuntimeOptions {
+    fn default() -> Self {
+        Self {
+            num_kv_blocks: 8192u32.div_ceil(16),
+            kv_quant_int8: false,
+            persistent_cache: false,
+            cache_dir: None,
+            max_cache_disk_bytes: 8 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
 impl EngineRuntime {
     /// Initializes the production runtime with a validated checkpoint and Metal backend.
     pub fn new(
@@ -112,14 +145,37 @@ impl EngineRuntime {
         draft_weights_path: Option<&Path>,
         ctx_tokens: u32,
     ) -> Result<Self, String> {
+        let num_kv_blocks = ctx_tokens.div_ceil(16).max(64);
+        Self::new_with_options(
+            descriptor,
+            shader_dir,
+            checkpoint_dir,
+            draft_weights_path,
+            EngineRuntimeOptions {
+                num_kv_blocks,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Initializes the production runtime with explicit KV block budget, INT8 KV precision,
+    /// and optional persistent SSD prefix cache without transient BF16 allocation.
+    pub fn new_with_options(
+        descriptor: ModelArchDescriptor,
+        shader_dir: &Path,
+        checkpoint_dir: &Path,
+        draft_weights_path: Option<&Path>,
+        options: EngineRuntimeOptions,
+    ) -> Result<Self, String> {
         let block_size_tokens = 16u32;
-        let num_kv_blocks = ctx_tokens.div_ceil(block_size_tokens).max(64);
-        let mut executor = MetalExecutor::new_production(
+        let num_kv_blocks = options.num_kv_blocks.max(64);
+        let mut executor = MetalExecutor::new_production_with_kv_quant(
             &descriptor,
             shader_dir,
             checkpoint_dir,
             num_kv_blocks,
             block_size_tokens,
+            options.kv_quant_int8,
         )
         .map_err(|err| format!("unable to initialize the Metal executor: {err}"))?;
         let tokenizer = Arc::new(
@@ -127,7 +183,12 @@ impl EngineRuntime {
                 .map_err(|err| format!("unable to load the checkpoint tokenizer: {err}"))?,
         );
 
-        let kv_mgr = PagedKvCacheManager::new(num_kv_blocks, 128, block_size_tokens);
+        let kv_mgr = PagedKvCacheManager::new_with_recurrent_slots(
+            num_kv_blocks,
+            128,
+            block_size_tokens,
+            executor.recurrent_snapshot_slots,
+        );
         let scheduler = OrcaMachineScheduler::new(
             InstanceRole::ColocatedHybrid,
             descriptor.layers.len() as u32,
@@ -144,7 +205,7 @@ impl EngineRuntime {
             draft_weights_path,
         );
 
-        Ok(Self {
+        let mut rt = Self {
             descriptor,
             scheduler,
             executor,
@@ -156,13 +217,26 @@ impl EngineRuntime {
             dflash_drafter: None,
             draft_rng: DeterministicRng::new(0xCAFEBABE),
             decode_plan_workspace: FlashInferSchedulePlan::empty(),
+            metrics: Arc::new(ServerMetrics::default()),
+            checkpoint_dir: Some(checkpoint_dir.to_path_buf()),
+            ssd_cache: None,
+            ssd_cache_hit_blocks: 0,
+            last_synced_radix_hits: 0,
+            last_synced_radix_total: 0,
+            last_synced_ssd_hits: 0,
             total_tokens_emitted: 0,
             spec_steps: 0,
             total_drafted: 0,
             total_accepted: 0,
             spec_decode_steps: 0,
             spec_decode_tokens_emitted: 0,
-        })
+        };
+
+        if options.persistent_cache && options.max_cache_disk_bytes > 0 {
+            let cache_root = options.cache_dir.unwrap_or_else(default_ssd_cache_dir);
+            rt.enable_persistent_cache(&cache_root, options.max_cache_disk_bytes)?;
+        }
+        Ok(rt)
     }
 
     /// Creates a test runtime with synthetic GPU weights, allowing E2E execution of
@@ -172,9 +246,33 @@ impl EngineRuntime {
         shader_dir: &Path,
         tokenizer: Arc<VyomTokenizer>,
     ) -> Result<Self, String> {
-        let executor = MetalExecutor::new(&descriptor, shader_dir, None, 512, 16)
-            .map_err(|err| format!("unable to initialize synthetic Metal executor: {err}"))?;
-        let kv_mgr = PagedKvCacheManager::new(512, 128, 16);
+        Self::new_synthetic_with_options(descriptor, shader_dir, tokenizer, 512, false)
+    }
+
+    /// Creates a synthetic test runtime with configurable KV block count and BF16/INT8 KV mode.
+    pub fn new_synthetic_with_options(
+        descriptor: ModelArchDescriptor,
+        shader_dir: &Path,
+        tokenizer: Arc<VyomTokenizer>,
+        num_kv_blocks: u32,
+        kv_quant_int8: bool,
+    ) -> Result<Self, String> {
+        let num_kv_blocks = num_kv_blocks.max(1);
+        let executor = MetalExecutor::new_with_kv_quant(
+            &descriptor,
+            shader_dir,
+            None,
+            num_kv_blocks,
+            16,
+            kv_quant_int8,
+        )
+        .map_err(|err| format!("unable to initialize synthetic Metal executor: {err}"))?;
+        let kv_mgr = PagedKvCacheManager::new_with_recurrent_slots(
+            num_kv_blocks,
+            128,
+            16,
+            executor.recurrent_snapshot_slots,
+        );
         let scheduler = OrcaMachineScheduler::new(
             InstanceRole::ColocatedHybrid,
             descriptor.layers.len() as u32,
@@ -196,6 +294,13 @@ impl EngineRuntime {
             dflash_drafter: None,
             draft_rng: DeterministicRng::new(0xCAFEBABE),
             decode_plan_workspace: FlashInferSchedulePlan::empty(),
+            metrics: Arc::new(ServerMetrics::default()),
+            checkpoint_dir: None,
+            ssd_cache: None,
+            ssd_cache_hit_blocks: 0,
+            last_synced_radix_hits: 0,
+            last_synced_radix_total: 0,
+            last_synced_ssd_hits: 0,
             total_tokens_emitted: 0,
             spec_steps: 0,
             total_drafted: 0,
@@ -380,11 +485,196 @@ impl EngineRuntime {
         Ok(())
     }
 
-    /// Toggles per-head INT8 KV-cache compression on the primary executor (2x KV compression).
+    /// Attaches a shared `ServerMetrics` instance so Radix and SSD cache telemetry is exposed via `/metrics`.
+    pub fn attach_metrics(&mut self, metrics: Arc<ServerMetrics>) {
+        self.metrics = metrics;
+        self.last_synced_radix_hits = 0;
+        self.last_synced_radix_total = 0;
+        self.last_synced_ssd_hits = 0;
+        self.sync_radix_metrics();
+    }
+
+    fn sync_radix_metrics(&mut self) {
+        let hits = self.scheduler.radix_prefix_hits_tokens;
+        let total = self.scheduler.radix_prefix_total_prompt_tokens;
+        let delta_hits = hits.saturating_sub(self.last_synced_radix_hits);
+        let delta_total = total.saturating_sub(self.last_synced_radix_total);
+        if delta_hits > 0 {
+            self.metrics
+                .radix_prefix_hits_tokens
+                .fetch_add(delta_hits, Ordering::Relaxed);
+            self.last_synced_radix_hits = hits;
+        }
+        if delta_total > 0 {
+            self.metrics
+                .radix_prefix_total_prompt_tokens
+                .fetch_add(delta_total, Ordering::Relaxed);
+            self.last_synced_radix_total = total;
+        }
+        let ssd_hits = self.ssd_cache_hit_blocks;
+        let delta_ssd = ssd_hits.saturating_sub(self.last_synced_ssd_hits);
+        if delta_ssd > 0 {
+            self.metrics
+                .ssd_cache_hit_blocks
+                .fetch_add(delta_ssd, Ordering::Relaxed);
+            self.last_synced_ssd_hits = ssd_hits;
+        }
+    }
+
+    /// Maximum context tokens configured for this runtime's GPU KV pool.
+    #[inline]
+    pub fn max_context_tokens(&self) -> u32 {
+        self.executor
+            .num_kv_blocks
+            .saturating_mul(self.executor.block_size_tokens)
+    }
+
+    /// Enables persistent content-addressed SSD Radix prefix caching under `cache_root`.
+    pub fn enable_persistent_cache(
+        &mut self,
+        cache_root: &Path,
+        max_disk_bytes: u64,
+    ) -> Result<(), String> {
+        if max_disk_bytes == 0 {
+            self.ssd_cache = None;
+            return Ok(());
+        }
+        let block_size = self.executor.block_size_tokens;
+        let key = compute_model_cache_key(
+            &self.descriptor,
+            block_size,
+            self.executor.kv_quant_int8,
+            self.checkpoint_dir.as_deref(),
+        );
+        let cache = SsdPrefixCache::open(cache_root, key, block_size, max_disk_bytes)
+            .map_err(|e| format!("failed to open SSD prefix cache: {e}"))?;
+        self.ssd_cache = Some(cache);
+        Ok(())
+    }
+
+    /// Toggles per-head INT8 KV-cache compression on the primary executor (2x KV compression),
+    /// re-keying `ssd_cache` automatically if active so BF16 and INT8 entries never collide.
     pub fn set_kv_quant_int8(&mut self, enabled: bool) -> Result<(), String> {
         self.executor
             .set_kv_quant_int8(enabled)
-            .map_err(|e| format!("failed to toggle INT8 KV quantization: {e}"))
+            .map_err(|e| format!("failed to toggle INT8 KV quantization: {e}"))?;
+        if let Some(existing) = self.ssd_cache.take() {
+            let root = existing.cache_root().to_path_buf();
+            let max_disk = existing.max_disk_bytes();
+            self.enable_persistent_cache(&root, max_disk)?;
+        }
+        Ok(())
+    }
+
+    fn persist_newly_committed_blocks(&self, blocks: Vec<(u64, Vec<u32>, u32)>) {
+        let Some(ssd_cache) = self.ssd_cache.as_ref().filter(|c| c.is_enabled()) else {
+            return;
+        };
+        for (prefix_hash, block_tokens, phys_blk) in blocks {
+            if ssd_cache.contains_block(prefix_hash) {
+                continue;
+            }
+            if let Ok(payload) = self
+                .executor
+                .export_kv_block_bytes(&self.descriptor, phys_blk)
+            {
+                let _ = ssd_cache.save_block(prefix_hash, &block_tokens, &payload);
+            }
+        }
+    }
+
+    /// Restores missing prefix KV blocks from SSD into GPU memory right before `schedule_next_iteration()`.
+    /// Pins existing RAM prefix blocks AND newly restored SSD blocks in `pinned_guards` (`ref_count >= 1`)
+    /// so `allocate_block_or_evict()` can never evict an ancestor block mid-restore.
+    fn restore_ssd_prefix_before_schedule(&mut self) -> Vec<u32> {
+        let Some(ssd_enabled) = self.ssd_cache.as_ref().map(|c| c.is_enabled()) else {
+            return Vec::new();
+        };
+        if !ssd_enabled {
+            return Vec::new();
+        }
+        let Some(prompt) = self
+            .scheduler
+            .peek_next_pending_prompt()
+            .map(|p| p.to_vec())
+        else {
+            return Vec::new();
+        };
+        let blk_sz = self.scheduler.kv_manager.gpu_allocator.block_size_tokens() as usize;
+        if blk_sz == 0 || prompt.len() <= blk_sz {
+            return Vec::new();
+        }
+
+        let ram_blocks = self.scheduler.kv_manager.ram_matched_full_blocks(&prompt);
+        if (ram_blocks + 1) * blk_sz >= prompt.len() {
+            return Vec::new();
+        }
+
+        // Guardrail 1: Pin all existing RAM prefix blocks first so empty `free_list` eviction
+        // during SSD restore can never evict `0..ram_blocks`.
+        let (mut pinned_guards, _) = match self
+            .scheduler
+            .kv_manager
+            .radix_cache
+            .match_prefix(&prompt, &mut self.scheduler.kv_manager.gpu_allocator)
+        {
+            Ok(res) => res,
+            Err(_) => return Vec::new(),
+        };
+
+        let hashes = compute_prefix_hashes(&prompt, blk_sz);
+        let total_needed_blocks = prompt.len().div_ceil(blk_sz);
+        let payload_len = self.executor.kv_block_payload_bytes(&self.descriptor);
+
+        for (blk_idx, &prefix_hash) in hashes.iter().enumerate().skip(pinned_guards.len()) {
+            if (blk_idx + 1) * blk_sz >= prompt.len() {
+                break;
+            }
+            let remaining_suffix = total_needed_blocks.saturating_sub(blk_idx + 1);
+            if self
+                .scheduler
+                .kv_manager
+                .gpu_allocator
+                .num_available_blocks()
+                < 1 + remaining_suffix
+            {
+                break;
+            }
+
+            let chunk = &prompt[blk_idx * blk_sz..(blk_idx + 1) * blk_sz];
+            let Some(payload) = self
+                .ssd_cache
+                .as_ref()
+                .and_then(|c| c.load_block(prefix_hash, chunk, payload_len).ok().flatten())
+            else {
+                break;
+            };
+
+            let Ok(phys_blk) = self.scheduler.kv_manager.allocate_block_or_evict() else {
+                break;
+            };
+            pinned_guards.push(phys_blk);
+
+            if self
+                .executor
+                .import_kv_block_bytes(&self.descriptor, phys_blk, &payload)
+                .is_err()
+                || self
+                    .scheduler
+                    .kv_manager
+                    .insert_restored_prefix_block(
+                        &prompt[..(blk_idx + 1) * blk_sz],
+                        phys_blk,
+                        prefix_hash,
+                    )
+                    .is_err()
+            {
+                break;
+            }
+            self.ssd_cache_hit_blocks += 1;
+        }
+
+        pinned_guards
     }
 
     #[inline]
@@ -450,7 +740,12 @@ impl EngineRuntime {
         let rem_ctx = max_ctx.saturating_sub(pos + 1);
         let blk_sz = self.scheduler.kv_manager.gpu_allocator.block_size_tokens() as usize;
         let tail_free = ((pos + 1).div_ceil(blk_sz) * blk_sz).saturating_sub(pos + 1);
-        let alloc_free = self.scheduler.kv_manager.gpu_allocator.num_free_blocks() * blk_sz;
+        let alloc_free = self
+            .scheduler
+            .kv_manager
+            .gpu_allocator
+            .num_available_blocks()
+            * blk_sz;
         let free_kv = tail_free + alloc_free;
         15.min(rem_new).min(rem_ctx).min(free_kv)
     }
@@ -930,6 +1225,16 @@ impl EngineRuntime {
             active_streams.remove(&req_id);
             self.cleanup_request_spec_state(req_id);
         } else {
+            if let Some(ctx) = self.scheduler.context_tokens(req_id) {
+                let computed_len = pos + 1 + committed_bonus.len();
+                if let Ok(newly) = self
+                    .scheduler
+                    .kv_manager
+                    .commit_computed_prefix_returning_new(req_id, &ctx, computed_len)
+                {
+                    self.persist_newly_committed_blocks(newly);
+                }
+            }
             if let Some(dflash) = self.dflash_drafter.as_mut() {
                 dflash.record_pending_target_hidden(req_id, pos as u32, 1 + committed_bonus.len());
             }
@@ -970,9 +1275,20 @@ impl EngineRuntime {
         &mut self,
         active_streams: &mut HashMap<u64, ActiveStreamState>,
     ) -> bool {
-        let Some(batch) = self.scheduler.schedule_next_iteration().ok().flatten() else {
+        let pinned_guards = self.restore_ssd_prefix_before_schedule();
+        let schedule_res = self.scheduler.schedule_next_iteration();
+        for guard_blk in pinned_guards {
+            let _ = self
+                .scheduler
+                .kv_manager
+                .gpu_allocator
+                .free_block(guard_blk);
+        }
+        let Some(batch) = schedule_res.ok().flatten() else {
+            self.sync_radix_metrics();
             return false;
         };
+        self.sync_radix_metrics();
 
         let batch_size = batch.selective_batch.scheduled_req_ids.len();
         let single_decode_spec_active = batch_size == 1
@@ -984,8 +1300,11 @@ impl EngineRuntime {
                 || self.draft_model.is_some());
 
         if single_decode_spec_active && self.supports_linear_speculation() {
-            let (req_id, tok_offset, _num_toks, _) =
+            let (req_id, tok_offset, _num_toks, _, sched_start_pos) =
                 batch.selective_batch.attention_request_slices[0];
+            if let Some(state) = active_streams.get_mut(&req_id) {
+                state.start_pos = sched_start_pos;
+            }
             let current_input_tok = batch.selective_batch.flattened_input_tokens[tok_offset];
             if let Some(done) = self
                 .try_single_pass_linear_speculation(active_streams, req_id, current_input_tok)
@@ -1011,16 +1330,15 @@ impl EngineRuntime {
         let single_req_in_iteration = batch.selective_batch.attention_request_slices.len() == 1;
         let mut prefill_results: Vec<(u64, u32, bool)> = Vec::new();
 
-        for (req_id, tok_offset, num_toks, _is_prefill) in
+        for &(req_id, tok_offset, num_toks, is_prefill, sched_start_pos) in
             &batch.selective_batch.attention_request_slices
         {
             let should_emit = self
                 .scheduler
-                .will_emit_current_iteration_token(*req_id)
+                .will_emit_current_iteration_token(req_id)
                 .unwrap_or(false);
-            let request_state = active_streams.get_mut(req_id).map(|state| {
-                let prev_pos = state.start_pos;
-                state.start_pos += *num_toks;
+            let request_state = active_streams.get_mut(&req_id).map(|state| {
+                state.start_pos = sched_start_pos + num_toks;
                 (
                     state.tx.clone(),
                     state.temperature,
@@ -1028,22 +1346,22 @@ impl EngineRuntime {
                     state.top_k,
                     state.seed,
                     state.repetition_penalty,
-                    prev_pos,
+                    sched_start_pos,
                 )
             });
             let Some((_, temp, top_p, top_k, seed, rep_pen, start_pos)) = request_state else {
                 eprintln!("Vyom scheduler returned unknown request {req_id}; dropping it");
-                let _ = self.scheduler.abort_request(*req_id);
-                active_streams.remove(req_id);
+                let _ = self.scheduler.abort_request(req_id);
+                active_streams.remove(&req_id);
                 continue;
             };
 
-            let req_tokens = &batch.selective_batch.flattened_input_tokens
-                [*tok_offset..(*tok_offset + *num_toks)];
+            let req_tokens =
+                &batch.selective_batch.flattened_input_tokens[tok_offset..(tok_offset + num_toks)];
 
-            if req_tokens.len() > 1 {
+            if req_tokens.len() > 1 || (is_prefill && !should_emit) {
                 let prefix_plan = self.scheduler.kv_manager.build_deduplicated_prefill_layout(
-                    *req_id,
+                    req_id,
                     start_pos as u32,
                     req_tokens.len() as u32,
                     self.scheduler.max_blocks_per_cta,
@@ -1052,8 +1370,8 @@ impl EngineRuntime {
                     Ok(p) => p,
                     Err(err) => {
                         eprintln!("Vyom request {req_id} failed: {err}");
-                        let _ = self.scheduler.abort_request(*req_id);
-                        active_streams.remove(req_id);
+                        let _ = self.scheduler.abort_request(req_id);
+                        active_streams.remove(&req_id);
                         continue;
                     }
                 };
@@ -1062,7 +1380,7 @@ impl EngineRuntime {
                     .map(|i| (start_pos + i) as u32)
                     .collect();
                 let samp_cfg =
-                    self.make_sampling_config(*req_id, start_pos as u32, temp, top_p, top_k, seed);
+                    self.make_sampling_config(req_id, start_pos as u32, temp, top_p, top_k, seed);
                 match self
                     .executor
                     .forward_prefill_batch(
@@ -1075,38 +1393,38 @@ impl EngineRuntime {
                     .await
                 {
                     Ok(target_tok) => {
-                        if single_req_in_iteration && self.dflash_drafter.is_some() {
+                        if should_emit && single_req_in_iteration && self.dflash_drafter.is_some() {
                             dflash_captured_node =
-                                Some((*req_id, (start_pos + req_tokens.len() - 1) as u32));
+                                Some((req_id, (start_pos + req_tokens.len() - 1) as u32));
                         }
-                        prefill_results.push((*req_id, target_tok, should_emit));
+                        prefill_results.push((req_id, target_tok, should_emit));
                     }
                     Err(err) => {
                         eprintln!("Vyom prefill batch failed for request {req_id}: {err}");
-                        let _ = self.scheduler.abort_request(*req_id);
-                        active_streams.remove(req_id);
+                        let _ = self.scheduler.abort_request(req_id);
+                        active_streams.remove(&req_id);
                     }
                 }
             } else {
                 let input_token = req_tokens[0];
                 let position = start_pos as u32;
                 let samp_cfg =
-                    self.make_sampling_config(*req_id, position, temp, top_p, top_k, seed);
+                    self.make_sampling_config(req_id, position, temp, top_p, top_k, seed);
                 let out_idx = primary_outputs.len();
-                primary_outputs.push((*req_id, 0));
-                client_visible_tokens.insert(*req_id, should_emit);
-                decode_req_to_output_idx.insert(*req_id, out_idx);
-                decode_req_ids.push(*req_id);
+                primary_outputs.push((req_id, 0));
+                client_visible_tokens.insert(req_id, should_emit);
+                decode_req_to_output_idx.insert(req_id, out_idx);
+                decode_req_ids.push(req_id);
                 decode_tokens.push(input_token);
                 decode_positions.push(position);
                 if single_req_in_iteration && self.dflash_drafter.is_some() {
-                    dflash_captured_node = Some((*req_id, position));
+                    dflash_captured_node = Some((req_id, position));
                 }
                 decode_samplings.push(samp_cfg);
                 decode_rep_penalties.push(rep_pen);
                 if (rep_pen - 1.0).abs() > 1e-4 {
                     decode_histories
-                        .push(self.scheduler.context_tokens(*req_id).unwrap_or_default());
+                        .push(self.scheduler.context_tokens(req_id).unwrap_or_default());
                 } else {
                     decode_histories.push(Vec::new());
                 }
@@ -1187,11 +1505,27 @@ impl EngineRuntime {
             }
         }
 
+        let mut newly_committed_ssd = Vec::new();
+        for &req_id in &decode_req_ids {
+            if let (Some(ctx), Some(seq_len)) = (
+                self.scheduler.context_tokens(req_id),
+                self.scheduler.kv_manager.sequence_len(req_id),
+            ) && let Ok(newly) = self
+                .scheduler
+                .kv_manager
+                .commit_computed_prefix_returning_new(req_id, &ctx, seq_len as usize)
+            {
+                newly_committed_ssd.extend(newly);
+            }
+        }
+
         let mut disconnected_reqs = Vec::new();
         if let Ok((finished_primary, _)) = self
             .scheduler
             .commit_iteration_outputs(&primary_outputs, current_timestamp_us())
         {
+            newly_committed_ssd.extend(self.scheduler.take_newly_committed_prefix_blocks());
+            self.persist_newly_committed_blocks(newly_committed_ssd);
             for &(req_id, primary_tok) in &primary_outputs {
                 if client_visible_tokens.get(&req_id) == Some(&true)
                     && let Some(state) = active_streams.get(&req_id)

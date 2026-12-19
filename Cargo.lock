@@ -2262,7 +2262,9 @@ name = "vyom-kv"
 version = "0.3.0"
 dependencies = [
  "bytemuck",
+ "ring",
  "serde",
+ "tempfile",
  "thiserror 1.0.69",
  "vyom-core",
 ]
@@ -2309,6 +2311,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tower",

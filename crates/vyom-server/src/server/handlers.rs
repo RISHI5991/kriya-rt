@@ -107,6 +107,20 @@ pub async fn metrics_handler(State(handle): State<ServerHandle>) -> impl IntoRes
     } else {
         0
     };
+    let radix_hit_tokens = handle
+        .metrics
+        .radix_prefix_hits_tokens
+        .load(Ordering::Relaxed);
+    let radix_total_prompt_tokens = handle
+        .metrics
+        .radix_prefix_total_prompt_tokens
+        .load(Ordering::Relaxed);
+    let radix_hit_ratio = if radix_total_prompt_tokens == 0 {
+        0.0
+    } else {
+        (radix_hit_tokens as f64) / (radix_total_prompt_tokens as f64)
+    };
+    let ssd_hit_blocks = handle.metrics.ssd_cache_hit_blocks.load(Ordering::Relaxed);
     let metrics_text = format!(
         "# HELP vyom_engine_info Engine metadata\n\
          # TYPE vyom_engine_info gauge\n\
@@ -131,8 +145,26 @@ pub async fn metrics_handler(State(handle): State<ServerHandle>) -> impl IntoRes
          vyom_rejected_requests_total {}\n\
          # HELP vyom_pipeline_depth2_active Depth-2 Lookahead pipelining flag\n\
          # TYPE vyom_pipeline_depth2_active gauge\n\
-         vyom_pipeline_depth2_active {}\n",
-        uptime, active, total_reqs, total_prompt, total_emitted, rejected, depth2_active
+         vyom_pipeline_depth2_active {}\n\
+         # HELP vyom_radix_cache_hit_tokens_total Total prompt tokens served from the Radix prefix cache\n\
+         # TYPE vyom_radix_cache_hit_tokens_total counter\n\
+         vyom_radix_cache_hit_tokens_total {}\n\
+         # HELP vyom_radix_cache_hit_ratio Ratio of prompt tokens served from the Radix prefix cache\n\
+         # TYPE vyom_radix_cache_hit_ratio gauge\n\
+         vyom_radix_cache_hit_ratio {:.6}\n\
+         # HELP vyom_ssd_cache_hit_blocks_total Total KV cache blocks restored from persistent SSD prefix cache\n\
+         # TYPE vyom_ssd_cache_hit_blocks_total counter\n\
+         vyom_ssd_cache_hit_blocks_total {}\n",
+        uptime,
+        active,
+        total_reqs,
+        total_prompt,
+        total_emitted,
+        rejected,
+        depth2_active,
+        radix_hit_tokens,
+        radix_hit_ratio,
+        ssd_hit_blocks
     );
     (
         [(

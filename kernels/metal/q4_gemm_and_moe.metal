@@ -3418,6 +3418,131 @@ kernel void q4_aligned_decode_gemv_sub8_accumulate_4row(
     }
 }
 
+/// 8-Lanes-Per-Block 4-Row Coalesced Aligned Q4 Routed Expert GEMV.
+/// Grid: `(out_dim.div_ceil(16), num_active_experts, num_tokens)`, Threads: `(128, 1, 1)`.
+/// Eliminates the legacy 32-iteration scalar byte loop via coalesced `uint4` BF16 activation
+/// loads and `uint` weight word reads shared across 4 output rows per SIMDgroup.
+kernel void q4_aligned_routed_moe_gemv_sub8(
+    device const ScaledAlignedQ4Block* expert_weights       [[buffer(0)]],
+    device const ushort2*              expert_scales_biases [[buffer(1)]],
+    device const ushort*               input_x              [[buffer(2)]],
+    device const uint*                 selected_experts     [[buffer(3)]],
+    device ushort*                     expert_outputs       [[buffer(4)]],
+    constant RoutedExpertGemvParams&   params               [[buffer(5)]],
+    constant uint&                     input_is_per_slot    [[buffer(6)]],
+    uint3                              tgp_pos              [[threadgroup_position_in_grid]],
+    uint                               simd_id              [[simdgroup_index_in_threadgroup]],
+    uint                               simd_lane            [[thread_index_in_simdgroup]]
+) {
+    const uint row0     = tgp_pos.x * 16u + simd_id * 4u;
+    const uint slot_idx = tgp_pos.y;
+    const uint tok_idx  = tgp_pos.z;
+
+    if (row0 >= params.out_dim || slot_idx >= params.num_active_experts || tok_idx >= params.num_tokens) {
+        return;
+    }
+
+    const uint row1 = row0 + 1u;
+    const uint row2 = row0 + 2u;
+    const uint row3 = row0 + 3u;
+    const bool has_r1 = (row1 < params.out_dim);
+    const bool has_r2 = (row2 < params.out_dim);
+    const bool has_r3 = (row3 < params.out_dim);
+
+    const uint assign_idx      = tok_idx * params.num_active_experts + slot_idx;
+    const uint expert_id       = selected_experts[assign_idx];
+    const uint num_blocks      = params.num_k_blocks;
+    const uint expert_blk_base = expert_id * params.expert_stride_blks;
+
+    device const ScaledAlignedQ4Block* r0_w  = expert_weights + expert_blk_base + (row0 * num_blocks);
+    device const ushort2*              r0_sb = expert_scales_biases + expert_blk_base + (row0 * num_blocks);
+    device const ScaledAlignedQ4Block* r1_w  = has_r1 ? (expert_weights + expert_blk_base + (row1 * num_blocks)) : r0_w;
+    device const ushort2*              r1_sb = has_r1 ? (expert_scales_biases + expert_blk_base + (row1 * num_blocks)) : r0_sb;
+    device const ScaledAlignedQ4Block* r2_w  = has_r2 ? (expert_weights + expert_blk_base + (row2 * num_blocks)) : r0_w;
+    device const ushort2*              r2_sb = has_r2 ? (expert_scales_biases + expert_blk_base + (row2 * num_blocks)) : r0_sb;
+    device const ScaledAlignedQ4Block* r3_w  = has_r3 ? (expert_weights + expert_blk_base + (row3 * num_blocks)) : r0_w;
+    device const ushort2*              r3_sb = has_r3 ? (expert_scales_biases + expert_blk_base + (row3 * num_blocks)) : r0_sb;
+
+    const uint x_offset = (input_is_per_slot != 0u)
+        ? (assign_idx * params.in_dim)
+        : (tok_idx * params.in_dim);
+    device const ushort* x_ptr_base = input_x + x_offset;
+
+    const uint blk_in_step = simd_lane >> 3u;
+    const uint sub_lane    = simd_lane & 7u;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    if (has_r3) {
+        for (uint blk_idx = blk_in_step; blk_idx < num_blocks; blk_idx += 4u) {
+            uint4 x_vec = *reinterpret_cast<device const uint4*>(x_ptr_base + (blk_idx * 64u + sub_lane * 8u));
+            float x0 = as_type<float>((x_vec.x & 0xFFFFu) << 16u);
+            float x1 = as_type<float>(x_vec.x & 0xFFFF0000u);
+            float x2 = as_type<float>((x_vec.y & 0xFFFFu) << 16u);
+            float x3 = as_type<float>(x_vec.y & 0xFFFF0000u);
+            float x4 = as_type<float>((x_vec.z & 0xFFFFu) << 16u);
+            float x5 = as_type<float>(x_vec.z & 0xFFFF0000u);
+            float x6 = as_type<float>((x_vec.w & 0xFFFFu) << 16u);
+            float x7 = as_type<float>(x_vec.w & 0xFFFF0000u);
+            float sum_x = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+
+            uint w0 = reinterpret_cast<device const uint*>(r0_w + blk_idx)[sub_lane];
+            uint w1 = reinterpret_cast<device const uint*>(r1_w + blk_idx)[sub_lane];
+            uint w2 = reinterpret_cast<device const uint*>(r2_w + blk_idx)[sub_lane];
+            uint w3 = reinterpret_cast<device const uint*>(r3_w + blk_idx)[sub_lane];
+
+            ushort2 sb0 = r0_sb[blk_idx];
+            ushort2 sb1 = r1_sb[blk_idx];
+            ushort2 sb2 = r2_sb[blk_idx];
+            ushort2 sb3 = r3_sb[blk_idx];
+
+            float qx0 = fma(float(w0 & 0x0Fu), x0, fma(float((w0 >> 4u) & 0x0Fu), x1, fma(float((w0 >> 8u) & 0x0Fu), x2, fma(float((w0 >> 12u) & 0x0Fu), x3, fma(float((w0 >> 16u) & 0x0Fu), x4, fma(float((w0 >> 20u) & 0x0Fu), x5, fma(float((w0 >> 24u) & 0x0Fu), x6, float((w0 >> 28u) & 0x0Fu) * x7)))))));
+            float qx1 = fma(float(w1 & 0x0Fu), x0, fma(float((w1 >> 4u) & 0x0Fu), x1, fma(float((w1 >> 8u) & 0x0Fu), x2, fma(float((w1 >> 12u) & 0x0Fu), x3, fma(float((w1 >> 16u) & 0x0Fu), x4, fma(float((w1 >> 20u) & 0x0Fu), x5, fma(float((w1 >> 24u) & 0x0Fu), x6, float((w1 >> 28u) & 0x0Fu) * x7)))))));
+            float qx2 = fma(float(w2 & 0x0Fu), x0, fma(float((w2 >> 4u) & 0x0Fu), x1, fma(float((w2 >> 8u) & 0x0Fu), x2, fma(float((w2 >> 12u) & 0x0Fu), x3, fma(float((w2 >> 16u) & 0x0Fu), x4, fma(float((w2 >> 20u) & 0x0Fu), x5, fma(float((w2 >> 24u) & 0x0Fu), x6, float((w2 >> 28u) & 0x0Fu) * x7)))))));
+            float qx3 = fma(float(w3 & 0x0Fu), x0, fma(float((w3 >> 4u) & 0x0Fu), x1, fma(float((w3 >> 8u) & 0x0Fu), x2, fma(float((w3 >> 12u) & 0x0Fu), x3, fma(float((w3 >> 16u) & 0x0Fu), x4, fma(float((w3 >> 20u) & 0x0Fu), x5, fma(float((w3 >> 24u) & 0x0Fu), x6, float((w3 >> 28u) & 0x0Fu) * x7)))))));
+
+            acc0 += fma(qx0, bf16_to_f32(sb0.x), sum_x * bf16_to_f32(sb0.y));
+            acc1 += fma(qx1, bf16_to_f32(sb1.x), sum_x * bf16_to_f32(sb1.y));
+            acc2 += fma(qx2, bf16_to_f32(sb2.x), sum_x * bf16_to_f32(sb2.y));
+            acc3 += fma(qx3, bf16_to_f32(sb3.x), sum_x * bf16_to_f32(sb3.y));
+        }
+    } else {
+        for (uint blk_idx = blk_in_step; blk_idx < num_blocks; blk_idx += 4u) {
+            uint4 x_vec = *reinterpret_cast<device const uint4*>(x_ptr_base + (blk_idx * 64u + sub_lane * 8u));
+            float sum_qx, sum_x;
+            uint w0 = reinterpret_cast<device const uint*>(r0_w + blk_idx)[sub_lane];
+            q4_sub8_dot_1row(w0, x_vec, sum_qx, sum_x);
+            ushort2 sb0 = r0_sb[blk_idx];
+            acc0 += fma(sum_qx, bf16_to_f32(sb0.x), sum_x * bf16_to_f32(sb0.y));
+            if (has_r1) {
+                uint w1 = reinterpret_cast<device const uint*>(r1_w + blk_idx)[sub_lane];
+                q4_sub8_dot_1row(w1, x_vec, sum_qx, sum_x);
+                ushort2 sb1 = r1_sb[blk_idx];
+                acc1 += fma(sum_qx, bf16_to_f32(sb1.x), sum_x * bf16_to_f32(sb1.y));
+            }
+            if (has_r2) {
+                uint w2 = reinterpret_cast<device const uint*>(r2_w + blk_idx)[sub_lane];
+                q4_sub8_dot_1row(w2, x_vec, sum_qx, sum_x);
+                ushort2 sb2 = r2_sb[blk_idx];
+                acc2 += fma(sum_qx, bf16_to_f32(sb2.x), sum_x * bf16_to_f32(sb2.y));
+            }
+        }
+    }
+
+    float res0 = simd_sum(acc0);
+    float res1 = has_r1 ? simd_sum(acc1) : 0.0f;
+    float res2 = has_r2 ? simd_sum(acc2) : 0.0f;
+    float res3 = has_r3 ? simd_sum(acc3) : 0.0f;
+
+    if (simd_lane == 0u) {
+        const uint out_base = assign_idx * params.out_dim;
+        expert_outputs[out_base + row0] = f32_to_bf16(res0);
+        if (has_r1) expert_outputs[out_base + row1] = f32_to_bf16(res1);
+        if (has_r2) expert_outputs[out_base + row2] = f32_to_bf16(res2);
+        if (has_r3) expert_outputs[out_base + row3] = f32_to_bf16(res3);
+    }
+}
+
 /// 8-Lanes-Per-Block 2-Channel Fused Aligned Gate+Up+SwiGLU Decode GEMV Kernel.
 kernel void q4_aligned_decode_gate_up_swiglu_gemv_sub8_2chan(
     device const ScaledAlignedQ4Block* gate_weights      [[buffer(0)]],

@@ -8896,3 +8896,403 @@ async fn test_step4c_target_hidden_capture_hook_exactness() {
         "distinct target layers must record distinct residuals"
     );
 }
+
+#[test]
+fn test_step5c_deltanet_int8_snapshot_restore_parity_and_gqa_zero_bytes() {
+    use vyom_core::descriptor::{
+        ActivationVariant, AttentionMaskVariant, ChannelMixerDescriptor, LayerDescriptor,
+        ModelArchDescriptor, NormVariant, PhaseRoutingPolicy, PositionalEncoding,
+        SequenceMixerDescriptor,
+    };
+
+    let Some(_device) = require_metal_device() else {
+        return;
+    };
+
+    // 1. Pure-GQA models MUST allocate 0 snapshot slots / 0 bytes and fail closed if snapshot invoked.
+    let gqa_desc = miniature_dense_gqa_descriptor();
+    let mut gqa_exec =
+        vyom_metal::encoder::MetalExecutor::new(&gqa_desc, workspace_kernels_dir(), None, 16, 16)
+            .expect("GQA executor");
+    assert_eq!(gqa_exec.recurrent_snapshot_slots, 0);
+    assert!(gqa_exec.recurrent_snapshot_i8_buf.is_none());
+    assert!(gqa_exec.recurrent_snapshot_scales_buf.is_none());
+    assert!(
+        gqa_exec
+            .snapshot_recurrent_state_to_slot(&gqa_desc, 0)
+            .is_err()
+    );
+
+    // 2. Hybrid GDN + GQA descriptor: layers 0 and 2 are GatedDeltaNet, layer 1 is GQA.
+    let rms = NormVariant::RmsNorm {
+        eps: 1e-6,
+        zero_centered_unit_offset: false,
+    };
+    let gdn_mixer = SequenceMixerDescriptor::GatedDeltaNetRecurrence {
+        num_heads: 4,
+        head_key_dim: 128,
+        head_val_dim: 64,
+        short_conv_kernel_size: 4,
+    };
+    let gqa_mixer = SequenceMixerDescriptor::GroupedQueryAttention {
+        num_q_heads: 4,
+        num_kv_heads: 2,
+        head_dim: 64,
+        pos_encoding: PositionalEncoding::RoPE {
+            theta: 10_000.0,
+            rotary_dim: 64,
+            interleaved: false,
+            scaling_factor: 1.0,
+        },
+        mask_variant: AttentionMaskVariant::Causal,
+        qk_norm: None,
+        qkv_bias: false,
+        attn_logit_softcap: None,
+        split_k_decode_threshold: 128,
+    };
+    let mlp = ChannelMixerDescriptor::DenseMlp {
+        intermediate_size: 128,
+        activation: ActivationVariant::SwiGLU,
+        use_bias: false,
+    };
+    let hybrid_desc = ModelArchDescriptor {
+        family: "qwen3_moe_hybrid".into(),
+        model_name: "miniature-gdn-hybrid".into(),
+        vocab_size: 64,
+        hidden_size: 256,
+        max_position_embeddings: 256,
+        weight_dtype: vyom_core::tensor::DType::Q4Group64,
+        tie_word_embeddings: true,
+        final_norm: rms,
+        final_logit_softcap: None,
+        attn_output_gate: None,
+        phase_policy: PhaseRoutingPolicy::default(),
+        layers: vec![
+            LayerDescriptor {
+                layer_idx: 0,
+                attn_norm: rms,
+                seq_mixer: gdn_mixer,
+                post_attn_norm: None,
+                ffn_norm: rms,
+                channel_mixer: mlp,
+                post_ffn_norm: None,
+            },
+            LayerDescriptor {
+                layer_idx: 1,
+                attn_norm: rms,
+                seq_mixer: gqa_mixer,
+                post_attn_norm: None,
+                ffn_norm: rms,
+                channel_mixer: mlp,
+                post_ffn_norm: None,
+            },
+            LayerDescriptor {
+                layer_idx: 2,
+                attn_norm: rms,
+                seq_mixer: gdn_mixer,
+                post_attn_norm: None,
+                ffn_norm: rms,
+                channel_mixer: mlp,
+                post_ffn_norm: None,
+            },
+        ],
+    };
+
+    let mut exec = vyom_metal::encoder::MetalExecutor::new(
+        &hybrid_desc,
+        workspace_kernels_dir(),
+        None,
+        16,
+        16,
+    )
+    .expect("hybrid GDN executor");
+    assert!(exec.recurrent_snapshot_slots >= 8);
+    let i8_buf_len = exec
+        .recurrent_snapshot_i8_buf
+        .as_ref()
+        .expect("i8 snapshot buffer allocated")
+        .length();
+    let scales_buf_len = exec
+        .recurrent_snapshot_scales_buf
+        .as_ref()
+        .expect("scales snapshot buffer allocated")
+        .length();
+    let num_rows = 4 * 64usize; // num_heads * head_val_dim
+    let key_dim = 128usize;
+    let elems_per_layer = num_rows * key_dim;
+    let fp32_bytes_per_slot = 2 * elems_per_layer * std::mem::size_of::<f32>();
+    // Confirm 4x storage reduction per slot in i8 buffer (exact per-layer 256B-aligned size)
+    assert_eq!(
+        i8_buf_len,
+        (exec.recurrent_snapshot_slots as u64) * ((fp32_bytes_per_slot / 4) as u64)
+    );
+    assert!(scales_buf_len > 0);
+
+    // 3. Populate live FP32 state at exact gated_deltanet_recurrent_step offsets (layers 0 and 2)
+    let mut expected_l0 = vec![0.0f32; elems_per_layer];
+    let mut expected_l2 = vec![0.0f32; elems_per_layer];
+    for r in 0..num_rows {
+        for d in 0..key_dim {
+            if r == 7 {
+                // Keep row 7 strictly zero to verify zero-scale safety
+                continue;
+            }
+            let row_scale = if r % 2 == 0 { 0.25 } else { 3.5 };
+            expected_l0[r * key_dim + d] =
+                (((r * 17 + d * 13) % 97) as f32 - 48.0) / 48.0 * row_scale;
+            expected_l2[r * key_dim + d] =
+                (((r * 23 + d * 7) % 89) as f32 - 44.0) / 44.0 * (row_scale * 0.5);
+        }
+    }
+
+    let live_ptr = exec.recurrent_state_buf.contents() as *mut f32;
+    let l0_elem_off = 0usize;
+    let l2_elem_off = 2 * 32 * 128 * 128;
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            expected_l0.as_ptr(),
+            live_ptr.add(l0_elem_off),
+            elems_per_layer,
+        );
+        std::ptr::copy_nonoverlapping(
+            expected_l2.as_ptr(),
+            live_ptr.add(l2_elem_off),
+            elems_per_layer,
+        );
+    }
+
+    // Connect with PagedKvCacheManager bounded slot pool & snapshot into slot_id
+    let mut kv_mgr = vyom_kv::bsr_paged::PagedKvCacheManager::new_with_recurrent_slots(
+        8,
+        0,
+        4,
+        exec.recurrent_snapshot_slots,
+    );
+    let prefix_tokens: Vec<u32> = (1..=8).collect();
+    assert_eq!(kv_mgr.allocate_sequence(1, &prefix_tokens).unwrap(), 0);
+    kv_mgr
+        .commit_computed_prefix(1, &prefix_tokens, prefix_tokens.len())
+        .unwrap();
+    kv_mgr.free_sequence(1).unwrap();
+
+    let slot_id = kv_mgr
+        .recurrent_allocator
+        .allocate_slot()
+        .expect("free snapshot slot");
+    exec.snapshot_recurrent_state_to_slot(&hybrid_desc, slot_id)
+        .expect("GPU INT8 snapshot");
+    kv_mgr
+        .attach_recurrent_snapshot_slot(&prefix_tokens, slot_id)
+        .unwrap();
+
+    // Corrupt live FP32 state, look up Radix slot for extended prompt, and restore from GPU INT8
+    unsafe {
+        std::slice::from_raw_parts_mut(live_ptr.add(l0_elem_off), elems_per_layer).fill(999.0);
+        std::slice::from_raw_parts_mut(live_ptr.add(l2_elem_off), elems_per_layer).fill(-999.0);
+    }
+    let mut query_ext = prefix_tokens.clone();
+    query_ext.push(42);
+    let (matched_toks, found_slot) = kv_mgr
+        .lookup_prefix_recurrent_slot(&query_ext)
+        .expect("Radix snapshot lookup hit");
+    assert_eq!(matched_toks, 8);
+    assert_eq!(found_slot, slot_id);
+
+    exec.restore_recurrent_state_from_slot(&hybrid_desc, found_slot)
+        .expect("GPU INT8 restore");
+
+    let restored_l0 =
+        unsafe { std::slice::from_raw_parts(live_ptr.add(l0_elem_off), elems_per_layer) };
+    let restored_l2 =
+        unsafe { std::slice::from_raw_parts(live_ptr.add(l2_elem_off), elems_per_layer) };
+
+    let cos_l0 = cosine_similarity_f32(&expected_l0, restored_l0);
+    let cos_l2 = cosine_similarity_f32(&expected_l2, restored_l2);
+    assert!(cos_l0 > 0.999, "layer 0 INT8 restore cos={cos_l0}");
+    assert!(cos_l2 > 0.999, "layer 2 INT8 restore cos={cos_l2}");
+    for d in 0..key_dim {
+        assert_eq!(restored_l0[7 * key_dim + d], 0.0);
+        assert_eq!(restored_l2[7 * key_dim + d], 0.0);
+    }
+
+    // Out-of-bounds slot ID must fail closed
+    assert!(
+        exec.snapshot_recurrent_state_to_slot(&hybrid_desc, exec.recurrent_snapshot_slots)
+            .is_err()
+    );
+    assert!(
+        exec.restore_recurrent_state_from_slot(&hybrid_desc, exec.recurrent_snapshot_slots)
+            .is_err()
+    );
+
+    // Trigger Radix LRU eviction to confirm snapshot slot returns cleanly without leaking
+    let other_tokens: Vec<u32> = (101..=132).collect(); // 8 blocks
+    kv_mgr.allocate_sequence(2, &other_tokens).unwrap();
+    assert_eq!(
+        kv_mgr.recurrent_allocator.num_free_slots(),
+        exec.recurrent_snapshot_slots as usize
+    );
+}
+
+#[test]
+fn test_step5c_q4_aligned_routed_moe_gemv_sub8_parity() {
+    let Some(device) = require_metal_device() else {
+        return;
+    };
+    let queue = device.new_command_queue();
+    let mut cache = vyom_metal::encoder::MetalPipelineCache::from_shader_dir(
+        device.clone(),
+        workspace_kernels_dir(),
+    )
+    .unwrap();
+    let legacy_pso = cache.get_or_compile("q4_g64_routed_moe_gemv").unwrap();
+    let aligned_pso = cache
+        .get_or_compile("q4_aligned_routed_moe_gemv_sub8")
+        .unwrap();
+
+    let num_tokens = 3u32;
+    let num_total_experts = 8u32;
+    let num_active_experts = 4u32;
+    let out_dim = 130u32; // Non-multiple of 4 & 16 to cover 4-row fast path + tail path
+    let in_dim = 256u32;
+    let num_k_blocks = in_dim / 64;
+    let expert_stride_blks = out_dim * num_k_blocks;
+
+    let total_blocks = (num_total_experts * expert_stride_blks) as usize;
+    let source_weights: Vec<f32> = (0..(total_blocks * 64))
+        .map(|i| (((i * 13 + 5) % 41) as f32 - 20.0) * 0.02)
+        .collect();
+    let legacy_blocks = vyom_core::quantizer::quantize_f32_to_q4_group64(&source_weights).unwrap();
+    let (aligned_qs, aligned_sb) = vyom_core::tensor::BlockQ4Group64::split_slice(&legacy_blocks);
+
+    let selected_experts: Vec<u32> = vec![
+        0, 3, 5, 7, // token 0
+        7, 2, 0, 4, // token 1
+        1, 6, 3, 2, // token 2
+    ];
+
+    let shared = MTLResourceOptions::StorageModeShared;
+    let legacy_w_buf = device.new_buffer_with_data(
+        legacy_blocks.as_ptr() as *const _,
+        std::mem::size_of_val(legacy_blocks.as_slice()) as u64,
+        shared,
+    );
+    let aligned_w_buf = device.new_buffer_with_data(
+        aligned_qs.as_ptr() as *const _,
+        std::mem::size_of_val(aligned_qs.as_slice()) as u64,
+        shared,
+    );
+    let aligned_sb_buf = device.new_buffer_with_data(
+        aligned_sb.as_ptr() as *const _,
+        std::mem::size_of_val(aligned_sb.as_slice()) as u64,
+        shared,
+    );
+    let experts_buf = device.new_buffer_with_data(
+        selected_experts.as_ptr() as *const _,
+        std::mem::size_of_val(selected_experts.as_slice()) as u64,
+        shared,
+    );
+
+    let params = vyom_metal::encoder::RoutedExpertGemvParams {
+        num_tokens,
+        num_active_experts,
+        out_dim,
+        in_dim,
+        num_k_blocks,
+        expert_stride_blks,
+    };
+    let out_elems = (num_tokens * num_active_experts * out_dim) as usize;
+    let legacy_out_buf = device.new_buffer((out_elems * 2) as u64, shared);
+    let aligned_out_buf = device.new_buffer((out_elems * 2) as u64, shared);
+
+    for input_is_per_slot in [0u32, 1u32] {
+        let x_rows = if input_is_per_slot == 0 {
+            num_tokens as usize
+        } else {
+            (num_tokens * num_active_experts) as usize
+        };
+        let x_bf16: Vec<u16> = (0..(x_rows * in_dim as usize))
+            .map(|i| {
+                vyom_core::quantizer::f32_to_bf16_bits((((i * 19 + 3) % 29) as f32 - 14.0) * 0.05)
+            })
+            .collect();
+        let x_buf = device.new_buffer_with_data(
+            x_bf16.as_ptr() as *const _,
+            (x_bf16.len() * 2) as u64,
+            shared,
+        );
+
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+
+        enc.set_compute_pipeline_state(&legacy_pso);
+        enc.set_buffer(0, Some(&legacy_w_buf), 0);
+        enc.set_buffer(1, Some(&x_buf), 0);
+        enc.set_buffer(2, Some(&experts_buf), 0);
+        enc.set_buffer(3, Some(&legacy_out_buf), 0);
+        enc.set_bytes(
+            4,
+            std::mem::size_of::<vyom_metal::encoder::RoutedExpertGemvParams>() as u64,
+            &params as *const _ as *const _,
+        );
+        enc.set_bytes(5, 4, &input_is_per_slot as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(
+                out_dim.div_ceil(4) as u64,
+                num_active_experts as u64,
+                num_tokens as u64,
+            ),
+            MTLSize::new(128, 1, 1),
+        );
+
+        enc.set_compute_pipeline_state(&aligned_pso);
+        enc.set_buffer(0, Some(&aligned_w_buf), 0);
+        enc.set_buffer(1, Some(&aligned_sb_buf), 0);
+        enc.set_buffer(2, Some(&x_buf), 0);
+        enc.set_buffer(3, Some(&experts_buf), 0);
+        enc.set_buffer(4, Some(&aligned_out_buf), 0);
+        enc.set_bytes(
+            5,
+            std::mem::size_of::<vyom_metal::encoder::RoutedExpertGemvParams>() as u64,
+            &params as *const _ as *const _,
+        );
+        enc.set_bytes(6, 4, &input_is_per_slot as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(
+                out_dim.div_ceil(16) as u64,
+                num_active_experts as u64,
+                num_tokens as u64,
+            ),
+            MTLSize::new(128, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let legacy_raw = unsafe {
+            std::slice::from_raw_parts(legacy_out_buf.contents() as *const u16, out_elems)
+        };
+        let aligned_raw = unsafe {
+            std::slice::from_raw_parts(aligned_out_buf.contents() as *const u16, out_elems)
+        };
+        let legacy_f32: Vec<f32> = legacy_raw
+            .iter()
+            .map(|&b| vyom_core::quantizer::bf16_bits_to_f32(b))
+            .collect();
+        let aligned_f32: Vec<f32> = aligned_raw
+            .iter()
+            .map(|&b| vyom_core::quantizer::bf16_bits_to_f32(b))
+            .collect();
+
+        let cos = cosine_similarity_f32(&legacy_f32, &aligned_f32);
+        let max_err = legacy_f32
+            .iter()
+            .zip(aligned_f32.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            cos > 0.9999 && max_err < 0.05,
+            "q4_aligned_routed_moe_gemv_sub8 parity failed (input_is_per_slot={input_is_per_slot}): cos={cos}, max_err={max_err}"
+        );
+    }
+}

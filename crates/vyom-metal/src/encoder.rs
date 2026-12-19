@@ -300,6 +300,15 @@ pub struct DeltaNetParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+pub struct DeltaNetSnapshotParams {
+    pub num_rows: u32,
+    pub head_key_dim: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 pub struct ActivationParams {
     pub num_elements: u32,
     pub variant: u32,
@@ -1941,11 +1950,17 @@ pub struct MetalExecutor {
     pub kv_cache_v_scales_buf: Buffer,
     pub layer_kv_scales_stride_bytes: u64,
     pub kv_num_layers: usize,
+    pub num_kv_blocks: u32,
     pub raw_layer_kv_elems: usize,
     pub partial_attn_out_buf: Buffer,
     pub partial_attn_lse_buf: Buffer,
     pub tile_split_idx_buf: Buffer,
     pub recurrent_state_buf: Buffer,
+    pub recurrent_snapshot_i8_buf: Option<Buffer>,
+    pub recurrent_snapshot_scales_buf: Option<Buffer>,
+    pub recurrent_snapshot_slots: u32,
+    recurrent_snapshot_slot_i8_stride: u64,
+    recurrent_snapshot_slot_scales_stride: u64,
     pub alpha_decay_buf: Buffer,
     pub beta_lr_buf: Buffer,
     pub logits_buf: Buffer,
@@ -2005,6 +2020,21 @@ pub struct MetalExecutor {
     pub use_native_fp16: bool,
 }
 
+struct RecurrentLayerSnapshotSpan {
+    layer_idx: usize,
+    num_rows: u32,
+    head_key_dim: u32,
+    i8_offset: u64,
+    scales_offset: u64,
+}
+
+struct RecurrentSnapshotLayout {
+    num_slots: u32,
+    slot_i8_stride: u64,
+    slot_scales_stride: u64,
+    layers: Vec<RecurrentLayerSnapshotSpan>,
+}
+
 impl MetalExecutor {
     pub fn new<P: AsRef<Path>>(
         descriptor: &ModelArchDescriptor,
@@ -2021,6 +2051,28 @@ impl MetalExecutor {
             block_size_tokens,
             false,
             false,
+            false,
+        )
+    }
+
+    /// Creates a synthetic/test executor directly in BF16 or INT8 KV precision without reallocating.
+    pub fn new_with_kv_quant<P: AsRef<Path>>(
+        descriptor: &ModelArchDescriptor,
+        shader_dir: P,
+        checkpoint_dir: Option<&Path>,
+        num_kv_blocks: u32,
+        block_size_tokens: u32,
+        kv_quant_int8: bool,
+    ) -> Result<Self, MetalError> {
+        Self::new_internal(
+            descriptor,
+            shader_dir,
+            checkpoint_dir,
+            num_kv_blocks,
+            block_size_tokens,
+            false,
+            false,
+            kv_quant_int8,
         )
     }
 
@@ -2042,6 +2094,29 @@ impl MetalExecutor {
             block_size_tokens,
             true,
             false,
+            false,
+        )
+    }
+
+    /// Creates a production executor directly in BF16 or INT8 KV precision without transient
+    /// BF16 KV allocation before switching to INT8.
+    pub fn new_production_with_kv_quant<P: AsRef<Path>>(
+        descriptor: &ModelArchDescriptor,
+        shader_dir: P,
+        checkpoint_dir: &Path,
+        num_kv_blocks: u32,
+        block_size_tokens: u32,
+        kv_quant_int8: bool,
+    ) -> Result<Self, MetalError> {
+        Self::new_internal(
+            descriptor,
+            shader_dir,
+            Some(checkpoint_dir),
+            num_kv_blocks,
+            block_size_tokens,
+            true,
+            false,
+            kv_quant_int8,
         )
     }
 
@@ -2063,9 +2138,266 @@ impl MetalExecutor {
             block_size_tokens,
             true,
             true,
+            false,
         )
     }
 
+    /// Queries Metal's `recommendedMaxWorkingSetSize` on the system default GPU.
+    pub fn recommended_working_set_bytes() -> u64 {
+        Device::system_default()
+            .map(|d| d.recommended_max_working_set_size())
+            .unwrap_or(0)
+    }
+
+    fn executor_dim_bounds(
+        descriptor: &ModelArchDescriptor,
+    ) -> (usize, usize, usize, usize, usize, usize) {
+        let h = descriptor.hidden_size as usize;
+        let (max_q_dim, max_inter_dim, max_k_experts, max_kv_heads, max_head_dim) =
+            descriptor.layers.iter().fold(
+                (h, h, 1usize, 1usize, 0usize),
+                |(q_dim, inter_dim, active_experts, kv_heads, head_dim), layer| {
+                    let layer_q_dim = match layer.seq_mixer {
+                        SequenceMixerDescriptor::GroupedQueryAttention {
+                            num_q_heads,
+                            head_dim: hd,
+                            num_kv_heads,
+                            ..
+                        } => (
+                            (num_q_heads as usize) * (hd as usize),
+                            (hd as usize),
+                            (num_kv_heads as usize),
+                        ),
+                        SequenceMixerDescriptor::GatedDeltaNetRecurrence {
+                            num_heads,
+                            head_key_dim,
+                            head_val_dim,
+                            ..
+                        } => (
+                            (num_heads as usize)
+                                * ((head_key_dim as usize) * 2 + (head_val_dim as usize)),
+                            head_key_dim as usize,
+                            num_heads as usize,
+                        ),
+                    };
+                    let (layer_inter_dim, layer_active_experts) = match layer.channel_mixer {
+                        ChannelMixerDescriptor::DenseMlp {
+                            intermediate_size, ..
+                        } => (intermediate_size as usize, 1),
+                        ChannelMixerDescriptor::SparseMoE {
+                            expert_intermediate_size,
+                            shared_expert_intermediate_size,
+                            num_active_experts,
+                            ..
+                        } => (
+                            (expert_intermediate_size as usize)
+                                .max(shared_expert_intermediate_size.unwrap_or(0) as usize),
+                            num_active_experts as usize,
+                        ),
+                    };
+                    (
+                        q_dim.max(layer_q_dim.0),
+                        inter_dim.max(layer_inter_dim),
+                        active_experts.max(layer_active_experts),
+                        kv_heads.max(layer_q_dim.2),
+                        head_dim.max(layer_q_dim.1),
+                    )
+                },
+            );
+        (
+            h,
+            max_q_dim,
+            max_inter_dim,
+            max_k_experts,
+            max_kv_heads,
+            max_head_dim,
+        )
+    }
+
+    fn collect_rope_specs(descriptor: &ModelArchDescriptor) -> Vec<(f32, u32)> {
+        let mut rope_specs: Vec<(f32, u32)> = Vec::new();
+        for l in &descriptor.layers {
+            if let SequenceMixerDescriptor::GroupedQueryAttention {
+                pos_encoding:
+                    PositionalEncoding::RoPE {
+                        theta, rotary_dim, ..
+                    },
+                head_dim,
+                ..
+            } = &l.seq_mixer
+            {
+                let r_dim = if *rotary_dim > 0 {
+                    *rotary_dim
+                } else {
+                    *head_dim
+                };
+                if !rope_specs
+                    .iter()
+                    .any(|(t, d)| (t - *theta).abs() < 1e-2 && *d == r_dim)
+                {
+                    rope_specs.push((*theta, r_dim));
+                }
+            }
+        }
+        if rope_specs.is_empty() {
+            rope_specs.push((10_000.0, 64));
+        }
+        rope_specs
+    }
+
+    /// Computes per-slot INT8 Gated DeltaNet snapshot layout (`0` slots / `0` bytes for non-GDN models).
+    fn recurrent_snapshot_layout(descriptor: &ModelArchDescriptor) -> RecurrentSnapshotLayout {
+        let mut layers = Vec::new();
+        let mut i8_offset = 0u64;
+        let mut scales_offset = 0u64;
+        for (layer_idx, layer) in descriptor.layers.iter().enumerate() {
+            if let SequenceMixerDescriptor::GatedDeltaNetRecurrence {
+                num_heads,
+                head_key_dim,
+                head_val_dim,
+                ..
+            } = layer.seq_mixer
+            {
+                let num_rows = num_heads.saturating_mul(head_val_dim);
+                let i8_bytes =
+                    ((num_rows as u64 * head_key_dim as u64).div_ceil(256) * 256).max(256);
+                let scales_bytes = ((num_rows as u64 * 2).div_ceil(256) * 256).max(256);
+                layers.push(RecurrentLayerSnapshotSpan {
+                    layer_idx,
+                    num_rows,
+                    head_key_dim,
+                    i8_offset,
+                    scales_offset,
+                });
+                i8_offset = i8_offset.saturating_add(i8_bytes);
+                scales_offset = scales_offset.saturating_add(scales_bytes);
+            }
+        }
+        if layers.is_empty() {
+            return RecurrentSnapshotLayout {
+                num_slots: 0,
+                slot_i8_stride: 0,
+                slot_scales_stride: 0,
+                layers,
+            };
+        }
+        let per_slot_bytes = i8_offset.saturating_add(scales_offset).max(1);
+        let num_slots = ((128 * 1024 * 1024) / per_slot_bytes).clamp(8, 32) as u32;
+        RecurrentSnapshotLayout {
+            num_slots,
+            slot_i8_stride: i8_offset,
+            slot_scales_stride: scales_offset,
+            layers,
+        }
+    }
+
+    /// Estimates the exact pre-allocated activation, BSR, MoE, RoPE, tree-KV, and logits scratch
+    /// memory consumed by [`MetalExecutor`] so [`vyom_core::hardware::MemoryBudgetPlan`] budgets
+    /// KV capacity before allocating GPU buffers.
+    pub fn estimate_scratch_bytes(descriptor: &ModelArchDescriptor, max_context_hint: u32) -> u64 {
+        let max_batch_toks = (descriptor.phase_policy.prefill_chunk_size as usize).max(1);
+        let (h, max_q_dim, max_inter_dim, max_k_experts, max_kv_heads, max_head_dim) =
+            Self::executor_dim_bounds(descriptor);
+        let vocab_capped = descriptor.vocab_size as usize;
+        let num_layers = descriptor.layers.len().max(1);
+        let max_kv_dim = (max_kv_heads * max_head_dim.max(64)).max(1);
+        let max_q_heads = (max_q_dim / max_head_dim.max(1)).max(1);
+        let decode_and_logits_max_toks = max_batch_toks.min(64);
+        let deltanet_state_bytes = if descriptor.layers.iter().any(|l| {
+            matches!(
+                l.seq_mixer,
+                SequenceMixerDescriptor::GatedDeltaNetRecurrence { .. }
+            )
+        }) {
+            num_layers * 32 * 128 * 128 * std::mem::size_of::<f32>()
+        } else {
+            256
+        };
+        let rope_max_seq_len = max_context_hint
+            .max(4096)
+            .min(descriptor.max_position_embeddings.max(1));
+        let rope_bytes: usize = Self::collect_rope_specs(descriptor)
+            .into_iter()
+            .take(2)
+            .map(|(_, r_dim)| {
+                let half_rot = (r_dim / 2).max(1) as usize;
+                (rope_max_seq_len as usize) * half_rot * 2 * std::mem::size_of::<f32>()
+            })
+            .sum();
+
+        let sizes = [
+            max_batch_toks * 4,
+            max_batch_toks * 4,
+            (max_batch_toks + 1).max(2048) * 4,
+            65536 * 4,
+            max_batch_toks.max(2048) * 4,
+            max_batch_toks.max(4096) * std::mem::size_of::<CtaWorkTile>(),
+            64 * 64,
+            max_batch_toks * h * 2,
+            max_batch_toks * h * 2,
+            max_batch_toks * max_q_dim * 2,
+            max_batch_toks * max_kv_dim * 2,
+            max_batch_toks * max_kv_dim * 2,
+            max_batch_toks * max_q_dim * 2,
+            max_batch_toks * max_inter_dim * 2,
+            max_batch_toks * max_k_experts * max_inter_dim * 2,
+            max_batch_toks * max_k_experts * max_inter_dim * 2,
+            max_batch_toks * max_k_experts * max_inter_dim * 2,
+            max_batch_toks * 256 * 4,
+            max_batch_toks * max_k_experts * 4,
+            max_batch_toks * max_k_experts * 4,
+            256 * 4,
+            257 * 4,
+            max_batch_toks * max_k_experts * 4,
+            max_batch_toks * max_k_experts * 4,
+            max_batch_toks * max_k_experts * h * 2,
+            max_batch_toks * h * 2,
+            max_batch_toks.clamp(16, 32) * max_q_heads * 16 * max_head_dim.max(128) * 4,
+            max_batch_toks.clamp(16, 32) * max_q_heads * 16 * 4,
+            max_batch_toks.max(64) * 4,
+            deltanet_state_bytes,
+            decode_and_logits_max_toks * vocab_capped * 2,
+            16 * vocab_capped * 2,
+            (max_batch_toks * 4).max(64),
+            num_layers * 16 * max_kv_dim * 2,
+            num_layers * 16 * max_kv_dim * 2,
+            max_batch_toks * max_q_heads * 2,
+            (vocab_capped * 2).max(1024),
+            rope_bytes,
+        ];
+        let snap_layout = Self::recurrent_snapshot_layout(descriptor);
+        let recurrent_snapshot_bytes = (snap_layout.num_slots as u64).saturating_mul(
+            snap_layout
+                .slot_i8_stride
+                .saturating_add(snap_layout.slot_scales_stride),
+        );
+        sizes
+            .into_iter()
+            .map(|b| b.max(256) as u64)
+            .sum::<u64>()
+            .saturating_add(recurrent_snapshot_bytes)
+    }
+
+    fn precompile_int8_kv_kernels(
+        pipeline_cache: &mut MetalPipelineCache,
+    ) -> Result<(), MetalError> {
+        for k in [
+            "fused_qknorm_rope_and_kv_append_int8",
+            "bsr_paged_gqa_decode_stage1_int8",
+            "bsr_paged_gqa_prefill_stage1_int8",
+            "bsr_paged_gqa_verify_small_m_int8",
+            "bsr_paged_gqa_verify_small_m_stage1_int8_d64",
+            "bsr_paged_gqa_verify_small_m_stage1_int8_d128",
+            "bsr_paged_gqa_verify_small_m_stage1_int8_d256",
+            "bsr_paged_gqa_verify_small_m_reduce",
+            "scatter_accepted_kv_int8",
+        ] {
+            let _ = pipeline_cache.get_or_compile(k)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn new_internal<P: AsRef<Path>>(
         descriptor: &ModelArchDescriptor,
         shader_dir: P,
@@ -2074,6 +2406,7 @@ impl MetalExecutor {
         block_size_tokens: u32,
         production_mode: bool,
         streaming_mode: bool,
+        kv_quant_int8: bool,
     ) -> Result<Self, MetalError> {
         let device = Device::system_default().ok_or_else(|| {
             MetalError::DeviceInitFailed("No Apple Silicon Metal GPU found".into())
@@ -2188,6 +2521,7 @@ impl MetalExecutor {
             "moe_router_topk_and_histogram",
             "moe_router_prefix_scan_and_scatter",
             "q4_g64_routed_moe_gemv",
+            "q4_aligned_routed_moe_gemv_sub8",
             "moe_combine_routed_and_shared_bf16",
             "fused_qknorm_rope_and_kv_append",
             "bsr_paged_gqa_decode_stage1",
@@ -2207,6 +2541,8 @@ impl MetalExecutor {
             "scatter_accepted_kv_bf16",
             "scatter_accepted_kv_int8",
             "gated_deltanet_recurrent_step",
+            "snapshot_deltanet_state_int8",
+            "restore_deltanet_state_int8",
             "apply_rope_inplace",
             "fused_residual_add_rms_norm_bf16",
             "fused_gated_activation_bf16",
@@ -2239,58 +2575,8 @@ impl MetalExecutor {
         // model before the first request; that is especially harmful on an 8 GB
         // unified-memory machine.
         let max_batch_toks = (descriptor.phase_policy.prefill_chunk_size as usize).max(1);
-        let h = descriptor.hidden_size as usize;
-        let (max_q_dim, max_inter_dim, max_k_experts, max_kv_heads, max_head_dim) =
-            descriptor.layers.iter().fold(
-                (h, h, 1usize, 1usize, 0usize),
-                |(q_dim, inter_dim, active_experts, kv_heads, head_dim), layer| {
-                    let layer_q_dim = match layer.seq_mixer {
-                        SequenceMixerDescriptor::GroupedQueryAttention {
-                            num_q_heads,
-                            head_dim: hd,
-                            num_kv_heads,
-                            ..
-                        } => (
-                            (num_q_heads as usize) * (hd as usize),
-                            (hd as usize),
-                            (num_kv_heads as usize),
-                        ),
-                        SequenceMixerDescriptor::GatedDeltaNetRecurrence {
-                            num_heads,
-                            head_key_dim,
-                            head_val_dim,
-                            ..
-                        } => (
-                            (num_heads as usize)
-                                * ((head_key_dim as usize) * 2 + (head_val_dim as usize)),
-                            head_key_dim as usize,
-                            num_heads as usize,
-                        ),
-                    };
-                    let (layer_inter_dim, layer_active_experts) = match layer.channel_mixer {
-                        ChannelMixerDescriptor::DenseMlp {
-                            intermediate_size, ..
-                        } => (intermediate_size as usize, 1),
-                        ChannelMixerDescriptor::SparseMoE {
-                            expert_intermediate_size,
-                            shared_expert_intermediate_size,
-                            num_active_experts,
-                            ..
-                        } => (
-                            (expert_intermediate_size as usize)
-                                .max(shared_expert_intermediate_size.unwrap_or(0) as usize),
-                            num_active_experts as usize,
-                        ),
-                    };
-                    (
-                        q_dim.max(layer_q_dim.0),
-                        inter_dim.max(layer_inter_dim),
-                        active_experts.max(layer_active_experts),
-                        kv_heads.max(layer_q_dim.2),
-                        head_dim.max(layer_q_dim.1),
-                    )
-                },
-            );
+        let (h, max_q_dim, max_inter_dim, max_k_experts, max_kv_heads, max_head_dim) =
+            Self::executor_dim_bounds(descriptor);
         let vocab_capped = descriptor.vocab_size as usize;
         let num_layers = descriptor.layers.len().max(1);
 
@@ -2302,12 +2588,19 @@ impl MetalExecutor {
         let max_q_heads = (max_q_dim / max_head_dim.max(1)).max(1);
         let raw_layer_kv_elems =
             (num_kv_blocks as usize) * (block_size_tokens as usize) * max_kv_dim;
-        let raw_layer_kv_bytes = raw_layer_kv_elems * 2;
+        let elem_bytes = if kv_quant_int8 { 1usize } else { 2usize };
+        let raw_layer_kv_bytes = raw_layer_kv_elems * elem_bytes;
         let layer_kv_stride_bytes = (raw_layer_kv_bytes.div_ceil(256) * 256) as u64;
         let total_kv_bytes = (layer_kv_stride_bytes as usize) * num_layers;
         let raw_layer_scales_bytes =
             (num_kv_blocks as usize) * (block_size_tokens as usize) * max_kv_heads * 2;
         let layer_kv_scales_stride_bytes = (raw_layer_scales_bytes.div_ceil(256) * 256) as u64;
+        let initial_scales_bytes = if kv_quant_int8 {
+            Self::precompile_int8_kv_kernels(&mut pipeline_cache)?;
+            (layer_kv_scales_stride_bytes as usize) * num_layers
+        } else {
+            256
+        };
         let deltanet_state_bytes = if descriptor.layers.iter().any(|l| {
             matches!(
                 l.seq_mixer,
@@ -2317,6 +2610,23 @@ impl MetalExecutor {
             num_layers * 32 * 128 * 128 * std::mem::size_of::<f32>()
         } else {
             256
+        };
+        let snap_layout = Self::recurrent_snapshot_layout(descriptor);
+        let recurrent_snapshot_slots = snap_layout.num_slots;
+        let recurrent_snapshot_slot_i8_stride = snap_layout.slot_i8_stride;
+        let recurrent_snapshot_slot_scales_stride = snap_layout.slot_scales_stride;
+        let (recurrent_snapshot_i8_buf, recurrent_snapshot_scales_buf) = if recurrent_snapshot_slots
+            > 0
+        {
+            let i8_bytes = (recurrent_snapshot_slots as u64) * recurrent_snapshot_slot_i8_stride;
+            let scales_bytes =
+                (recurrent_snapshot_slots as u64) * recurrent_snapshot_slot_scales_stride;
+            (
+                Some(device.new_buffer(i8_bytes.max(256), shared)),
+                Some(device.new_buffer(scales_bytes.max(256), shared)),
+            )
+        } else {
+            (None, None)
         };
 
         let ones_f32 = vec![0.9f32; 256];
@@ -2338,33 +2648,7 @@ impl MetalExecutor {
             shared,
         );
 
-        let mut rope_specs: Vec<(f32, u32)> = Vec::new();
-        for l in &descriptor.layers {
-            if let SequenceMixerDescriptor::GroupedQueryAttention {
-                pos_encoding:
-                    PositionalEncoding::RoPE {
-                        theta, rotary_dim, ..
-                    },
-                head_dim,
-                ..
-            } = &l.seq_mixer
-            {
-                let r_dim = if *rotary_dim > 0 {
-                    *rotary_dim
-                } else {
-                    *head_dim
-                };
-                if !rope_specs
-                    .iter()
-                    .any(|(t, d)| (t - *theta).abs() < 1e-2 && *d == r_dim)
-                {
-                    rope_specs.push((*theta, r_dim));
-                }
-            }
-        }
-        if rope_specs.is_empty() {
-            rope_specs.push((10_000.0, 64));
-        }
+        let rope_specs = Self::collect_rope_specs(descriptor);
 
         // Bound precomputed RoPE tables to KV capacity (at least 4096 tokens, at most model limit).
         // Prevents >1 GB waste on models with 1M `max_position_embeddings` (e.g., Spark-X2.6).
@@ -2436,11 +2720,12 @@ impl MetalExecutor {
             kv_cache_k_buf: alloc(total_kv_bytes),
             kv_cache_v_buf: alloc(total_kv_bytes),
             layer_kv_stride_bytes,
-            kv_quant_int8: false,
-            kv_cache_k_scales_buf: alloc(256),
-            kv_cache_v_scales_buf: alloc(256),
+            kv_quant_int8,
+            kv_cache_k_scales_buf: alloc(initial_scales_bytes),
+            kv_cache_v_scales_buf: alloc(initial_scales_bytes),
             layer_kv_scales_stride_bytes,
             kv_num_layers: num_layers,
+            num_kv_blocks,
             raw_layer_kv_elems,
             partial_attn_out_buf: alloc(
                 max_batch_toks.clamp(16, 32) * max_q_heads * 16 * max_head_dim.max(128) * 4,
@@ -2449,6 +2734,11 @@ impl MetalExecutor {
             tile_split_idx_buf,
             split_k_splits_buf: alloc(max_batch_toks.max(64) * 4),
             recurrent_state_buf: alloc(deltanet_state_bytes),
+            recurrent_snapshot_i8_buf,
+            recurrent_snapshot_scales_buf,
+            recurrent_snapshot_slots,
+            recurrent_snapshot_slot_i8_stride,
+            recurrent_snapshot_slot_scales_stride,
             alpha_decay_buf,
             beta_lr_buf,
             logits_buf: alloc(decode_and_logits_max_toks * vocab_capped * 2),
@@ -2643,24 +2933,333 @@ impl MetalExecutor {
                 (self.layer_kv_scales_stride_bytes * (self.kv_num_layers as u64)).max(256);
             self.kv_cache_k_scales_buf = self.device.new_buffer(total_scales_bytes, shared);
             self.kv_cache_v_scales_buf = self.device.new_buffer(total_scales_bytes, shared);
-            for k in [
-                "fused_qknorm_rope_and_kv_append_int8",
-                "bsr_paged_gqa_decode_stage1_int8",
-                "bsr_paged_gqa_prefill_stage1_int8",
-                "bsr_paged_gqa_verify_small_m_int8",
-                "bsr_paged_gqa_verify_small_m_stage1_int8_d64",
-                "bsr_paged_gqa_verify_small_m_stage1_int8_d128",
-                "bsr_paged_gqa_verify_small_m_stage1_int8_d256",
-                "bsr_paged_gqa_verify_small_m_reduce",
-                "scatter_accepted_kv_int8",
-            ] {
-                let _ = self.pipeline_cache.get_or_compile(k)?;
-            }
+            Self::precompile_int8_kv_kernels(&mut self.pipeline_cache)?;
         } else {
             self.kv_cache_k_scales_buf = self.device.new_buffer(256, shared);
             self.kv_cache_v_scales_buf = self.device.new_buffer(256, shared);
         }
         self.kv_quant_int8 = enabled;
+        Ok(())
+    }
+
+    /// Returns the exact packed byte size of one physical KV block across all GQA layers
+    /// (K + V, plus `half` K/V scales when `self.kv_quant_int8` is active).
+    pub fn kv_block_payload_bytes(&self, desc: &ModelArchDescriptor) -> usize {
+        vyom_core::hardware::kv_bytes_per_block(desc, self.block_size_tokens, self.kv_quant_int8)
+            as usize
+    }
+
+    fn kv_block_layer_spans(
+        &self,
+        desc: &ModelArchDescriptor,
+        phys_blk: u32,
+    ) -> Result<Vec<(usize, usize, usize, usize)>, MetalError> {
+        if desc.layers.len() > self.kv_num_layers {
+            return Err(MetalError::InvalidExecutionInput(format!(
+                "descriptor has {} layers but executor only allocated {}",
+                desc.layers.len(),
+                self.kv_num_layers
+            )));
+        }
+        if phys_blk >= self.num_kv_blocks {
+            return Err(MetalError::InvalidExecutionInput(format!(
+                "physical KV block {phys_blk} out of bounds (num_kv_blocks={})",
+                self.num_kv_blocks
+            )));
+        }
+
+        let blk_sz = self.block_size_tokens as usize;
+        let elem_bytes = if self.kv_quant_int8 { 1usize } else { 2usize };
+        let k_len = self.kv_cache_k_buf.length() as usize;
+        let v_len = self.kv_cache_v_buf.length() as usize;
+        let ks_len = self.kv_cache_k_scales_buf.length() as usize;
+        let vs_len = self.kv_cache_v_scales_buf.length() as usize;
+
+        let mut spans = Vec::new();
+        for (l_idx, layer) in desc.layers.iter().enumerate() {
+            if let SequenceMixerDescriptor::GroupedQueryAttention {
+                num_kv_heads,
+                head_dim,
+                ..
+            } = layer.seq_mixer
+            {
+                let kv_dim = (num_kv_heads as usize) * (head_dim as usize);
+                let block_kv_bytes = blk_sz * kv_dim * elem_bytes;
+                let kv_offset = (self.layer_kv_byte_offset(l_idx) as usize)
+                    .saturating_add((phys_blk as usize) * block_kv_bytes);
+                if kv_offset + block_kv_bytes > k_len || kv_offset + block_kv_bytes > v_len {
+                    return Err(MetalError::InvalidExecutionInput(format!(
+                        "layer {l_idx} KV block {phys_blk} offset {kv_offset}..{} exceeds buffer length (K={k_len}, V={v_len})",
+                        kv_offset + block_kv_bytes
+                    )));
+                }
+
+                let (scales_offset, block_scales_bytes) = if self.kv_quant_int8 {
+                    let sb = blk_sz * (num_kv_heads as usize) * 2;
+                    let so = (self.layer_kv_scales_byte_offset(l_idx) as usize)
+                        .saturating_add((phys_blk as usize) * sb);
+                    if so + sb > ks_len || so + sb > vs_len {
+                        return Err(MetalError::InvalidExecutionInput(format!(
+                            "layer {l_idx} KV scales block {phys_blk} offset {so}..{} exceeds buffer length (Ks={ks_len}, Vs={vs_len})",
+                            so + sb
+                        )));
+                    }
+                    (so, sb)
+                } else {
+                    (0, 0)
+                };
+                spans.push((kv_offset, block_kv_bytes, scales_offset, block_scales_bytes));
+            }
+        }
+        Ok(spans)
+    }
+
+    /// Exports one physical KV block (`K`, `V`, and INT8 `half` scales when enabled)
+    /// across all GQA layers from unified Metal buffers into a contiguous host payload.
+    pub fn export_kv_block_bytes(
+        &self,
+        desc: &ModelArchDescriptor,
+        phys_blk: u32,
+    ) -> Result<Vec<u8>, MetalError> {
+        let spans = self.kv_block_layer_spans(desc, phys_blk)?;
+        let expected_bytes = self.kv_block_payload_bytes(desc);
+        let mut out = Vec::with_capacity(expected_bytes);
+
+        let k_ptr = self.kv_cache_k_buf.contents() as *const u8;
+        let v_ptr = self.kv_cache_v_buf.contents() as *const u8;
+        let ks_ptr = self.kv_cache_k_scales_buf.contents() as *const u8;
+        let vs_ptr = self.kv_cache_v_scales_buf.contents() as *const u8;
+
+        for (kv_offset, block_kv_bytes, scales_offset, block_scales_bytes) in spans {
+            unsafe {
+                out.extend_from_slice(std::slice::from_raw_parts(
+                    k_ptr.add(kv_offset),
+                    block_kv_bytes,
+                ));
+                out.extend_from_slice(std::slice::from_raw_parts(
+                    v_ptr.add(kv_offset),
+                    block_kv_bytes,
+                ));
+                if block_scales_bytes > 0 {
+                    out.extend_from_slice(std::slice::from_raw_parts(
+                        ks_ptr.add(scales_offset),
+                        block_scales_bytes,
+                    ));
+                    out.extend_from_slice(std::slice::from_raw_parts(
+                        vs_ptr.add(scales_offset),
+                        block_scales_bytes,
+                    ));
+                }
+            }
+        }
+        debug_assert_eq!(out.len(), expected_bytes);
+        Ok(out)
+    }
+
+    /// Imports a serialized KV block payload (`K`, `V`, and INT8 `half` scales when enabled)
+    /// across all GQA layers directly into unified Metal GPU memory at `phys_blk`.
+    pub fn import_kv_block_bytes(
+        &self,
+        desc: &ModelArchDescriptor,
+        phys_blk: u32,
+        payload: &[u8],
+    ) -> Result<(), MetalError> {
+        let expected_bytes = self.kv_block_payload_bytes(desc);
+        if payload.len() != expected_bytes {
+            return Err(MetalError::InvalidExecutionInput(format!(
+                "KV block payload size mismatch: got {} bytes, expected {expected_bytes}",
+                payload.len()
+            )));
+        }
+        let spans = self.kv_block_layer_spans(desc, phys_blk)?;
+
+        let k_ptr = self.kv_cache_k_buf.contents() as *mut u8;
+        let v_ptr = self.kv_cache_v_buf.contents() as *mut u8;
+        let ks_ptr = self.kv_cache_k_scales_buf.contents() as *mut u8;
+        let vs_ptr = self.kv_cache_v_scales_buf.contents() as *mut u8;
+
+        let mut cursor = 0usize;
+        for (kv_offset, block_kv_bytes, scales_offset, block_scales_bytes) in spans {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    payload.as_ptr().add(cursor),
+                    k_ptr.add(kv_offset),
+                    block_kv_bytes,
+                );
+                cursor += block_kv_bytes;
+                std::ptr::copy_nonoverlapping(
+                    payload.as_ptr().add(cursor),
+                    v_ptr.add(kv_offset),
+                    block_kv_bytes,
+                );
+                cursor += block_kv_bytes;
+                if block_scales_bytes > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        payload.as_ptr().add(cursor),
+                        ks_ptr.add(scales_offset),
+                        block_scales_bytes,
+                    );
+                    cursor += block_scales_bytes;
+                    std::ptr::copy_nonoverlapping(
+                        payload.as_ptr().add(cursor),
+                        vs_ptr.add(scales_offset),
+                        block_scales_bytes,
+                    );
+                    cursor += block_scales_bytes;
+                }
+            }
+        }
+        debug_assert_eq!(cursor, payload.len());
+        Ok(())
+    }
+
+    /// Snapshots every Gated DeltaNet layer's live FP32 recurrent state into INT8 Radix slot `slot_id`
+    /// (`4x` memory reduction via per-row FP16 scale + INT8 values).
+    pub fn snapshot_recurrent_state_to_slot(
+        &mut self,
+        desc: &ModelArchDescriptor,
+        slot_id: u32,
+    ) -> Result<(), MetalError> {
+        self.dispatch_recurrent_snapshot_op(desc, slot_id, false)
+    }
+
+    /// Restores every Gated DeltaNet layer's INT8 Radix snapshot from `slot_id` back into live FP32 state.
+    pub fn restore_recurrent_state_from_slot(
+        &mut self,
+        desc: &ModelArchDescriptor,
+        slot_id: u32,
+    ) -> Result<(), MetalError> {
+        self.dispatch_recurrent_snapshot_op(desc, slot_id, true)
+    }
+
+    fn dispatch_recurrent_snapshot_op(
+        &mut self,
+        desc: &ModelArchDescriptor,
+        slot_id: u32,
+        is_restore: bool,
+    ) -> Result<(), MetalError> {
+        let (Some(i8_buf), Some(scales_buf)) = (
+            self.recurrent_snapshot_i8_buf.as_ref(),
+            self.recurrent_snapshot_scales_buf.as_ref(),
+        ) else {
+            return Err(MetalError::InvalidExecutionInput(
+                "recurrent snapshot requested for a model without GatedDeltaNet layers".into(),
+            ));
+        };
+        if slot_id >= self.recurrent_snapshot_slots {
+            return Err(MetalError::InvalidExecutionInput(format!(
+                "recurrent snapshot slot {slot_id} out of bounds (slots={})",
+                self.recurrent_snapshot_slots
+            )));
+        }
+
+        let snap_layout = Self::recurrent_snapshot_layout(desc);
+        if snap_layout.layers.is_empty() {
+            return Err(MetalError::InvalidExecutionInput(
+                "descriptor contains no GatedDeltaNetRecurrence layers".into(),
+            ));
+        }
+        if snap_layout.slot_i8_stride != self.recurrent_snapshot_slot_i8_stride
+            || snap_layout.slot_scales_stride != self.recurrent_snapshot_slot_scales_stride
+        {
+            return Err(MetalError::InvalidExecutionInput(
+                "descriptor GatedDeltaNet geometry does not match executor snapshot layout".into(),
+            ));
+        }
+
+        let slot_i8_base = (slot_id as u64) * self.recurrent_snapshot_slot_i8_stride;
+        let slot_scales_base = (slot_id as u64) * self.recurrent_snapshot_slot_scales_stride;
+        let live_buf_len = self.recurrent_state_buf.length();
+        let i8_buf_len = i8_buf.length();
+        let scales_buf_len = scales_buf.length();
+
+        for span in &snap_layout.layers {
+            let layer_state_offset =
+                (span.layer_idx * 32 * 128 * 128 * std::mem::size_of::<f32>()) as u64;
+            let row_elems = (span.num_rows as u64)
+                .checked_mul(span.head_key_dim as u64)
+                .ok_or_else(|| {
+                    MetalError::InvalidExecutionInput("GDN state dimensions overflow".into())
+                })?;
+            let live_bytes = row_elems
+                .checked_mul(std::mem::size_of::<f32>() as u64)
+                .ok_or_else(|| {
+                    MetalError::InvalidExecutionInput("GDN live byte size overflow".into())
+                })?;
+            if layer_state_offset.saturating_add(live_bytes) > live_buf_len {
+                return Err(MetalError::InvalidExecutionInput(format!(
+                    "GDN layer {} live state span {layer_state_offset}..{} exceeds recurrent_state_buf ({live_buf_len})",
+                    span.layer_idx,
+                    layer_state_offset.saturating_add(live_bytes)
+                )));
+            }
+            if slot_i8_base
+                .saturating_add(span.i8_offset)
+                .saturating_add(row_elems)
+                > i8_buf_len
+                || slot_scales_base
+                    .saturating_add(span.scales_offset)
+                    .saturating_add((span.num_rows as u64) * 2)
+                    > scales_buf_len
+            {
+                return Err(MetalError::InvalidExecutionInput(format!(
+                    "GDN layer {} snapshot slot {slot_id} exceeds snapshot buffer bounds",
+                    span.layer_idx
+                )));
+            }
+        }
+
+        let kernel_name = if is_restore {
+            "restore_deltanet_state_int8"
+        } else {
+            "snapshot_deltanet_state_int8"
+        };
+        let pso = self.pipeline_cache.get_or_compile(kernel_name)?;
+        let cmd_queue = self.command_queue.clone();
+        let cmd_buf = cmd_queue.new_command_buffer();
+        let enc = cmd_buf.new_compute_command_encoder();
+
+        for span in &snap_layout.layers {
+            if span.num_rows == 0 || span.head_key_dim == 0 {
+                continue;
+            }
+            let layer_state_offset =
+                (span.layer_idx * 32 * 128 * 128 * std::mem::size_of::<f32>()) as u64;
+            let params = DeltaNetSnapshotParams {
+                num_rows: span.num_rows,
+                head_key_dim: span.head_key_dim,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            enc.set_compute_pipeline_state(&pso);
+            if is_restore {
+                enc.set_buffer(0, Some(i8_buf), slot_i8_base + span.i8_offset);
+                enc.set_buffer(1, Some(scales_buf), slot_scales_base + span.scales_offset);
+                enc.set_buffer(2, Some(&self.recurrent_state_buf), layer_state_offset);
+            } else {
+                enc.set_buffer(0, Some(&self.recurrent_state_buf), layer_state_offset);
+                enc.set_buffer(1, Some(i8_buf), slot_i8_base + span.i8_offset);
+                enc.set_buffer(2, Some(scales_buf), slot_scales_base + span.scales_offset);
+            }
+            enc.set_bytes(
+                3,
+                std::mem::size_of::<DeltaNetSnapshotParams>() as u64,
+                &params as *const _ as *const _,
+            );
+            enc.dispatch_thread_groups(
+                MTLSize::new(span.num_rows as u64, 1, 1),
+                MTLSize::new(32, 1, 1),
+            );
+        }
+
+        enc.end_encoding();
+        cmd_buf.commit();
+        cmd_buf.wait_until_completed();
+        if cmd_buf.status() == MTLCommandBufferStatus::Error {
+            return Err(MetalError::ExecutionError(format!(
+                "Metal command buffer failed during {kernel_name}"
+            )));
+        }
         Ok(())
     }
 
@@ -4214,6 +4813,249 @@ impl MetalExecutor {
                 intermediate_size,
             )
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_routed_moe_gemv(
+        pipeline_cache: &mut MetalPipelineCache,
+        enc: &ComputeCommandEncoderRef,
+        expert_weights: &Buffer,
+        expert_scales_biases: Option<&Buffer>,
+        input_x: &Buffer,
+        selected_experts: &Buffer,
+        expert_outputs: &Buffer,
+        params: &RoutedExpertGemvParams,
+        input_is_per_slot: u32,
+    ) -> Result<(), MetalError> {
+        if let Some(scales) = expert_scales_biases {
+            let pso = pipeline_cache.get_or_compile("q4_aligned_routed_moe_gemv_sub8")?;
+            enc.set_compute_pipeline_state(&pso);
+            enc.set_buffer(0, Some(expert_weights), 0);
+            enc.set_buffer(1, Some(scales), 0);
+            enc.set_buffer(2, Some(input_x), 0);
+            enc.set_buffer(3, Some(selected_experts), 0);
+            enc.set_buffer(4, Some(expert_outputs), 0);
+            enc.set_bytes(
+                5,
+                std::mem::size_of::<RoutedExpertGemvParams>() as u64,
+                params as *const _ as *const _,
+            );
+            enc.set_bytes(6, 4, &input_is_per_slot as *const _ as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize::new(
+                    params.out_dim.div_ceil(16) as u64,
+                    params.num_active_experts as u64,
+                    params.num_tokens as u64,
+                ),
+                MTLSize::new(128, 1, 1),
+            );
+        } else {
+            let pso = pipeline_cache.get_or_compile("q4_g64_routed_moe_gemv")?;
+            enc.set_compute_pipeline_state(&pso);
+            enc.set_buffer(0, Some(expert_weights), 0);
+            enc.set_buffer(1, Some(input_x), 0);
+            enc.set_buffer(2, Some(selected_experts), 0);
+            enc.set_buffer(3, Some(expert_outputs), 0);
+            enc.set_bytes(
+                4,
+                std::mem::size_of::<RoutedExpertGemvParams>() as u64,
+                params as *const _ as *const _,
+            );
+            enc.set_bytes(5, 4, &input_is_per_slot as *const _ as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize::new(
+                    params.out_dim.div_ceil(4) as u64,
+                    params.num_active_experts as u64,
+                    params.num_tokens as u64,
+                ),
+                MTLSize::new(128, 1, 1),
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_sparse_moe_mlp(
+        pipeline_cache: &mut MetalPipelineCache,
+        enc: &ComputeCommandEncoderRef,
+        lw: &LayerGpuBuffers,
+        norm_out_buf: &Buffer,
+        moe_router_logits_buf: &Buffer,
+        moe_selected_experts_buf: &Buffer,
+        moe_selected_weights_buf: &Buffer,
+        moe_expert_counts_buf: &Buffer,
+        moe_expert_offsets_buf: &Buffer,
+        moe_token_slot_buf: &Buffer,
+        moe_scatter_map_buf: &Buffer,
+        gate_buf: &Buffer,
+        up_buf: &Buffer,
+        mlp_hidden_buf: &Buffer,
+        moe_routed_out_buf: &Buffer,
+        moe_shared_out_buf: &Buffer,
+        proj_out_buf: &Buffer,
+        num_tokens: u32,
+        hidden_size: u32,
+        num_total_experts: u32,
+        num_active_experts: u32,
+        expert_intermediate_size: u32,
+        activation: ActivationVariant,
+        normalize_topk_weights: bool,
+        has_shared_expert: bool,
+    ) -> Result<(), MetalError> {
+        Self::encode_q4_linear(
+            pipeline_cache,
+            enc,
+            &lw.moe_router_gate,
+            None,
+            norm_out_buf,
+            0,
+            moe_router_logits_buf,
+            num_tokens,
+            num_total_experts,
+            hidden_size,
+        )?;
+
+        let route_params = MoeRouteParams {
+            num_tokens,
+            num_total_experts,
+            num_active_experts,
+            normalize_weights: u32::from(normalize_topk_weights),
+        };
+
+        let topk_pso = pipeline_cache.get_or_compile("moe_router_topk_and_histogram")?;
+        enc.set_compute_pipeline_state(&topk_pso);
+        enc.set_buffer(0, Some(moe_router_logits_buf), 0);
+        enc.set_buffer(1, Some(moe_selected_experts_buf), 0);
+        enc.set_buffer(2, Some(moe_selected_weights_buf), 0);
+        enc.set_buffer(3, Some(moe_expert_counts_buf), 0);
+        enc.set_buffer(4, Some(moe_token_slot_buf), 0);
+        enc.set_bytes(
+            5,
+            std::mem::size_of::<MoeRouteParams>() as u64,
+            &route_params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(num_tokens.div_ceil(64) as u64, 1, 1),
+            MTLSize::new(64, 1, 1),
+        );
+
+        let scan_pso = pipeline_cache.get_or_compile("moe_router_prefix_scan_and_scatter")?;
+        enc.set_compute_pipeline_state(&scan_pso);
+        enc.set_buffer(0, Some(moe_expert_counts_buf), 0);
+        enc.set_buffer(1, Some(moe_expert_offsets_buf), 0);
+        enc.set_buffer(2, Some(moe_selected_experts_buf), 0);
+        enc.set_buffer(3, Some(moe_token_slot_buf), 0);
+        enc.set_buffer(4, Some(moe_scatter_map_buf), 0);
+        enc.set_bytes(
+            5,
+            std::mem::size_of::<MoeRouteParams>() as u64,
+            &route_params as *const _ as *const _,
+        );
+        let total_assign = (num_tokens * num_active_experts).max(64);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total_assign.div_ceil(64) as u64, 1, 1),
+            MTLSize::new(64, 1, 1),
+        );
+
+        let h_k_blocks = hidden_size.div_ceil(64);
+        let up_params = RoutedExpertGemvParams {
+            num_tokens,
+            num_active_experts,
+            out_dim: expert_intermediate_size,
+            in_dim: hidden_size,
+            num_k_blocks: h_k_blocks,
+            expert_stride_blks: expert_intermediate_size * h_k_blocks,
+        };
+        Self::encode_routed_moe_gemv(
+            pipeline_cache,
+            enc,
+            &lw.gate_proj,
+            lw.gate_proj_scales.as_ref(),
+            norm_out_buf,
+            moe_selected_experts_buf,
+            gate_buf,
+            &up_params,
+            0,
+        )?;
+        Self::encode_routed_moe_gemv(
+            pipeline_cache,
+            enc,
+            &lw.up_proj,
+            lw.up_proj_scales.as_ref(),
+            norm_out_buf,
+            moe_selected_experts_buf,
+            up_buf,
+            &up_params,
+            0,
+        )?;
+
+        let act_pso = pipeline_cache.get_or_compile("fused_gated_activation_bf16")?;
+        let total_routed_inter = num_tokens * num_active_experts * expert_intermediate_size;
+        let act_params = ActivationParams {
+            num_elements: total_routed_inter,
+            variant: match activation {
+                ActivationVariant::SwiGLU => 0,
+                ActivationVariant::GeGLU => 1,
+                ActivationVariant::ReLU => 2,
+            },
+        };
+        enc.set_compute_pipeline_state(&act_pso);
+        enc.set_buffer(0, Some(gate_buf), 0);
+        enc.set_buffer(1, Some(up_buf), 0);
+        enc.set_buffer(2, Some(mlp_hidden_buf), 0);
+        enc.set_bytes(
+            3,
+            std::mem::size_of::<ActivationParams>() as u64,
+            &act_params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(total_routed_inter.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+
+        let inter_k_blks = expert_intermediate_size.div_ceil(64);
+        let down_params = RoutedExpertGemvParams {
+            num_tokens,
+            num_active_experts,
+            out_dim: hidden_size,
+            in_dim: expert_intermediate_size,
+            num_k_blocks: inter_k_blks,
+            expert_stride_blks: hidden_size * inter_k_blks,
+        };
+        Self::encode_routed_moe_gemv(
+            pipeline_cache,
+            enc,
+            &lw.down_proj,
+            lw.down_proj_scales.as_ref(),
+            mlp_hidden_buf,
+            moe_selected_experts_buf,
+            moe_routed_out_buf,
+            &down_params,
+            1,
+        )?;
+
+        let combine_pso = pipeline_cache.get_or_compile("moe_combine_routed_and_shared_bf16")?;
+        let combine_params = MoeCombineParams {
+            num_tokens,
+            hidden_size,
+            num_active_experts,
+            has_shared_expert: u32::from(has_shared_expert),
+        };
+        enc.set_compute_pipeline_state(&combine_pso);
+        enc.set_buffer(0, Some(moe_routed_out_buf), 0);
+        enc.set_buffer(1, Some(moe_selected_weights_buf), 0);
+        enc.set_buffer(2, Some(moe_shared_out_buf), 0);
+        enc.set_buffer(3, Some(proj_out_buf), 0);
+        enc.set_bytes(
+            4,
+            std::mem::size_of::<MoeCombineParams>() as u64,
+            &combine_params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(hidden_size.div_ceil(64) as u64, num_tokens as u64, 1),
+            MTLSize::new(64, 1, 1),
+        );
+        Ok(())
     }
 
     /// Reads the normalized hidden state vector (`[hidden_size]` in f32) from unified memory
@@ -6400,199 +7242,33 @@ impl MetalExecutor {
                     normalize_topk_weights,
                     shared_expert_intermediate_size,
                 } => {
-                    // GPU-resident MoE routing for prefill batching (Closes Gap 4)
-                    // Compute dynamic router logits directly from hidden state
-                    Self::encode_q4_linear(
+                    Self::encode_sparse_moe_mlp(
                         &mut self.pipeline_cache,
                         enc,
-                        &lw.moe_router_gate,
-                        None,
+                        &lw,
                         &self.norm_out_buf,
-                        0,
                         &self.moe_router_logits_buf,
+                        &self.moe_selected_experts_buf,
+                        &self.moe_selected_weights_buf,
+                        &self.moe_expert_counts_buf,
+                        &self.moe_expert_offsets_buf,
+                        &self.moe_token_slot_buf,
+                        &self.moe_scatter_map_buf,
+                        &self.gate_buf,
+                        &self.up_buf,
+                        &self.mlp_hidden_buf,
+                        &self.moe_routed_out_buf,
+                        &self.moe_shared_out_buf,
+                        &self.proj_out_buf,
                         num_tokens,
-                        num_total_experts,
                         h,
-                    )?;
-
-                    let route_params = MoeRouteParams {
-                        num_tokens,
                         num_total_experts,
                         num_active_experts,
-                        normalize_weights: u32::from(normalize_topk_weights),
-                    };
-
-                    // Stage 1: Top-K Expert Selection & Atomic Histogram
-                    let topk_pso = self
-                        .pipeline_cache
-                        .get_or_compile("moe_router_topk_and_histogram")?;
-                    enc.set_compute_pipeline_state(&topk_pso);
-                    enc.set_buffer(0, Some(&self.moe_router_logits_buf), 0);
-                    enc.set_buffer(1, Some(&self.moe_selected_experts_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_selected_weights_buf), 0);
-                    enc.set_buffer(3, Some(&self.moe_expert_counts_buf), 0);
-                    enc.set_buffer(4, Some(&self.moe_token_slot_buf), 0);
-                    enc.set_bytes(
-                        5,
-                        std::mem::size_of::<MoeRouteParams>() as u64,
-                        &route_params as *const _ as *const _,
-                    );
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(num_tokens.div_ceil(64) as u64, 1, 1),
-                        MTLSize::new(64, 1, 1),
-                    );
-
-                    // Stage 2: Exclusive Prefix Scan & Token Scatter Map
-                    let scan_pso = self
-                        .pipeline_cache
-                        .get_or_compile("moe_router_prefix_scan_and_scatter")?;
-                    enc.set_compute_pipeline_state(&scan_pso);
-                    enc.set_buffer(0, Some(&self.moe_expert_counts_buf), 0);
-                    enc.set_buffer(1, Some(&self.moe_expert_offsets_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_selected_experts_buf), 0);
-                    enc.set_buffer(3, Some(&self.moe_token_slot_buf), 0);
-                    enc.set_buffer(4, Some(&self.moe_scatter_map_buf), 0);
-                    enc.set_bytes(
-                        5,
-                        std::mem::size_of::<MoeRouteParams>() as u64,
-                        &route_params as *const _ as *const _,
-                    );
-                    let total_assign = (num_tokens * num_active_experts).max(64);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(total_assign.div_ceil(64) as u64, 1, 1),
-                        MTLSize::new(64, 1, 1),
-                    );
-
-                    // Stage 3: Routed Experts Gate & Up Projections
-                    let routed_pso = self
-                        .pipeline_cache
-                        .get_or_compile("q4_g64_routed_moe_gemv")?;
-                    let up_params = RoutedExpertGemvParams {
-                        num_tokens,
-                        num_active_experts,
-                        out_dim: expert_intermediate_size,
-                        in_dim: h,
-                        num_k_blocks: h.div_ceil(64),
-                        expert_stride_blks: expert_intermediate_size * h.div_ceil(64),
-                    };
-                    let input_per_slot_false: u32 = 0;
-                    enc.set_compute_pipeline_state(&routed_pso);
-                    enc.set_buffer(0, Some(&lw.gate_proj), 0);
-                    enc.set_buffer(1, Some(&self.norm_out_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_selected_experts_buf), 0);
-                    enc.set_buffer(3, Some(&self.gate_buf), 0);
-                    enc.set_bytes(
-                        4,
-                        std::mem::size_of::<RoutedExpertGemvParams>() as u64,
-                        &up_params as *const _ as *const _,
-                    );
-                    enc.set_bytes(5, 4, &input_per_slot_false as *const _ as *const _);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(
-                            expert_intermediate_size.div_ceil(4) as u64,
-                            num_active_experts as u64,
-                            num_tokens as u64,
-                        ),
-                        MTLSize::new(128, 1, 1),
-                    );
-
-                    enc.set_buffer(0, Some(&lw.up_proj), 0);
-                    enc.set_buffer(3, Some(&self.up_buf), 0);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(
-                            expert_intermediate_size.div_ceil(4) as u64,
-                            num_active_experts as u64,
-                            num_tokens as u64,
-                        ),
-                        MTLSize::new(128, 1, 1),
-                    );
-
-                    // Stage 4: Fused SwiGLU Activation across all routed intermediate
-                    let act_pso = self
-                        .pipeline_cache
-                        .get_or_compile("fused_gated_activation_bf16")?;
-                    let total_routed_inter =
-                        num_tokens * num_active_experts * expert_intermediate_size;
-                    let act_params = ActivationParams {
-                        num_elements: total_routed_inter,
-                        variant: match activation {
-                            ActivationVariant::SwiGLU => 0,
-                            ActivationVariant::GeGLU => 1,
-                            ActivationVariant::ReLU => 2,
-                        },
-                    };
-                    enc.set_compute_pipeline_state(&act_pso);
-                    enc.set_buffer(0, Some(&self.gate_buf), 0);
-                    enc.set_buffer(1, Some(&self.up_buf), 0);
-                    enc.set_buffer(2, Some(&self.mlp_hidden_buf), 0);
-                    enc.set_bytes(
-                        3,
-                        std::mem::size_of::<ActivationParams>() as u64,
-                        &act_params as *const _ as *const _,
-                    );
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(total_routed_inter.div_ceil(256) as u64, 1, 1),
-                        MTLSize::new(256, 1, 1),
-                    );
-
-                    // Stage 5: Routed Experts Down Projection
-                    let inter_k_blks = expert_intermediate_size.div_ceil(64);
-                    let down_params = RoutedExpertGemvParams {
-                        num_tokens,
-                        num_active_experts,
-                        out_dim: h,
-                        in_dim: expert_intermediate_size,
-                        num_k_blocks: inter_k_blks,
-                        expert_stride_blks: h * inter_k_blks,
-                    };
-                    let input_per_slot_true: u32 = 1;
-                    let routed_down_pso = self
-                        .pipeline_cache
-                        .get_or_compile("q4_g64_routed_moe_gemv")?;
-                    enc.set_compute_pipeline_state(&routed_down_pso);
-                    enc.set_buffer(0, Some(&lw.down_proj), 0);
-                    enc.set_buffer(1, Some(&self.mlp_hidden_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_selected_experts_buf), 0);
-                    enc.set_buffer(3, Some(&self.moe_routed_out_buf), 0);
-                    enc.set_bytes(
-                        4,
-                        std::mem::size_of::<RoutedExpertGemvParams>() as u64,
-                        &down_params as *const _ as *const _,
-                    );
-                    enc.set_bytes(5, 4, &input_per_slot_true as *const _ as *const _);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(
-                            h.div_ceil(4) as u64,
-                            num_active_experts as u64,
-                            num_tokens as u64,
-                        ),
-                        MTLSize::new(128, 1, 1),
-                    );
-
-                    // Stage 6: Combine Top-K Weighted Routed Experts + Shared Expert
-                    let combine_pso = self
-                        .pipeline_cache
-                        .get_or_compile("moe_combine_routed_and_shared_bf16")?;
-                    let combine_params = MoeCombineParams {
-                        num_tokens,
-                        hidden_size: h,
-                        num_active_experts,
-                        has_shared_expert: u32::from(shared_expert_intermediate_size.is_some()),
-                    };
-                    enc.set_compute_pipeline_state(&combine_pso);
-                    enc.set_buffer(0, Some(&self.moe_routed_out_buf), 0);
-                    enc.set_buffer(1, Some(&self.moe_selected_weights_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_shared_out_buf), 0);
-                    enc.set_buffer(3, Some(&self.proj_out_buf), 0);
-                    enc.set_bytes(
-                        4,
-                        std::mem::size_of::<MoeCombineParams>() as u64,
-                        &combine_params as *const _ as *const _,
-                    );
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(h.div_ceil(64) as u64, num_tokens as u64, 1),
-                        MTLSize::new(64, 1, 1),
-                    );
+                        expert_intermediate_size,
+                        activation,
+                        normalize_topk_weights,
+                        shared_expert_intermediate_size.is_some(),
+                    )?;
                 }
             }
 
@@ -7563,198 +8239,33 @@ impl MetalExecutor {
                     normalize_topk_weights,
                     shared_expert_intermediate_size,
                 } => {
-                    // Compute dynamic router logits directly from hidden state
-                    Self::encode_q4_linear(
+                    Self::encode_sparse_moe_mlp(
                         &mut self.pipeline_cache,
                         enc,
-                        &lw.moe_router_gate,
-                        None,
+                        &lw,
                         &self.norm_out_buf,
-                        0,
                         &self.moe_router_logits_buf,
+                        &self.moe_selected_experts_buf,
+                        &self.moe_selected_weights_buf,
+                        &self.moe_expert_counts_buf,
+                        &self.moe_expert_offsets_buf,
+                        &self.moe_token_slot_buf,
+                        &self.moe_scatter_map_buf,
+                        &self.gate_buf,
+                        &self.up_buf,
+                        &self.mlp_hidden_buf,
+                        &self.moe_routed_out_buf,
+                        &self.moe_shared_out_buf,
+                        &self.proj_out_buf,
                         num_tokens,
-                        num_total_experts,
                         h,
-                    )?;
-
-                    let route_params = MoeRouteParams {
-                        num_tokens,
                         num_total_experts,
                         num_active_experts,
-                        normalize_weights: u32::from(normalize_topk_weights),
-                    };
-
-                    // Stage 1: Top-K Expert Selection & Atomic Histogram
-                    let topk_pso = self
-                        .pipeline_cache
-                        .get_or_compile("moe_router_topk_and_histogram")?;
-                    enc.set_compute_pipeline_state(&topk_pso);
-                    enc.set_buffer(0, Some(&self.moe_router_logits_buf), 0);
-                    enc.set_buffer(1, Some(&self.moe_selected_experts_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_selected_weights_buf), 0);
-                    enc.set_buffer(3, Some(&self.moe_expert_counts_buf), 0);
-                    enc.set_buffer(4, Some(&self.moe_token_slot_buf), 0);
-                    enc.set_bytes(
-                        5,
-                        std::mem::size_of::<MoeRouteParams>() as u64,
-                        &route_params as *const _ as *const _,
-                    );
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(num_tokens.div_ceil(64) as u64, 1, 1),
-                        MTLSize::new(64, 1, 1),
-                    );
-
-                    // Stage 2: Exclusive Prefix Scan & Token Scatter Map
-                    let scan_pso = self
-                        .pipeline_cache
-                        .get_or_compile("moe_router_prefix_scan_and_scatter")?;
-                    enc.set_compute_pipeline_state(&scan_pso);
-                    enc.set_buffer(0, Some(&self.moe_expert_counts_buf), 0);
-                    enc.set_buffer(1, Some(&self.moe_expert_offsets_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_selected_experts_buf), 0);
-                    enc.set_buffer(3, Some(&self.moe_token_slot_buf), 0);
-                    enc.set_buffer(4, Some(&self.moe_scatter_map_buf), 0);
-                    enc.set_bytes(
-                        5,
-                        std::mem::size_of::<MoeRouteParams>() as u64,
-                        &route_params as *const _ as *const _,
-                    );
-                    let total_assign = (num_tokens * num_active_experts).max(64);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(total_assign.div_ceil(64) as u64, 1, 1),
-                        MTLSize::new(64, 1, 1),
-                    );
-
-                    // Stage 3: Routed Experts Gate & Up Projections (`q4_g64_routed_moe_gemv`)
-                    let routed_pso = self
-                        .pipeline_cache
-                        .get_or_compile("q4_g64_routed_moe_gemv")?;
-                    let up_params = RoutedExpertGemvParams {
-                        num_tokens,
-                        num_active_experts,
-                        out_dim: expert_intermediate_size,
-                        in_dim: h,
-                        num_k_blocks,
-                        expert_stride_blks: expert_intermediate_size * num_k_blocks,
-                    };
-                    let input_per_slot_false: u32 = 0;
-                    enc.set_compute_pipeline_state(&routed_pso);
-                    enc.set_buffer(0, Some(&lw.gate_proj), 0);
-                    enc.set_buffer(1, Some(&self.norm_out_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_selected_experts_buf), 0);
-                    enc.set_buffer(3, Some(&self.gate_buf), 0);
-                    enc.set_bytes(
-                        4,
-                        std::mem::size_of::<RoutedExpertGemvParams>() as u64,
-                        &up_params as *const _ as *const _,
-                    );
-                    enc.set_bytes(5, 4, &input_per_slot_false as *const _ as *const _);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(
-                            expert_intermediate_size.div_ceil(4) as u64,
-                            num_active_experts as u64,
-                            num_tokens as u64,
-                        ),
-                        MTLSize::new(128, 1, 1),
-                    );
-
-                    enc.set_buffer(0, Some(&lw.up_proj), 0);
-                    enc.set_buffer(3, Some(&self.up_buf), 0);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(
-                            expert_intermediate_size.div_ceil(4) as u64,
-                            num_active_experts as u64,
-                            num_tokens as u64,
-                        ),
-                        MTLSize::new(128, 1, 1),
-                    );
-
-                    // Stage 4: Fused SwiGLU Activation across all `num_tokens * K * expert_intermediate_size`
-                    let act_pso = self
-                        .pipeline_cache
-                        .get_or_compile("fused_gated_activation_bf16")?;
-                    let total_routed_inter =
-                        num_tokens * num_active_experts * expert_intermediate_size;
-                    let act_params = ActivationParams {
-                        num_elements: total_routed_inter,
-                        variant: match activation {
-                            ActivationVariant::SwiGLU => 0,
-                            ActivationVariant::GeGLU => 1,
-                            ActivationVariant::ReLU => 2,
-                        },
-                    };
-                    enc.set_compute_pipeline_state(&act_pso);
-                    enc.set_buffer(0, Some(&self.gate_buf), 0);
-                    enc.set_buffer(1, Some(&self.up_buf), 0);
-                    enc.set_buffer(2, Some(&self.mlp_hidden_buf), 0);
-                    enc.set_bytes(
-                        3,
-                        std::mem::size_of::<ActivationParams>() as u64,
-                        &act_params as *const _ as *const _,
-                    );
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(total_routed_inter.div_ceil(256) as u64, 1, 1),
-                        MTLSize::new(256, 1, 1),
-                    );
-
-                    // Stage 5: Routed Experts Down Projection
-                    let inter_k_blks = expert_intermediate_size.div_ceil(64);
-                    let down_params = RoutedExpertGemvParams {
-                        num_tokens,
-                        num_active_experts,
-                        out_dim: h,
-                        in_dim: expert_intermediate_size,
-                        num_k_blocks: inter_k_blks,
-                        expert_stride_blks: h * inter_k_blks,
-                    };
-                    let input_per_slot_true: u32 = 1;
-                    let routed_down_pso = self
-                        .pipeline_cache
-                        .get_or_compile("q4_g64_routed_moe_gemv")?;
-                    enc.set_compute_pipeline_state(&routed_down_pso);
-                    enc.set_buffer(0, Some(&lw.down_proj), 0);
-                    enc.set_buffer(1, Some(&self.mlp_hidden_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_selected_experts_buf), 0);
-                    enc.set_buffer(3, Some(&self.moe_routed_out_buf), 0);
-                    enc.set_bytes(
-                        4,
-                        std::mem::size_of::<RoutedExpertGemvParams>() as u64,
-                        &down_params as *const _ as *const _,
-                    );
-                    enc.set_bytes(5, 4, &input_per_slot_true as *const _ as *const _);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(
-                            h.div_ceil(4) as u64,
-                            num_active_experts as u64,
-                            num_tokens as u64,
-                        ),
-                        MTLSize::new(128, 1, 1),
-                    );
-
-                    // Stage 6: Combine Top-K Weighted Routed Experts + Shared Expert
-                    let combine_pso = self
-                        .pipeline_cache
-                        .get_or_compile("moe_combine_routed_and_shared_bf16")?;
-                    let combine_params = MoeCombineParams {
-                        num_tokens,
-                        hidden_size: h,
-                        num_active_experts,
-                        has_shared_expert: u32::from(shared_expert_intermediate_size.is_some()),
-                    };
-                    enc.set_compute_pipeline_state(&combine_pso);
-                    enc.set_buffer(0, Some(&self.moe_routed_out_buf), 0);
-                    enc.set_buffer(1, Some(&self.moe_selected_weights_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_shared_out_buf), 0);
-                    enc.set_buffer(3, Some(&self.proj_out_buf), 0);
-                    enc.set_bytes(
-                        4,
-                        std::mem::size_of::<MoeCombineParams>() as u64,
-                        &combine_params as *const _ as *const _,
-                    );
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(h.div_ceil(64) as u64, num_tokens as u64, 1),
-                        MTLSize::new(64, 1, 1),
-                    );
+                        expert_intermediate_size,
+                        activation,
+                        normalize_topk_weights,
+                        shared_expert_intermediate_size.is_some(),
+                    )?;
                 }
             }
 
@@ -7902,5 +8413,106 @@ impl MetalExecutor {
             repetition_penalties,
             history_tokens,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use vyom_core::descriptor::{
+        ActivationVariant, AttentionMaskVariant, ChannelMixerDescriptor, LayerDescriptor,
+        NormVariant, PhaseRoutingPolicy,
+    };
+
+    fn tiny_gqa_descriptor() -> ModelArchDescriptor {
+        let rms = NormVariant::RmsNorm {
+            eps: 1e-6,
+            zero_centered_unit_offset: false,
+        };
+        let layers = (0..2)
+            .map(|layer_idx| LayerDescriptor {
+                layer_idx,
+                attn_norm: rms,
+                seq_mixer: SequenceMixerDescriptor::GroupedQueryAttention {
+                    num_q_heads: 4,
+                    num_kv_heads: 2,
+                    head_dim: 64,
+                    pos_encoding: PositionalEncoding::RoPE {
+                        theta: 10_000.0,
+                        rotary_dim: 64,
+                        interleaved: false,
+                        scaling_factor: 1.0,
+                    },
+                    mask_variant: AttentionMaskVariant::Causal,
+                    qk_norm: None,
+                    qkv_bias: false,
+                    attn_logit_softcap: None,
+                    split_k_decode_threshold: 128,
+                },
+                post_attn_norm: None,
+                ffn_norm: rms,
+                channel_mixer: ChannelMixerDescriptor::DenseMlp {
+                    intermediate_size: 256,
+                    activation: ActivationVariant::SwiGLU,
+                    use_bias: false,
+                },
+                post_ffn_norm: None,
+            })
+            .collect();
+
+        ModelArchDescriptor {
+            family: "llama".into(),
+            model_name: "tiny-kv-roundtrip".into(),
+            vocab_size: 64,
+            hidden_size: 128,
+            max_position_embeddings: 1024,
+            weight_dtype: vyom_core::tensor::DType::Q4Group64,
+            tie_word_embeddings: true,
+            final_norm: rms,
+            final_logit_softcap: None,
+            attn_output_gate: None,
+            phase_policy: PhaseRoutingPolicy::default(),
+            layers,
+        }
+    }
+
+    #[test]
+    fn test_kv_block_export_import_roundtrip_bf16_and_int8() {
+        let shader_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("kernels")
+            .join("metal");
+        let desc = tiny_gqa_descriptor();
+
+        for kv_quant_int8 in [false, true] {
+            let Ok(exec) =
+                MetalExecutor::new_with_kv_quant(&desc, &shader_dir, None, 8, 16, kv_quant_int8)
+            else {
+                if std::env::var("VYOM_REQUIRE_METAL").is_ok() {
+                    panic!("VYOM_REQUIRE_METAL set without Metal GPU");
+                }
+                return;
+            };
+            assert_eq!(exec.kv_quant_int8, kv_quant_int8);
+            let payload_len = exec.kv_block_payload_bytes(&desc);
+            let pattern: Vec<u8> = (0..payload_len)
+                .map(|i| ((i * 37 + if kv_quant_int8 { 13 } else { 5 }) & 0xFF) as u8)
+                .collect();
+
+            exec.import_kv_block_bytes(&desc, 3, &pattern).unwrap();
+            let exported = exec.export_kv_block_bytes(&desc, 3).unwrap();
+            assert_eq!(exported, pattern);
+
+            // Fail-closed on out-of-bounds block ID or payload size mismatch
+            assert!(exec.export_kv_block_bytes(&desc, 8).is_err());
+            assert!(
+                exec.import_kv_block_bytes(&desc, 3, &pattern[..10])
+                    .is_err()
+            );
+        }
     }
 }
