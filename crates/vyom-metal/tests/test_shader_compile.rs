@@ -1241,12 +1241,12 @@ fn test_xcrun_metal_compiler_verification() {
         }
     }
 
-    let tmp_dir = std::env::temp_dir();
+    let tmp_dir = tempfile::tempdir().unwrap();
     for shader in &shader_files {
         let src_path = kernels_dir.join(shader);
         assert!(src_path.exists(), "Missing shader file: {:?}", src_path);
 
-        let air_out = tmp_dir.join(format!("{shader}.air"));
+        let air_out = tmp_dir.path().join(format!("{shader}.air"));
         let output = Command::new("xcrun")
             .args([
                 "-sdk",

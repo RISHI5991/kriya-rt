@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 vyom-core = { path = "../vyom-core" }
 vyom-kv = { path = "../vyom-kv" }
-vyom-scheduler = { path = "../vyom-scheduler" }
 vyom-speculate = { path = "../vyom-speculate" }
 bytemuck.workspace = true
 thiserror.workspace = true
