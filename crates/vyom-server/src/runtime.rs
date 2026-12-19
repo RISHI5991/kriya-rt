@@ -41,6 +41,7 @@ pub struct EngineRuntime {
     last_synced_radix_hits: u64,
     last_synced_radix_total: u64,
     last_synced_ssd_hits: u64,
+    req_start_times: HashMap<u64, Instant>,
     pub total_tokens_emitted: usize,
     pub spec_steps: u64,
     pub total_drafted: u64,
@@ -224,6 +225,7 @@ impl EngineRuntime {
             last_synced_radix_hits: 0,
             last_synced_radix_total: 0,
             last_synced_ssd_hits: 0,
+            req_start_times: HashMap::new(),
             total_tokens_emitted: 0,
             spec_steps: 0,
             total_drafted: 0,
@@ -301,6 +303,7 @@ impl EngineRuntime {
             last_synced_radix_hits: 0,
             last_synced_radix_total: 0,
             last_synced_ssd_hits: 0,
+            req_start_times: HashMap::new(),
             total_tokens_emitted: 0,
             spec_steps: 0,
             total_drafted: 0,
@@ -519,6 +522,26 @@ impl EngineRuntime {
                 .fetch_add(delta_ssd, Ordering::Relaxed);
             self.last_synced_ssd_hits = ssd_hits;
         }
+        self.sync_spec_metrics();
+    }
+
+    fn sync_spec_metrics(&self) {
+        let acceptance_rate = if self.total_drafted == 0 {
+            0.0
+        } else {
+            (self.total_accepted as f64) / (self.total_drafted as f64)
+        };
+        let mean_tok_per_step = self.mean_tokens_per_step();
+        self.metrics
+            .record_spec_stats(acceptance_rate, mean_tok_per_step);
+    }
+
+    #[inline]
+    fn record_first_token_if_needed(&mut self, req_id: u64) {
+        if let Some(start) = self.req_start_times.remove(&req_id) {
+            self.metrics
+                .record_ttft_ms(start.elapsed().as_secs_f64() * 1000.0);
+        }
     }
 
     /// Maximum context tokens configured for this runtime's GPU KV pool.
@@ -704,6 +727,7 @@ impl EngineRuntime {
     }
 
     fn cleanup_request_spec_state(&mut self, req_id: u64) {
+        self.req_start_times.remove(&req_id);
         self.prompt_lookup_states.remove(&req_id);
         if let Some((_, _, draft_kv)) = self.draft_model.as_mut() {
             let _ = draft_kv.free_sequence(req_id);
@@ -1091,6 +1115,7 @@ impl EngineRuntime {
         verify_tokens.push(current_input_tok);
         verify_tokens.extend_from_slice(&draft_tokens);
 
+        let spec_step_start = Instant::now();
         let (emitted, accepted) = match self
             .verify_and_extract_linear_chain(
                 req_id,
@@ -1133,6 +1158,7 @@ impl EngineRuntime {
                 self.cleanup_request_spec_state(req_id);
                 return Some(true);
             }
+            self.record_first_token_if_needed(req_id);
             self.total_tokens_emitted += 1;
         }
 
@@ -1145,6 +1171,11 @@ impl EngineRuntime {
             self.total_accepted += accepted as u64;
             self.spec_decode_steps += 1;
             self.spec_decode_tokens_emitted += 1;
+            let elapsed_s = spec_step_start.elapsed().as_secs_f64();
+            if elapsed_s > 1e-6 {
+                self.metrics.record_decode_tok_s(1.0 / elapsed_s);
+            }
+            self.sync_spec_metrics();
             active_streams.remove(&req_id);
             self.cleanup_request_spec_state(req_id);
             return Some(true);
@@ -1222,7 +1253,14 @@ impl EngineRuntime {
         self.total_drafted += draft_tokens.len() as u64;
         self.total_accepted += accepted as u64;
         self.spec_decode_steps += 1;
-        self.spec_decode_tokens_emitted += (1 + committed_bonus.len()) as u64;
+        let step_emitted = 1 + committed_bonus.len();
+        self.spec_decode_tokens_emitted += step_emitted as u64;
+        let elapsed_s = spec_step_start.elapsed().as_secs_f64();
+        if elapsed_s > 1e-6 {
+            self.metrics
+                .record_decode_tok_s(step_emitted as f64 / elapsed_s);
+        }
+        self.sync_spec_metrics();
 
         if finished_bonus.is_some() {
             active_streams.remove(&req_id);
@@ -1291,6 +1329,11 @@ impl EngineRuntime {
             self.sync_radix_metrics();
             return false;
         };
+        for &req_id in &batch.selective_batch.scheduled_req_ids {
+            self.req_start_times
+                .entry(req_id)
+                .or_insert_with(Instant::now);
+        }
         self.sync_radix_metrics();
 
         let batch_size = batch.selective_batch.scheduled_req_ids.len();
@@ -1466,6 +1509,7 @@ impl EngineRuntime {
             }
         }
 
+        let decode_batch_start = (!decode_tokens.is_empty()).then(Instant::now);
         let pending_decode = if !decode_tokens.is_empty() {
             match self.scheduler.kv_manager.build_schedule_plan_into(
                 &decode_req_ids,
@@ -1549,6 +1593,13 @@ impl EngineRuntime {
             };
             match decode_res {
                 Ok(decoded_tokens) => {
+                    if let Some(start) = decode_batch_start {
+                        let elapsed_s = start.elapsed().as_secs_f64();
+                        if !decoded_tokens.is_empty() && elapsed_s > 1e-6 {
+                            self.metrics
+                                .record_decode_tok_s(decoded_tokens.len() as f64 / elapsed_s);
+                        }
+                    }
                     let h = self.descriptor.hidden_size as usize;
                     for (i, token) in decoded_tokens.iter().enumerate() {
                         let req_id = decode_req_ids[i];
@@ -1608,6 +1659,7 @@ impl EngineRuntime {
                     if state.tx.send(primary_tok).is_err() {
                         disconnected_reqs.push(req_id);
                     } else {
+                        self.record_first_token_if_needed(req_id);
                         self.total_tokens_emitted += 1;
                     }
                 }
@@ -2197,6 +2249,7 @@ pub async fn orca_batch_worker_loop(
             let Some(cmd) = work_rx.recv().await else {
                 break;
             };
+            runtime.req_start_times.insert(cmd.req_id, Instant::now());
             runtime.scheduler.submit_request(InferenceRequest::new(
                 cmd.req_id,
                 cmd.prompt_tokens,
@@ -2220,6 +2273,7 @@ pub async fn orca_batch_worker_loop(
         }
 
         while let Ok(cmd) = work_rx.try_recv() {
+            runtime.req_start_times.insert(cmd.req_id, Instant::now());
             runtime.scheduler.submit_request(InferenceRequest::new(
                 cmd.req_id,
                 cmd.prompt_tokens,

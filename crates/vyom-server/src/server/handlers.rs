@@ -173,6 +173,75 @@ pub async fn health_handler() -> impl IntoResponse {
     Json(serde_json::json!({ "engine": "Vyom", "status": "ok" }))
 }
 
+pub async fn dashboard_handler() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        include_str!("dashboard.html"),
+    )
+}
+
+pub async fn telemetry_handler(State(handle): State<ServerHandle>) -> impl IntoResponse {
+    use crate::server::metrics::ServerMetrics;
+
+    let m = &handle.metrics;
+    let uptime_seconds = m.start_time.elapsed().as_secs();
+    let active_requests = m.active_requests.load(Ordering::Relaxed);
+    let total_requests = m.total_requests.load(Ordering::Relaxed);
+    let prompt_tokens_total = m.total_prompt_tokens.load(Ordering::Relaxed);
+    let completion_tokens_total = m.total_tokens_emitted.load(Ordering::Relaxed);
+    let radix_cache_hit_tokens = m.radix_prefix_hits_tokens.load(Ordering::Relaxed);
+    let radix_total_prompt_tokens = m.radix_prefix_total_prompt_tokens.load(Ordering::Relaxed);
+    let radix_cache_hit_ratio = if radix_total_prompt_tokens == 0 {
+        0.0
+    } else {
+        (radix_cache_hit_tokens as f64) / (radix_total_prompt_tokens as f64)
+    };
+    let ssd_cache_hit_blocks = m.ssd_cache_hit_blocks.load(Ordering::Relaxed);
+    let decode_tok_s = ServerMetrics::get_f64(&m.last_decode_tok_s_bits);
+    let ttft_ms = ServerMetrics::get_f64(&m.last_ttft_ms_bits);
+    let spec_acceptance_rate = ServerMetrics::get_f64(&m.spec_acceptance_rate_bits);
+    let spec_mean_tokens_per_step = ServerMetrics::get_f64(&m.spec_mean_tokens_per_step_bits);
+    let memory_weights_bytes = m.memory_weights_bytes.load(Ordering::Relaxed);
+    let memory_draft_bytes = m.memory_draft_bytes.load(Ordering::Relaxed);
+    let memory_scratch_bytes = m.memory_scratch_bytes.load(Ordering::Relaxed);
+    let memory_kv_bytes = m.memory_kv_bytes.load(Ordering::Relaxed);
+    let memory_total_bytes = memory_weights_bytes
+        .saturating_add(memory_draft_bytes)
+        .saturating_add(memory_scratch_bytes)
+        .saturating_add(memory_kv_bytes);
+    let memory_working_set_bytes = m.memory_working_set_bytes.load(Ordering::Relaxed);
+    let kv_format = if m.kv_quant_int8.load(Ordering::Relaxed) {
+        "INT8"
+    } else {
+        "BF16"
+    };
+
+    Json(serde_json::json!({
+        "engine": "Vyom",
+        "version": env!("CARGO_PKG_VERSION"),
+        "model": handle.model_name,
+        "uptime_seconds": uptime_seconds,
+        "active_requests": active_requests,
+        "total_requests": total_requests,
+        "prompt_tokens_total": prompt_tokens_total,
+        "completion_tokens_total": completion_tokens_total,
+        "decode_tok_s": decode_tok_s,
+        "ttft_ms": ttft_ms,
+        "radix_cache_hit_ratio": radix_cache_hit_ratio,
+        "radix_cache_hit_tokens": radix_cache_hit_tokens,
+        "ssd_cache_hit_blocks": ssd_cache_hit_blocks,
+        "spec_acceptance_rate": spec_acceptance_rate,
+        "spec_mean_tokens_per_step": spec_mean_tokens_per_step,
+        "memory_weights_bytes": memory_weights_bytes,
+        "memory_draft_bytes": memory_draft_bytes,
+        "memory_scratch_bytes": memory_scratch_bytes,
+        "memory_kv_bytes": memory_kv_bytes,
+        "memory_total_bytes": memory_total_bytes,
+        "memory_working_set_bytes": memory_working_set_bytes,
+        "kv_format": kv_format,
+    }))
+}
+
 pub async fn models_handler(State(handle): State<ServerHandle>) -> impl IntoResponse {
     Json(serde_json::json!({
         "object": "list",
