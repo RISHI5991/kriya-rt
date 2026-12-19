@@ -203,6 +203,18 @@ async fn test_api_streaming_sse() {
             .and_then(|v| v.to_str().ok()),
         Some("text/event-stream")
     );
+    assert_eq!(
+        res.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        res.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache, no-transform")
+    );
 
     let mut body_stream = res.into_body().into_data_stream();
     let mut total_chunks = 0;
@@ -723,6 +735,18 @@ async fn test_streaming_sse_sliding_window_e2e_long_sequence() {
             .get("content-type")
             .and_then(|v| v.to_str().ok()),
         Some("text/event-stream")
+    );
+    assert_eq!(
+        res.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        res.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache, no-transform")
     );
 
     let mut body_stream = res.into_body().into_data_stream();

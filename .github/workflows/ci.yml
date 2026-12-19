@@ -86,12 +86,12 @@ jobs:
         run: |
           PKG_VER="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
           echo "version=${PKG_VER}" >> "$GITHUB_OUTPUT"
-          bash packaging/build_release_package.sh "${PKG_VER}"
+          bash scripts/build_release_package.sh "${PKG_VER}"
 
       - name: Upload Release Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: vyom-rt-v${{ steps.pkg.outputs.version }}-aarch64-apple-darwin
+          name: vyom-v${{ steps.pkg.outputs.version }}-aarch64-apple-darwin
           path: |
             dist/*.tar.gz
             dist/*.sha256

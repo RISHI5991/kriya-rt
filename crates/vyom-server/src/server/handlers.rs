@@ -726,6 +726,22 @@ fn push_parsed_events_openai(
     }
 }
 
+pub(crate) fn sse_response<S>(sse_stream: S) -> Response
+where
+    S: futures_util::Stream<Item = Result<Event, std::convert::Infallible>> + Send + 'static,
+{
+    let mut resp = Sse::new(sse_stream).into_response();
+    resp.headers_mut().insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache, no-transform"),
+    );
+    resp
+}
+
 pub async fn chat_completions_handler(
     State(handle): State<ServerHandle>,
     Json(payload): Json<ChatCompletionRequest>,
@@ -981,7 +997,7 @@ pub async fn chat_completions_handler(
                 }
             }
         });
-        Sse::new(sse_stream).into_response()
+        sse_response(sse_stream)
     } else {
         let mut generated_ids = Vec::with_capacity(max_new);
         while let Some(tok_id) = token_rx.recv().await {

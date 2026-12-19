@@ -2245,7 +2245,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vyom-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "memmap2",
@@ -2259,7 +2259,7 @@ dependencies = [
 
 [[package]]
 name = "vyom-kv"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "ring",
@@ -2271,7 +2271,7 @@ dependencies = [
 
 [[package]]
 name = "vyom-metal"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "block",
  "bytemuck",
@@ -2289,7 +2289,7 @@ dependencies = [
 
 [[package]]
 name = "vyom-scheduler"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "serde",
@@ -2300,7 +2300,7 @@ dependencies = [
 
 [[package]]
 name = "vyom-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "bytemuck",
@@ -2324,7 +2324,7 @@ dependencies = [
 
 [[package]]
 name = "vyom-speculate"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",

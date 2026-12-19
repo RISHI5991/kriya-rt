@@ -30,31 +30,33 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
+DEFAULT_HF_HUB = Path.home() / ".cache" / "huggingface" / "hub"
+
 DEFAULT_MODELS: List[Dict[str, Any]] = [
     {
         "label": "Qwen2.5-1.5B-Instruct-4bit",
-        "path": "/Users/rishisharma/.cache/huggingface/hub/models--mlx-community--Qwen2.5-1.5B-Instruct-4bit/snapshots",
+        "path": str(DEFAULT_HF_HUB / "models--mlx-community--Qwen2.5-1.5B-Instruct-4bit" / "snapshots"),
         "ctx_size": 4096,
         "kv_quant": "bf16",
         "prompt_lengths": [128, 1024, 2048],
     },
     {
         "label": "Qwen2.5-3B-Instruct-4bit",
-        "path": "/Users/rishisharma/.cache/huggingface/hub/models--mlx-community--Qwen2.5-3B-Instruct-4bit/snapshots",
+        "path": str(DEFAULT_HF_HUB / "models--mlx-community--Qwen2.5-3B-Instruct-4bit" / "snapshots"),
         "ctx_size": 4096,
         "kv_quant": "bf16",
         "prompt_lengths": [128, 1024, 2048],
     },
     {
         "label": "Spark-X2.5-4B-OptiQ-4bit (INT8 KV)",
-        "path": "/Users/rishisharma/.cache/huggingface/hub/models--mlx-community--Spark-X2.5-4B-OptiQ-4bit/snapshots",
+        "path": str(DEFAULT_HF_HUB / "models--mlx-community--Spark-X2.5-4B-OptiQ-4bit" / "snapshots"),
         "ctx_size": 4096,
         "kv_quant": "int8",
         "prompt_lengths": [128, 1024, 2048],
     },
     {
         "label": "Spark-X2.5-4B-OptiQ-4bit (BF16 KV Spot-Check)",
-        "path": "/Users/rishisharma/.cache/huggingface/hub/models--mlx-community--Spark-X2.5-4B-OptiQ-4bit/snapshots",
+        "path": str(DEFAULT_HF_HUB / "models--mlx-community--Spark-X2.5-4B-OptiQ-4bit" / "snapshots"),
         "ctx_size": 2048,
         "kv_quant": "bf16",
         "prompt_lengths": [128, 1024],

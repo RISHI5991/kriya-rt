@@ -59,6 +59,37 @@ fn parse_kv_quant_int8(args: &[String]) -> Result<bool, String> {
     }
 }
 
+fn looks_like_local_path(raw: &str) -> bool {
+    raw.starts_with('/')
+        || raw.starts_with("./")
+        || raw.starts_with("../")
+        || raw == "."
+        || raw == ".."
+        || raw.starts_with('~')
+        || raw.contains('\\')
+}
+
+fn resolve_display_model_name(raw_arg: &str, fetched_from_hub: bool) -> Option<String> {
+    let trimmed = raw_arg.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if fetched_from_hub {
+        return Some(trimmed.to_string());
+    }
+    let path = std::path::Path::new(trimmed);
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::fs::canonicalize(path)
+                .ok()
+                .and_then(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
+                .filter(|s| !s.is_empty())
+        })
+}
+
 fn dir_safetensors_bytes(dir: &std::path::Path) -> u64 {
     std::fs::read_dir(dir)
         .into_iter()
@@ -92,7 +123,7 @@ async fn main() {
     }
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("vyom-server {}", env!("CARGO_PKG_VERSION"));
+        println!("vyom {}", env!("CARGO_PKG_VERSION"));
         return;
     }
 
@@ -148,37 +179,53 @@ async fn main() {
     }
 
     // 1. Resolve `--model <local_path_or_hf_repo_id>` (downloads all shards via `hub_fetcher` if not local)
-    let mut checkpoint_dir = args
-        .windows(2)
-        .find(|w| w[0] == "--model")
-        .map(|w| PathBuf::from(&w[1]));
+    let raw_model_arg = match flag_value(&args, "--model") {
+        Ok(Some(v)) if !v.trim().is_empty() => v,
+        Ok(Some(_)) => {
+            eprintln!("Error: --model requires a non-empty local path or Hugging Face repo ID.");
+            std::process::exit(2);
+        }
+        Ok(None) => {
+            eprintln!(
+                "Error: Vyom requires --model <local_checkpoint_dir_or_hf_repo> for serving or benchmarking. Synthetic execution is test-only."
+            );
+            std::process::exit(2);
+        }
+        Err(err) => {
+            eprintln!("Error: {err}");
+            std::process::exit(2);
+        }
+    };
 
-    if let Some(ckpt) = &checkpoint_dir
-        && !ckpt.exists()
-    {
-        let repo_id = ckpt.to_str().unwrap();
+    let requested_path = PathBuf::from(&raw_model_arg);
+    let (mut checkpoint_dir, fetched_from_hub) = if requested_path.exists() {
+        (requested_path, false)
+    } else if looks_like_local_path(&raw_model_arg) {
+        eprintln!("Error: local model path '{raw_model_arg}' does not exist.");
+        std::process::exit(1);
+    } else {
         println!(
             "[Vyom Hub] Model path '{}' not found locally. Fetching from Hugging Face Hub...",
-            repo_id
+            raw_model_arg
         );
-        checkpoint_dir = Some(
-            hub_fetcher::fetch_hf_model_files(repo_id)
-                .await
-                .expect("Failed to fetch model from Hugging Face Hub"),
-        );
-    }
+        let dir = hub_fetcher::fetch_hf_model_files(&raw_model_arg)
+            .await
+            .unwrap_or_else(|err| {
+                eprintln!(
+                    "Error: failed to fetch model '{raw_model_arg}' from Hugging Face Hub: {err}"
+                );
+                std::process::exit(1);
+            });
+        (dir, true)
+    };
 
-    // 2. Auto-compile `config.json` from checkpoint directory if present, otherwise use `--arch` profile
-    let arch_arg = args
+    let display_model_name = resolve_display_model_name(&raw_model_arg, fetched_from_hub);
+
+    // 2. Auto-compile `config.json` from checkpoint directory if present, otherwise require explicit `--arch`
+    let explicit_arch = args
         .windows(2)
         .find(|w| w[0] == "--arch")
-        .map(|w| w[1].as_str())
-        .unwrap_or("llama");
-
-    let mut checkpoint_dir = checkpoint_dir.unwrap_or_else(|| {
-        eprintln!("Vyom requires --model <local_checkpoint_dir_or_hf_repo> for serving or benchmarking. Synthetic execution is test-only.");
-        std::process::exit(2);
-    });
+        .map(|w| w[1].as_str());
 
     if checkpoint_dir.is_dir()
         && (checkpoint_dir.join("model.safetensors").is_file()
@@ -205,15 +252,34 @@ async fn main() {
         }
     }
 
-    let mut desc = HuggingFaceModelConfig::from_config_file(checkpoint_dir.join("config.json"))
-        .ok()
-        .unwrap_or_else(|| match arch_arg {
+    let config_path = checkpoint_dir.join("config.json");
+    let mut desc = if config_path.exists() {
+        HuggingFaceModelConfig::from_config_file(&config_path).unwrap_or_else(|err| {
+            eprintln!(
+                "Error: invalid config.json at '{}': {err}",
+                config_path.display()
+            );
+            std::process::exit(1);
+        })
+    } else if let Some(arch_arg) = explicit_arch {
+        match arch_arg {
             a if a.contains("qwen") => ModelArchDescriptor::qwen3_6_35b_a3b(),
             a if a.contains("mistral") => ModelArchDescriptor::mistral_7b_v0_3(),
             a if a.contains("gemma") => ModelArchDescriptor::gemma_2_9b(),
             a if a.contains("deepseek") => ModelArchDescriptor::deepseek_r1_distill_qwen_7b(),
             _ => ModelArchDescriptor::llama_3_2_3b(),
-        });
+        }
+    } else {
+        eprintln!(
+            "Error: missing config.json in '{}'. Pass a valid checkpoint directory or specify --arch.",
+            checkpoint_dir.display()
+        );
+        std::process::exit(1);
+    };
+
+    if let Some(name) = display_model_name {
+        desc.model_name = name;
+    }
 
     if let Some(custom_layers) = args
         .windows(2)
@@ -229,13 +295,11 @@ async fn main() {
         desc.layers.truncate(custom_layers);
     }
 
-    let shader_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let shader_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("kernels")
-        .join("metal");
+        .and_then(|p| p.parent())
+        .map(|p| p.join("kernels").join("metal"))
+        .unwrap_or_else(|| PathBuf::from("kernels/metal"));
 
     let kv_quant_int8 = parse_kv_quant_int8(&args).unwrap_or_else(|err| {
         eprintln!("Vyom: {err}");
@@ -633,9 +697,49 @@ async fn main() {
         let _ = tokio::signal::ctrl_c().await;
         println!("\nVyom server received termination signal; shutting down gracefully...");
     };
-    axum::serve(listener, app)
+    if let Err(err) = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal)
         .await
-        .unwrap();
+    {
+        eprintln!("Error: server failed: {err}");
+        std::process::exit(1);
+    }
     println!("Vyom server stopped successfully.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_display_model_name_hub_and_local() {
+        assert_eq!(
+            resolve_display_model_name("mlx-community/Qwen2.5-3B-Instruct-4bit", true),
+            Some("mlx-community/Qwen2.5-3B-Instruct-4bit".to_string())
+        );
+        assert_eq!(
+            resolve_display_model_name("/path/to/Qwen2.5-3B-Instruct-4bit", false),
+            Some("Qwen2.5-3B-Instruct-4bit".to_string())
+        );
+        assert_eq!(
+            resolve_display_model_name("/path/to/Qwen2.5-3B-Instruct-4bit/", false),
+            Some("Qwen2.5-3B-Instruct-4bit".to_string())
+        );
+        assert_eq!(
+            resolve_display_model_name("relative/Spark-X2.5-4B", false),
+            Some("Spark-X2.5-4B".to_string())
+        );
+        assert_eq!(resolve_display_model_name("   ", true), None);
+    }
+
+    #[test]
+    fn test_looks_like_local_path() {
+        assert!(looks_like_local_path("/tmp/missing-model"));
+        assert!(looks_like_local_path("./missing-model"));
+        assert!(looks_like_local_path("../missing-model"));
+        assert!(looks_like_local_path("~/models/foo"));
+        assert!(!looks_like_local_path(
+            "mlx-community/Qwen2.5-3B-Instruct-4bit"
+        ));
+    }
 }
