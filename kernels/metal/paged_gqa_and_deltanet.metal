@@ -2263,6 +2263,76 @@ kernel void gated_deltanet_recurrent_step(
     }
 }
 
+/// Parameters for Gated DeltaNet INT8 Recurrent State Snapshot & Restore.
+struct DeltaNetSnapshotParams {
+    uint num_rows;      // num_heads * head_val_dim for one GDN layer
+    uint head_key_dim;  // key dimension per row
+    uint _pad0;
+    uint _pad1;
+};
+
+/// Quantizes one GDN layer's FP32 recurrent state `[num_rows, head_key_dim]` into
+/// per-row INT8 + FP16 scale (`4x` memory reduction) for Radix Tree prefix caching.
+/// Grid: `(num_rows, 1, 1)`, Threads: `(32, 1, 1)`.
+kernel void snapshot_deltanet_state_int8(
+    device const float*              live_state      [[buffer(0)]],
+    device char*                     snapshot_i8     [[buffer(1)]],
+    device half*                     snapshot_scales [[buffer(2)]],
+    constant DeltaNetSnapshotParams& params          [[buffer(3)]],
+    uint                             tgp_id          [[threadgroup_position_in_grid]],
+    uint                             lane_id         [[thread_index_in_simdgroup]]
+) {
+    const uint row = tgp_id;
+    if (row >= params.num_rows) {
+        return;
+    }
+
+    const uint K = params.head_key_dim;
+    const uint base = row * K;
+
+    float max_abs = 0.0f;
+    for (uint d = lane_id; d < K; d += 32u) {
+        max_abs = max(max_abs, abs(live_state[base + d]));
+    }
+    max_abs = simd_max(max_abs);
+
+    const half scale_h = half(max_abs / 127.0f);
+    if (lane_id == 0u) {
+        snapshot_scales[row] = scale_h;
+    }
+
+    const float scale_f = float(scale_h);
+    const float inv_scale = (scale_f > 0.0f) ? (1.0f / scale_f) : 0.0f;
+    for (uint d = lane_id; d < K; d += 32u) {
+        float val = live_state[base + d];
+        snapshot_i8[base + d] = char(clamp(rint(val * inv_scale), -127.0f, 127.0f));
+    }
+}
+
+/// Dequantizes a Radix-cached INT8 GDN snapshot back into the live FP32 state buffer.
+/// Grid: `(num_rows, 1, 1)`, Threads: `(32, 1, 1)`.
+kernel void restore_deltanet_state_int8(
+    device const char*               snapshot_i8     [[buffer(0)]],
+    device const half*               snapshot_scales [[buffer(1)]],
+    device float*                    live_state      [[buffer(2)]],
+    constant DeltaNetSnapshotParams& params          [[buffer(3)]],
+    uint                             tgp_id          [[threadgroup_position_in_grid]],
+    uint                             lane_id         [[thread_index_in_simdgroup]]
+) {
+    const uint row = tgp_id;
+    if (row >= params.num_rows) {
+        return;
+    }
+
+    const uint K = params.head_key_dim;
+    const uint base = row * K;
+    const float scale = float(snapshot_scales[row]);
+
+    for (uint d = lane_id; d < K; d += 32u) {
+        live_state[base + d] = float(snapshot_i8[base + d]) * scale;
+    }
+}
+
 // ============================================================================
 // 6. Shared-KV Small-M Speculative Tree/Chain Verification & KV Scatter Kernels
 // ============================================================================

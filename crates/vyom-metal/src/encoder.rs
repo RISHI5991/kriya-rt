@@ -300,6 +300,15 @@ pub struct DeltaNetParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+pub struct DeltaNetSnapshotParams {
+    pub num_rows: u32,
+    pub head_key_dim: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 pub struct ActivationParams {
     pub num_elements: u32,
     pub variant: u32,
@@ -1947,6 +1956,11 @@ pub struct MetalExecutor {
     pub partial_attn_lse_buf: Buffer,
     pub tile_split_idx_buf: Buffer,
     pub recurrent_state_buf: Buffer,
+    pub recurrent_snapshot_i8_buf: Option<Buffer>,
+    pub recurrent_snapshot_scales_buf: Option<Buffer>,
+    pub recurrent_snapshot_slots: u32,
+    recurrent_snapshot_slot_i8_stride: u64,
+    recurrent_snapshot_slot_scales_stride: u64,
     pub alpha_decay_buf: Buffer,
     pub beta_lr_buf: Buffer,
     pub logits_buf: Buffer,
@@ -2004,6 +2018,21 @@ pub struct MetalExecutor {
     pub dispatches_per_layer: std::sync::atomic::AtomicUsize,
     pub hardware_profile: vyom_core::hardware::HardwareProfile,
     pub use_native_fp16: bool,
+}
+
+struct RecurrentLayerSnapshotSpan {
+    layer_idx: usize,
+    num_rows: u32,
+    head_key_dim: u32,
+    i8_offset: u64,
+    scales_offset: u64,
+}
+
+struct RecurrentSnapshotLayout {
+    num_slots: u32,
+    slot_i8_stride: u64,
+    slot_scales_stride: u64,
+    layers: Vec<RecurrentLayerSnapshotSpan>,
 }
 
 impl MetalExecutor {
@@ -2216,6 +2245,52 @@ impl MetalExecutor {
         rope_specs
     }
 
+    /// Computes per-slot INT8 Gated DeltaNet snapshot layout (`0` slots / `0` bytes for non-GDN models).
+    fn recurrent_snapshot_layout(descriptor: &ModelArchDescriptor) -> RecurrentSnapshotLayout {
+        let mut layers = Vec::new();
+        let mut i8_offset = 0u64;
+        let mut scales_offset = 0u64;
+        for (layer_idx, layer) in descriptor.layers.iter().enumerate() {
+            if let SequenceMixerDescriptor::GatedDeltaNetRecurrence {
+                num_heads,
+                head_key_dim,
+                head_val_dim,
+                ..
+            } = layer.seq_mixer
+            {
+                let num_rows = num_heads.saturating_mul(head_val_dim);
+                let i8_bytes =
+                    ((num_rows as u64 * head_key_dim as u64).div_ceil(256) * 256).max(256);
+                let scales_bytes = ((num_rows as u64 * 2).div_ceil(256) * 256).max(256);
+                layers.push(RecurrentLayerSnapshotSpan {
+                    layer_idx,
+                    num_rows,
+                    head_key_dim,
+                    i8_offset,
+                    scales_offset,
+                });
+                i8_offset = i8_offset.saturating_add(i8_bytes);
+                scales_offset = scales_offset.saturating_add(scales_bytes);
+            }
+        }
+        if layers.is_empty() {
+            return RecurrentSnapshotLayout {
+                num_slots: 0,
+                slot_i8_stride: 0,
+                slot_scales_stride: 0,
+                layers,
+            };
+        }
+        let per_slot_bytes = i8_offset.saturating_add(scales_offset).max(1);
+        let num_slots = ((128 * 1024 * 1024) / per_slot_bytes).clamp(8, 32) as u32;
+        RecurrentSnapshotLayout {
+            num_slots,
+            slot_i8_stride: i8_offset,
+            slot_scales_stride: scales_offset,
+            layers,
+        }
+    }
+
     /// Estimates the exact pre-allocated activation, BSR, MoE, RoPE, tree-KV, and logits scratch
     /// memory consumed by [`MetalExecutor`] so [`vyom_core::hardware::MemoryBudgetPlan`] budgets
     /// KV capacity before allocating GPU buffers.
@@ -2290,7 +2365,17 @@ impl MetalExecutor {
             (vocab_capped * 2).max(1024),
             rope_bytes,
         ];
-        sizes.into_iter().map(|b| b.max(256) as u64).sum()
+        let snap_layout = Self::recurrent_snapshot_layout(descriptor);
+        let recurrent_snapshot_bytes = (snap_layout.num_slots as u64).saturating_mul(
+            snap_layout
+                .slot_i8_stride
+                .saturating_add(snap_layout.slot_scales_stride),
+        );
+        sizes
+            .into_iter()
+            .map(|b| b.max(256) as u64)
+            .sum::<u64>()
+            .saturating_add(recurrent_snapshot_bytes)
     }
 
     fn precompile_int8_kv_kernels(
@@ -2436,6 +2521,7 @@ impl MetalExecutor {
             "moe_router_topk_and_histogram",
             "moe_router_prefix_scan_and_scatter",
             "q4_g64_routed_moe_gemv",
+            "q4_aligned_routed_moe_gemv_sub8",
             "moe_combine_routed_and_shared_bf16",
             "fused_qknorm_rope_and_kv_append",
             "bsr_paged_gqa_decode_stage1",
@@ -2455,6 +2541,8 @@ impl MetalExecutor {
             "scatter_accepted_kv_bf16",
             "scatter_accepted_kv_int8",
             "gated_deltanet_recurrent_step",
+            "snapshot_deltanet_state_int8",
+            "restore_deltanet_state_int8",
             "apply_rope_inplace",
             "fused_residual_add_rms_norm_bf16",
             "fused_gated_activation_bf16",
@@ -2522,6 +2610,23 @@ impl MetalExecutor {
             num_layers * 32 * 128 * 128 * std::mem::size_of::<f32>()
         } else {
             256
+        };
+        let snap_layout = Self::recurrent_snapshot_layout(descriptor);
+        let recurrent_snapshot_slots = snap_layout.num_slots;
+        let recurrent_snapshot_slot_i8_stride = snap_layout.slot_i8_stride;
+        let recurrent_snapshot_slot_scales_stride = snap_layout.slot_scales_stride;
+        let (recurrent_snapshot_i8_buf, recurrent_snapshot_scales_buf) = if recurrent_snapshot_slots
+            > 0
+        {
+            let i8_bytes = (recurrent_snapshot_slots as u64) * recurrent_snapshot_slot_i8_stride;
+            let scales_bytes =
+                (recurrent_snapshot_slots as u64) * recurrent_snapshot_slot_scales_stride;
+            (
+                Some(device.new_buffer(i8_bytes.max(256), shared)),
+                Some(device.new_buffer(scales_bytes.max(256), shared)),
+            )
+        } else {
+            (None, None)
         };
 
         let ones_f32 = vec![0.9f32; 256];
@@ -2629,6 +2734,11 @@ impl MetalExecutor {
             tile_split_idx_buf,
             split_k_splits_buf: alloc(max_batch_toks.max(64) * 4),
             recurrent_state_buf: alloc(deltanet_state_bytes),
+            recurrent_snapshot_i8_buf,
+            recurrent_snapshot_scales_buf,
+            recurrent_snapshot_slots,
+            recurrent_snapshot_slot_i8_stride,
+            recurrent_snapshot_slot_scales_stride,
             alpha_decay_buf,
             beta_lr_buf,
             logits_buf: alloc(decode_and_logits_max_toks * vocab_capped * 2),
@@ -3000,6 +3110,156 @@ impl MetalExecutor {
             }
         }
         debug_assert_eq!(cursor, payload.len());
+        Ok(())
+    }
+
+    /// Snapshots every Gated DeltaNet layer's live FP32 recurrent state into INT8 Radix slot `slot_id`
+    /// (`4x` memory reduction via per-row FP16 scale + INT8 values).
+    pub fn snapshot_recurrent_state_to_slot(
+        &mut self,
+        desc: &ModelArchDescriptor,
+        slot_id: u32,
+    ) -> Result<(), MetalError> {
+        self.dispatch_recurrent_snapshot_op(desc, slot_id, false)
+    }
+
+    /// Restores every Gated DeltaNet layer's INT8 Radix snapshot from `slot_id` back into live FP32 state.
+    pub fn restore_recurrent_state_from_slot(
+        &mut self,
+        desc: &ModelArchDescriptor,
+        slot_id: u32,
+    ) -> Result<(), MetalError> {
+        self.dispatch_recurrent_snapshot_op(desc, slot_id, true)
+    }
+
+    fn dispatch_recurrent_snapshot_op(
+        &mut self,
+        desc: &ModelArchDescriptor,
+        slot_id: u32,
+        is_restore: bool,
+    ) -> Result<(), MetalError> {
+        let (Some(i8_buf), Some(scales_buf)) = (
+            self.recurrent_snapshot_i8_buf.as_ref(),
+            self.recurrent_snapshot_scales_buf.as_ref(),
+        ) else {
+            return Err(MetalError::InvalidExecutionInput(
+                "recurrent snapshot requested for a model without GatedDeltaNet layers".into(),
+            ));
+        };
+        if slot_id >= self.recurrent_snapshot_slots {
+            return Err(MetalError::InvalidExecutionInput(format!(
+                "recurrent snapshot slot {slot_id} out of bounds (slots={})",
+                self.recurrent_snapshot_slots
+            )));
+        }
+
+        let snap_layout = Self::recurrent_snapshot_layout(desc);
+        if snap_layout.layers.is_empty() {
+            return Err(MetalError::InvalidExecutionInput(
+                "descriptor contains no GatedDeltaNetRecurrence layers".into(),
+            ));
+        }
+        if snap_layout.slot_i8_stride != self.recurrent_snapshot_slot_i8_stride
+            || snap_layout.slot_scales_stride != self.recurrent_snapshot_slot_scales_stride
+        {
+            return Err(MetalError::InvalidExecutionInput(
+                "descriptor GatedDeltaNet geometry does not match executor snapshot layout".into(),
+            ));
+        }
+
+        let slot_i8_base = (slot_id as u64) * self.recurrent_snapshot_slot_i8_stride;
+        let slot_scales_base = (slot_id as u64) * self.recurrent_snapshot_slot_scales_stride;
+        let live_buf_len = self.recurrent_state_buf.length();
+        let i8_buf_len = i8_buf.length();
+        let scales_buf_len = scales_buf.length();
+
+        for span in &snap_layout.layers {
+            let layer_state_offset =
+                (span.layer_idx * 32 * 128 * 128 * std::mem::size_of::<f32>()) as u64;
+            let row_elems = (span.num_rows as u64)
+                .checked_mul(span.head_key_dim as u64)
+                .ok_or_else(|| {
+                    MetalError::InvalidExecutionInput("GDN state dimensions overflow".into())
+                })?;
+            let live_bytes = row_elems
+                .checked_mul(std::mem::size_of::<f32>() as u64)
+                .ok_or_else(|| {
+                    MetalError::InvalidExecutionInput("GDN live byte size overflow".into())
+                })?;
+            if layer_state_offset.saturating_add(live_bytes) > live_buf_len {
+                return Err(MetalError::InvalidExecutionInput(format!(
+                    "GDN layer {} live state span {layer_state_offset}..{} exceeds recurrent_state_buf ({live_buf_len})",
+                    span.layer_idx,
+                    layer_state_offset.saturating_add(live_bytes)
+                )));
+            }
+            if slot_i8_base
+                .saturating_add(span.i8_offset)
+                .saturating_add(row_elems)
+                > i8_buf_len
+                || slot_scales_base
+                    .saturating_add(span.scales_offset)
+                    .saturating_add((span.num_rows as u64) * 2)
+                    > scales_buf_len
+            {
+                return Err(MetalError::InvalidExecutionInput(format!(
+                    "GDN layer {} snapshot slot {slot_id} exceeds snapshot buffer bounds",
+                    span.layer_idx
+                )));
+            }
+        }
+
+        let kernel_name = if is_restore {
+            "restore_deltanet_state_int8"
+        } else {
+            "snapshot_deltanet_state_int8"
+        };
+        let pso = self.pipeline_cache.get_or_compile(kernel_name)?;
+        let cmd_queue = self.command_queue.clone();
+        let cmd_buf = cmd_queue.new_command_buffer();
+        let enc = cmd_buf.new_compute_command_encoder();
+
+        for span in &snap_layout.layers {
+            if span.num_rows == 0 || span.head_key_dim == 0 {
+                continue;
+            }
+            let layer_state_offset =
+                (span.layer_idx * 32 * 128 * 128 * std::mem::size_of::<f32>()) as u64;
+            let params = DeltaNetSnapshotParams {
+                num_rows: span.num_rows,
+                head_key_dim: span.head_key_dim,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            enc.set_compute_pipeline_state(&pso);
+            if is_restore {
+                enc.set_buffer(0, Some(i8_buf), slot_i8_base + span.i8_offset);
+                enc.set_buffer(1, Some(scales_buf), slot_scales_base + span.scales_offset);
+                enc.set_buffer(2, Some(&self.recurrent_state_buf), layer_state_offset);
+            } else {
+                enc.set_buffer(0, Some(&self.recurrent_state_buf), layer_state_offset);
+                enc.set_buffer(1, Some(i8_buf), slot_i8_base + span.i8_offset);
+                enc.set_buffer(2, Some(scales_buf), slot_scales_base + span.scales_offset);
+            }
+            enc.set_bytes(
+                3,
+                std::mem::size_of::<DeltaNetSnapshotParams>() as u64,
+                &params as *const _ as *const _,
+            );
+            enc.dispatch_thread_groups(
+                MTLSize::new(span.num_rows as u64, 1, 1),
+                MTLSize::new(32, 1, 1),
+            );
+        }
+
+        enc.end_encoding();
+        cmd_buf.commit();
+        cmd_buf.wait_until_completed();
+        if cmd_buf.status() == MTLCommandBufferStatus::Error {
+            return Err(MetalError::ExecutionError(format!(
+                "Metal command buffer failed during {kernel_name}"
+            )));
+        }
         Ok(())
     }
 
@@ -4553,6 +4813,249 @@ impl MetalExecutor {
                 intermediate_size,
             )
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_routed_moe_gemv(
+        pipeline_cache: &mut MetalPipelineCache,
+        enc: &ComputeCommandEncoderRef,
+        expert_weights: &Buffer,
+        expert_scales_biases: Option<&Buffer>,
+        input_x: &Buffer,
+        selected_experts: &Buffer,
+        expert_outputs: &Buffer,
+        params: &RoutedExpertGemvParams,
+        input_is_per_slot: u32,
+    ) -> Result<(), MetalError> {
+        if let Some(scales) = expert_scales_biases {
+            let pso = pipeline_cache.get_or_compile("q4_aligned_routed_moe_gemv_sub8")?;
+            enc.set_compute_pipeline_state(&pso);
+            enc.set_buffer(0, Some(expert_weights), 0);
+            enc.set_buffer(1, Some(scales), 0);
+            enc.set_buffer(2, Some(input_x), 0);
+            enc.set_buffer(3, Some(selected_experts), 0);
+            enc.set_buffer(4, Some(expert_outputs), 0);
+            enc.set_bytes(
+                5,
+                std::mem::size_of::<RoutedExpertGemvParams>() as u64,
+                params as *const _ as *const _,
+            );
+            enc.set_bytes(6, 4, &input_is_per_slot as *const _ as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize::new(
+                    params.out_dim.div_ceil(16) as u64,
+                    params.num_active_experts as u64,
+                    params.num_tokens as u64,
+                ),
+                MTLSize::new(128, 1, 1),
+            );
+        } else {
+            let pso = pipeline_cache.get_or_compile("q4_g64_routed_moe_gemv")?;
+            enc.set_compute_pipeline_state(&pso);
+            enc.set_buffer(0, Some(expert_weights), 0);
+            enc.set_buffer(1, Some(input_x), 0);
+            enc.set_buffer(2, Some(selected_experts), 0);
+            enc.set_buffer(3, Some(expert_outputs), 0);
+            enc.set_bytes(
+                4,
+                std::mem::size_of::<RoutedExpertGemvParams>() as u64,
+                params as *const _ as *const _,
+            );
+            enc.set_bytes(5, 4, &input_is_per_slot as *const _ as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize::new(
+                    params.out_dim.div_ceil(4) as u64,
+                    params.num_active_experts as u64,
+                    params.num_tokens as u64,
+                ),
+                MTLSize::new(128, 1, 1),
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_sparse_moe_mlp(
+        pipeline_cache: &mut MetalPipelineCache,
+        enc: &ComputeCommandEncoderRef,
+        lw: &LayerGpuBuffers,
+        norm_out_buf: &Buffer,
+        moe_router_logits_buf: &Buffer,
+        moe_selected_experts_buf: &Buffer,
+        moe_selected_weights_buf: &Buffer,
+        moe_expert_counts_buf: &Buffer,
+        moe_expert_offsets_buf: &Buffer,
+        moe_token_slot_buf: &Buffer,
+        moe_scatter_map_buf: &Buffer,
+        gate_buf: &Buffer,
+        up_buf: &Buffer,
+        mlp_hidden_buf: &Buffer,
+        moe_routed_out_buf: &Buffer,
+        moe_shared_out_buf: &Buffer,
+        proj_out_buf: &Buffer,
+        num_tokens: u32,
+        hidden_size: u32,
+        num_total_experts: u32,
+        num_active_experts: u32,
+        expert_intermediate_size: u32,
+        activation: ActivationVariant,
+        normalize_topk_weights: bool,
+        has_shared_expert: bool,
+    ) -> Result<(), MetalError> {
+        Self::encode_q4_linear(
+            pipeline_cache,
+            enc,
+            &lw.moe_router_gate,
+            None,
+            norm_out_buf,
+            0,
+            moe_router_logits_buf,
+            num_tokens,
+            num_total_experts,
+            hidden_size,
+        )?;
+
+        let route_params = MoeRouteParams {
+            num_tokens,
+            num_total_experts,
+            num_active_experts,
+            normalize_weights: u32::from(normalize_topk_weights),
+        };
+
+        let topk_pso = pipeline_cache.get_or_compile("moe_router_topk_and_histogram")?;
+        enc.set_compute_pipeline_state(&topk_pso);
+        enc.set_buffer(0, Some(moe_router_logits_buf), 0);
+        enc.set_buffer(1, Some(moe_selected_experts_buf), 0);
+        enc.set_buffer(2, Some(moe_selected_weights_buf), 0);
+        enc.set_buffer(3, Some(moe_expert_counts_buf), 0);
+        enc.set_buffer(4, Some(moe_token_slot_buf), 0);
+        enc.set_bytes(
+            5,
+            std::mem::size_of::<MoeRouteParams>() as u64,
+            &route_params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(num_tokens.div_ceil(64) as u64, 1, 1),
+            MTLSize::new(64, 1, 1),
+        );
+
+        let scan_pso = pipeline_cache.get_or_compile("moe_router_prefix_scan_and_scatter")?;
+        enc.set_compute_pipeline_state(&scan_pso);
+        enc.set_buffer(0, Some(moe_expert_counts_buf), 0);
+        enc.set_buffer(1, Some(moe_expert_offsets_buf), 0);
+        enc.set_buffer(2, Some(moe_selected_experts_buf), 0);
+        enc.set_buffer(3, Some(moe_token_slot_buf), 0);
+        enc.set_buffer(4, Some(moe_scatter_map_buf), 0);
+        enc.set_bytes(
+            5,
+            std::mem::size_of::<MoeRouteParams>() as u64,
+            &route_params as *const _ as *const _,
+        );
+        let total_assign = (num_tokens * num_active_experts).max(64);
+        enc.dispatch_thread_groups(
+            MTLSize::new(total_assign.div_ceil(64) as u64, 1, 1),
+            MTLSize::new(64, 1, 1),
+        );
+
+        let h_k_blocks = hidden_size.div_ceil(64);
+        let up_params = RoutedExpertGemvParams {
+            num_tokens,
+            num_active_experts,
+            out_dim: expert_intermediate_size,
+            in_dim: hidden_size,
+            num_k_blocks: h_k_blocks,
+            expert_stride_blks: expert_intermediate_size * h_k_blocks,
+        };
+        Self::encode_routed_moe_gemv(
+            pipeline_cache,
+            enc,
+            &lw.gate_proj,
+            lw.gate_proj_scales.as_ref(),
+            norm_out_buf,
+            moe_selected_experts_buf,
+            gate_buf,
+            &up_params,
+            0,
+        )?;
+        Self::encode_routed_moe_gemv(
+            pipeline_cache,
+            enc,
+            &lw.up_proj,
+            lw.up_proj_scales.as_ref(),
+            norm_out_buf,
+            moe_selected_experts_buf,
+            up_buf,
+            &up_params,
+            0,
+        )?;
+
+        let act_pso = pipeline_cache.get_or_compile("fused_gated_activation_bf16")?;
+        let total_routed_inter = num_tokens * num_active_experts * expert_intermediate_size;
+        let act_params = ActivationParams {
+            num_elements: total_routed_inter,
+            variant: match activation {
+                ActivationVariant::SwiGLU => 0,
+                ActivationVariant::GeGLU => 1,
+                ActivationVariant::ReLU => 2,
+            },
+        };
+        enc.set_compute_pipeline_state(&act_pso);
+        enc.set_buffer(0, Some(gate_buf), 0);
+        enc.set_buffer(1, Some(up_buf), 0);
+        enc.set_buffer(2, Some(mlp_hidden_buf), 0);
+        enc.set_bytes(
+            3,
+            std::mem::size_of::<ActivationParams>() as u64,
+            &act_params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(total_routed_inter.div_ceil(256) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+
+        let inter_k_blks = expert_intermediate_size.div_ceil(64);
+        let down_params = RoutedExpertGemvParams {
+            num_tokens,
+            num_active_experts,
+            out_dim: hidden_size,
+            in_dim: expert_intermediate_size,
+            num_k_blocks: inter_k_blks,
+            expert_stride_blks: hidden_size * inter_k_blks,
+        };
+        Self::encode_routed_moe_gemv(
+            pipeline_cache,
+            enc,
+            &lw.down_proj,
+            lw.down_proj_scales.as_ref(),
+            mlp_hidden_buf,
+            moe_selected_experts_buf,
+            moe_routed_out_buf,
+            &down_params,
+            1,
+        )?;
+
+        let combine_pso = pipeline_cache.get_or_compile("moe_combine_routed_and_shared_bf16")?;
+        let combine_params = MoeCombineParams {
+            num_tokens,
+            hidden_size,
+            num_active_experts,
+            has_shared_expert: u32::from(has_shared_expert),
+        };
+        enc.set_compute_pipeline_state(&combine_pso);
+        enc.set_buffer(0, Some(moe_routed_out_buf), 0);
+        enc.set_buffer(1, Some(moe_selected_weights_buf), 0);
+        enc.set_buffer(2, Some(moe_shared_out_buf), 0);
+        enc.set_buffer(3, Some(proj_out_buf), 0);
+        enc.set_bytes(
+            4,
+            std::mem::size_of::<MoeCombineParams>() as u64,
+            &combine_params as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(hidden_size.div_ceil(64) as u64, num_tokens as u64, 1),
+            MTLSize::new(64, 1, 1),
+        );
+        Ok(())
     }
 
     /// Reads the normalized hidden state vector (`[hidden_size]` in f32) from unified memory
@@ -6739,199 +7242,33 @@ impl MetalExecutor {
                     normalize_topk_weights,
                     shared_expert_intermediate_size,
                 } => {
-                    // GPU-resident MoE routing for prefill batching (Closes Gap 4)
-                    // Compute dynamic router logits directly from hidden state
-                    Self::encode_q4_linear(
+                    Self::encode_sparse_moe_mlp(
                         &mut self.pipeline_cache,
                         enc,
-                        &lw.moe_router_gate,
-                        None,
+                        &lw,
                         &self.norm_out_buf,
-                        0,
                         &self.moe_router_logits_buf,
+                        &self.moe_selected_experts_buf,
+                        &self.moe_selected_weights_buf,
+                        &self.moe_expert_counts_buf,
+                        &self.moe_expert_offsets_buf,
+                        &self.moe_token_slot_buf,
+                        &self.moe_scatter_map_buf,
+                        &self.gate_buf,
+                        &self.up_buf,
+                        &self.mlp_hidden_buf,
+                        &self.moe_routed_out_buf,
+                        &self.moe_shared_out_buf,
+                        &self.proj_out_buf,
                         num_tokens,
-                        num_total_experts,
                         h,
-                    )?;
-
-                    let route_params = MoeRouteParams {
-                        num_tokens,
                         num_total_experts,
                         num_active_experts,
-                        normalize_weights: u32::from(normalize_topk_weights),
-                    };
-
-                    // Stage 1: Top-K Expert Selection & Atomic Histogram
-                    let topk_pso = self
-                        .pipeline_cache
-                        .get_or_compile("moe_router_topk_and_histogram")?;
-                    enc.set_compute_pipeline_state(&topk_pso);
-                    enc.set_buffer(0, Some(&self.moe_router_logits_buf), 0);
-                    enc.set_buffer(1, Some(&self.moe_selected_experts_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_selected_weights_buf), 0);
-                    enc.set_buffer(3, Some(&self.moe_expert_counts_buf), 0);
-                    enc.set_buffer(4, Some(&self.moe_token_slot_buf), 0);
-                    enc.set_bytes(
-                        5,
-                        std::mem::size_of::<MoeRouteParams>() as u64,
-                        &route_params as *const _ as *const _,
-                    );
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(num_tokens.div_ceil(64) as u64, 1, 1),
-                        MTLSize::new(64, 1, 1),
-                    );
-
-                    // Stage 2: Exclusive Prefix Scan & Token Scatter Map
-                    let scan_pso = self
-                        .pipeline_cache
-                        .get_or_compile("moe_router_prefix_scan_and_scatter")?;
-                    enc.set_compute_pipeline_state(&scan_pso);
-                    enc.set_buffer(0, Some(&self.moe_expert_counts_buf), 0);
-                    enc.set_buffer(1, Some(&self.moe_expert_offsets_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_selected_experts_buf), 0);
-                    enc.set_buffer(3, Some(&self.moe_token_slot_buf), 0);
-                    enc.set_buffer(4, Some(&self.moe_scatter_map_buf), 0);
-                    enc.set_bytes(
-                        5,
-                        std::mem::size_of::<MoeRouteParams>() as u64,
-                        &route_params as *const _ as *const _,
-                    );
-                    let total_assign = (num_tokens * num_active_experts).max(64);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(total_assign.div_ceil(64) as u64, 1, 1),
-                        MTLSize::new(64, 1, 1),
-                    );
-
-                    // Stage 3: Routed Experts Gate & Up Projections
-                    let routed_pso = self
-                        .pipeline_cache
-                        .get_or_compile("q4_g64_routed_moe_gemv")?;
-                    let up_params = RoutedExpertGemvParams {
-                        num_tokens,
-                        num_active_experts,
-                        out_dim: expert_intermediate_size,
-                        in_dim: h,
-                        num_k_blocks: h.div_ceil(64),
-                        expert_stride_blks: expert_intermediate_size * h.div_ceil(64),
-                    };
-                    let input_per_slot_false: u32 = 0;
-                    enc.set_compute_pipeline_state(&routed_pso);
-                    enc.set_buffer(0, Some(&lw.gate_proj), 0);
-                    enc.set_buffer(1, Some(&self.norm_out_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_selected_experts_buf), 0);
-                    enc.set_buffer(3, Some(&self.gate_buf), 0);
-                    enc.set_bytes(
-                        4,
-                        std::mem::size_of::<RoutedExpertGemvParams>() as u64,
-                        &up_params as *const _ as *const _,
-                    );
-                    enc.set_bytes(5, 4, &input_per_slot_false as *const _ as *const _);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(
-                            expert_intermediate_size.div_ceil(4) as u64,
-                            num_active_experts as u64,
-                            num_tokens as u64,
-                        ),
-                        MTLSize::new(128, 1, 1),
-                    );
-
-                    enc.set_buffer(0, Some(&lw.up_proj), 0);
-                    enc.set_buffer(3, Some(&self.up_buf), 0);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(
-                            expert_intermediate_size.div_ceil(4) as u64,
-                            num_active_experts as u64,
-                            num_tokens as u64,
-                        ),
-                        MTLSize::new(128, 1, 1),
-                    );
-
-                    // Stage 4: Fused SwiGLU Activation across all routed intermediate
-                    let act_pso = self
-                        .pipeline_cache
-                        .get_or_compile("fused_gated_activation_bf16")?;
-                    let total_routed_inter =
-                        num_tokens * num_active_experts * expert_intermediate_size;
-                    let act_params = ActivationParams {
-                        num_elements: total_routed_inter,
-                        variant: match activation {
-                            ActivationVariant::SwiGLU => 0,
-                            ActivationVariant::GeGLU => 1,
-                            ActivationVariant::ReLU => 2,
-                        },
-                    };
-                    enc.set_compute_pipeline_state(&act_pso);
-                    enc.set_buffer(0, Some(&self.gate_buf), 0);
-                    enc.set_buffer(1, Some(&self.up_buf), 0);
-                    enc.set_buffer(2, Some(&self.mlp_hidden_buf), 0);
-                    enc.set_bytes(
-                        3,
-                        std::mem::size_of::<ActivationParams>() as u64,
-                        &act_params as *const _ as *const _,
-                    );
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(total_routed_inter.div_ceil(256) as u64, 1, 1),
-                        MTLSize::new(256, 1, 1),
-                    );
-
-                    // Stage 5: Routed Experts Down Projection
-                    let inter_k_blks = expert_intermediate_size.div_ceil(64);
-                    let down_params = RoutedExpertGemvParams {
-                        num_tokens,
-                        num_active_experts,
-                        out_dim: h,
-                        in_dim: expert_intermediate_size,
-                        num_k_blocks: inter_k_blks,
-                        expert_stride_blks: h * inter_k_blks,
-                    };
-                    let input_per_slot_true: u32 = 1;
-                    let routed_down_pso = self
-                        .pipeline_cache
-                        .get_or_compile("q4_g64_routed_moe_gemv")?;
-                    enc.set_compute_pipeline_state(&routed_down_pso);
-                    enc.set_buffer(0, Some(&lw.down_proj), 0);
-                    enc.set_buffer(1, Some(&self.mlp_hidden_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_selected_experts_buf), 0);
-                    enc.set_buffer(3, Some(&self.moe_routed_out_buf), 0);
-                    enc.set_bytes(
-                        4,
-                        std::mem::size_of::<RoutedExpertGemvParams>() as u64,
-                        &down_params as *const _ as *const _,
-                    );
-                    enc.set_bytes(5, 4, &input_per_slot_true as *const _ as *const _);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(
-                            h.div_ceil(4) as u64,
-                            num_active_experts as u64,
-                            num_tokens as u64,
-                        ),
-                        MTLSize::new(128, 1, 1),
-                    );
-
-                    // Stage 6: Combine Top-K Weighted Routed Experts + Shared Expert
-                    let combine_pso = self
-                        .pipeline_cache
-                        .get_or_compile("moe_combine_routed_and_shared_bf16")?;
-                    let combine_params = MoeCombineParams {
-                        num_tokens,
-                        hidden_size: h,
-                        num_active_experts,
-                        has_shared_expert: u32::from(shared_expert_intermediate_size.is_some()),
-                    };
-                    enc.set_compute_pipeline_state(&combine_pso);
-                    enc.set_buffer(0, Some(&self.moe_routed_out_buf), 0);
-                    enc.set_buffer(1, Some(&self.moe_selected_weights_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_shared_out_buf), 0);
-                    enc.set_buffer(3, Some(&self.proj_out_buf), 0);
-                    enc.set_bytes(
-                        4,
-                        std::mem::size_of::<MoeCombineParams>() as u64,
-                        &combine_params as *const _ as *const _,
-                    );
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(h.div_ceil(64) as u64, num_tokens as u64, 1),
-                        MTLSize::new(64, 1, 1),
-                    );
+                        expert_intermediate_size,
+                        activation,
+                        normalize_topk_weights,
+                        shared_expert_intermediate_size.is_some(),
+                    )?;
                 }
             }
 
@@ -7902,198 +8239,33 @@ impl MetalExecutor {
                     normalize_topk_weights,
                     shared_expert_intermediate_size,
                 } => {
-                    // Compute dynamic router logits directly from hidden state
-                    Self::encode_q4_linear(
+                    Self::encode_sparse_moe_mlp(
                         &mut self.pipeline_cache,
                         enc,
-                        &lw.moe_router_gate,
-                        None,
+                        &lw,
                         &self.norm_out_buf,
-                        0,
                         &self.moe_router_logits_buf,
+                        &self.moe_selected_experts_buf,
+                        &self.moe_selected_weights_buf,
+                        &self.moe_expert_counts_buf,
+                        &self.moe_expert_offsets_buf,
+                        &self.moe_token_slot_buf,
+                        &self.moe_scatter_map_buf,
+                        &self.gate_buf,
+                        &self.up_buf,
+                        &self.mlp_hidden_buf,
+                        &self.moe_routed_out_buf,
+                        &self.moe_shared_out_buf,
+                        &self.proj_out_buf,
                         num_tokens,
-                        num_total_experts,
                         h,
-                    )?;
-
-                    let route_params = MoeRouteParams {
-                        num_tokens,
                         num_total_experts,
                         num_active_experts,
-                        normalize_weights: u32::from(normalize_topk_weights),
-                    };
-
-                    // Stage 1: Top-K Expert Selection & Atomic Histogram
-                    let topk_pso = self
-                        .pipeline_cache
-                        .get_or_compile("moe_router_topk_and_histogram")?;
-                    enc.set_compute_pipeline_state(&topk_pso);
-                    enc.set_buffer(0, Some(&self.moe_router_logits_buf), 0);
-                    enc.set_buffer(1, Some(&self.moe_selected_experts_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_selected_weights_buf), 0);
-                    enc.set_buffer(3, Some(&self.moe_expert_counts_buf), 0);
-                    enc.set_buffer(4, Some(&self.moe_token_slot_buf), 0);
-                    enc.set_bytes(
-                        5,
-                        std::mem::size_of::<MoeRouteParams>() as u64,
-                        &route_params as *const _ as *const _,
-                    );
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(num_tokens.div_ceil(64) as u64, 1, 1),
-                        MTLSize::new(64, 1, 1),
-                    );
-
-                    // Stage 2: Exclusive Prefix Scan & Token Scatter Map
-                    let scan_pso = self
-                        .pipeline_cache
-                        .get_or_compile("moe_router_prefix_scan_and_scatter")?;
-                    enc.set_compute_pipeline_state(&scan_pso);
-                    enc.set_buffer(0, Some(&self.moe_expert_counts_buf), 0);
-                    enc.set_buffer(1, Some(&self.moe_expert_offsets_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_selected_experts_buf), 0);
-                    enc.set_buffer(3, Some(&self.moe_token_slot_buf), 0);
-                    enc.set_buffer(4, Some(&self.moe_scatter_map_buf), 0);
-                    enc.set_bytes(
-                        5,
-                        std::mem::size_of::<MoeRouteParams>() as u64,
-                        &route_params as *const _ as *const _,
-                    );
-                    let total_assign = (num_tokens * num_active_experts).max(64);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(total_assign.div_ceil(64) as u64, 1, 1),
-                        MTLSize::new(64, 1, 1),
-                    );
-
-                    // Stage 3: Routed Experts Gate & Up Projections (`q4_g64_routed_moe_gemv`)
-                    let routed_pso = self
-                        .pipeline_cache
-                        .get_or_compile("q4_g64_routed_moe_gemv")?;
-                    let up_params = RoutedExpertGemvParams {
-                        num_tokens,
-                        num_active_experts,
-                        out_dim: expert_intermediate_size,
-                        in_dim: h,
-                        num_k_blocks,
-                        expert_stride_blks: expert_intermediate_size * num_k_blocks,
-                    };
-                    let input_per_slot_false: u32 = 0;
-                    enc.set_compute_pipeline_state(&routed_pso);
-                    enc.set_buffer(0, Some(&lw.gate_proj), 0);
-                    enc.set_buffer(1, Some(&self.norm_out_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_selected_experts_buf), 0);
-                    enc.set_buffer(3, Some(&self.gate_buf), 0);
-                    enc.set_bytes(
-                        4,
-                        std::mem::size_of::<RoutedExpertGemvParams>() as u64,
-                        &up_params as *const _ as *const _,
-                    );
-                    enc.set_bytes(5, 4, &input_per_slot_false as *const _ as *const _);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(
-                            expert_intermediate_size.div_ceil(4) as u64,
-                            num_active_experts as u64,
-                            num_tokens as u64,
-                        ),
-                        MTLSize::new(128, 1, 1),
-                    );
-
-                    enc.set_buffer(0, Some(&lw.up_proj), 0);
-                    enc.set_buffer(3, Some(&self.up_buf), 0);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(
-                            expert_intermediate_size.div_ceil(4) as u64,
-                            num_active_experts as u64,
-                            num_tokens as u64,
-                        ),
-                        MTLSize::new(128, 1, 1),
-                    );
-
-                    // Stage 4: Fused SwiGLU Activation across all `num_tokens * K * expert_intermediate_size`
-                    let act_pso = self
-                        .pipeline_cache
-                        .get_or_compile("fused_gated_activation_bf16")?;
-                    let total_routed_inter =
-                        num_tokens * num_active_experts * expert_intermediate_size;
-                    let act_params = ActivationParams {
-                        num_elements: total_routed_inter,
-                        variant: match activation {
-                            ActivationVariant::SwiGLU => 0,
-                            ActivationVariant::GeGLU => 1,
-                            ActivationVariant::ReLU => 2,
-                        },
-                    };
-                    enc.set_compute_pipeline_state(&act_pso);
-                    enc.set_buffer(0, Some(&self.gate_buf), 0);
-                    enc.set_buffer(1, Some(&self.up_buf), 0);
-                    enc.set_buffer(2, Some(&self.mlp_hidden_buf), 0);
-                    enc.set_bytes(
-                        3,
-                        std::mem::size_of::<ActivationParams>() as u64,
-                        &act_params as *const _ as *const _,
-                    );
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(total_routed_inter.div_ceil(256) as u64, 1, 1),
-                        MTLSize::new(256, 1, 1),
-                    );
-
-                    // Stage 5: Routed Experts Down Projection
-                    let inter_k_blks = expert_intermediate_size.div_ceil(64);
-                    let down_params = RoutedExpertGemvParams {
-                        num_tokens,
-                        num_active_experts,
-                        out_dim: h,
-                        in_dim: expert_intermediate_size,
-                        num_k_blocks: inter_k_blks,
-                        expert_stride_blks: h * inter_k_blks,
-                    };
-                    let input_per_slot_true: u32 = 1;
-                    let routed_down_pso = self
-                        .pipeline_cache
-                        .get_or_compile("q4_g64_routed_moe_gemv")?;
-                    enc.set_compute_pipeline_state(&routed_down_pso);
-                    enc.set_buffer(0, Some(&lw.down_proj), 0);
-                    enc.set_buffer(1, Some(&self.mlp_hidden_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_selected_experts_buf), 0);
-                    enc.set_buffer(3, Some(&self.moe_routed_out_buf), 0);
-                    enc.set_bytes(
-                        4,
-                        std::mem::size_of::<RoutedExpertGemvParams>() as u64,
-                        &down_params as *const _ as *const _,
-                    );
-                    enc.set_bytes(5, 4, &input_per_slot_true as *const _ as *const _);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(
-                            h.div_ceil(4) as u64,
-                            num_active_experts as u64,
-                            num_tokens as u64,
-                        ),
-                        MTLSize::new(128, 1, 1),
-                    );
-
-                    // Stage 6: Combine Top-K Weighted Routed Experts + Shared Expert
-                    let combine_pso = self
-                        .pipeline_cache
-                        .get_or_compile("moe_combine_routed_and_shared_bf16")?;
-                    let combine_params = MoeCombineParams {
-                        num_tokens,
-                        hidden_size: h,
-                        num_active_experts,
-                        has_shared_expert: u32::from(shared_expert_intermediate_size.is_some()),
-                    };
-                    enc.set_compute_pipeline_state(&combine_pso);
-                    enc.set_buffer(0, Some(&self.moe_routed_out_buf), 0);
-                    enc.set_buffer(1, Some(&self.moe_selected_weights_buf), 0);
-                    enc.set_buffer(2, Some(&self.moe_shared_out_buf), 0);
-                    enc.set_buffer(3, Some(&self.proj_out_buf), 0);
-                    enc.set_bytes(
-                        4,
-                        std::mem::size_of::<MoeCombineParams>() as u64,
-                        &combine_params as *const _ as *const _,
-                    );
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(h.div_ceil(64) as u64, num_tokens as u64, 1),
-                        MTLSize::new(64, 1, 1),
-                    );
+                        expert_intermediate_size,
+                        activation,
+                        normalize_topk_weights,
+                        shared_expert_intermediate_size.is_some(),
+                    )?;
                 }
             }
 

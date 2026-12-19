@@ -183,7 +183,12 @@ impl EngineRuntime {
                 .map_err(|err| format!("unable to load the checkpoint tokenizer: {err}"))?,
         );
 
-        let kv_mgr = PagedKvCacheManager::new(num_kv_blocks, 128, block_size_tokens);
+        let kv_mgr = PagedKvCacheManager::new_with_recurrent_slots(
+            num_kv_blocks,
+            128,
+            block_size_tokens,
+            executor.recurrent_snapshot_slots,
+        );
         let scheduler = OrcaMachineScheduler::new(
             InstanceRole::ColocatedHybrid,
             descriptor.layers.len() as u32,
@@ -262,7 +267,12 @@ impl EngineRuntime {
             kv_quant_int8,
         )
         .map_err(|err| format!("unable to initialize synthetic Metal executor: {err}"))?;
-        let kv_mgr = PagedKvCacheManager::new(num_kv_blocks, 128, 16);
+        let kv_mgr = PagedKvCacheManager::new_with_recurrent_slots(
+            num_kv_blocks,
+            128,
+            16,
+            executor.recurrent_snapshot_slots,
+        );
         let scheduler = OrcaMachineScheduler::new(
             InstanceRole::ColocatedHybrid,
             descriptor.layers.len() as u32,

@@ -21,6 +21,8 @@ pub enum KvCacheError {
     InvalidSequenceId(u64),
     #[error("Invalid physical block ID: {0}")]
     InvalidBlockId(u32),
+    #[error("Invalid recurrent snapshot slot ID: {0}")]
+    InvalidSnapshotSlot(u32),
 }
 
 /// Physical KV block metadata tracked by the block allocator.
@@ -305,6 +307,69 @@ impl BlockAllocator {
     }
 }
 
+/// Bounded free-list pool for INT8 Gated DeltaNet recurrent state snapshot slots.
+/// When `num_slots == 0` (models without GDN layers), allocates 0 slots / 0 bytes.
+#[derive(Debug, Clone, Default)]
+pub struct RecurrentSnapshotAllocator {
+    total_slots: u32,
+    free_list: VecDeque<u32>,
+    in_use: Vec<bool>,
+}
+
+impl RecurrentSnapshotAllocator {
+    pub fn new(num_slots: u32) -> Self {
+        if num_slots == 0 {
+            return Self {
+                total_slots: 0,
+                free_list: VecDeque::new(),
+                in_use: Vec::new(),
+            };
+        }
+        Self {
+            total_slots: num_slots,
+            free_list: (0..num_slots).collect(),
+            in_use: vec![false; num_slots as usize],
+        }
+    }
+
+    #[inline]
+    pub fn total_slots(&self) -> u32 {
+        self.total_slots
+    }
+
+    #[inline]
+    pub fn num_free_slots(&self) -> usize {
+        self.free_list.len()
+    }
+
+    #[inline]
+    pub fn is_slot_allocated(&self, slot: u32) -> bool {
+        self.in_use.get(slot as usize).copied().unwrap_or(false)
+    }
+
+    /// Allocates one snapshot slot from `free_list`.
+    pub fn allocate_slot(&mut self) -> Option<u32> {
+        let slot = self.free_list.pop_front()?;
+        if let Some(flag) = self.in_use.get_mut(slot as usize) {
+            *flag = true;
+        }
+        Some(slot)
+    }
+
+    /// Returns an allocated snapshot slot back to `free_list`, ignoring invalid or already-free IDs.
+    pub fn free_slot(&mut self, slot: u32) -> bool {
+        let Some(flag) = self.in_use.get_mut(slot as usize) else {
+            return false;
+        };
+        if !*flag {
+            return false;
+        }
+        *flag = false;
+        self.free_list.push_back(slot);
+        true
+    }
+}
+
 /// Radix-Tree node for automatic prefix KV block sharing across multi-turn prompts.
 #[derive(Debug, Default)]
 struct RadixNode {
@@ -312,6 +377,8 @@ struct RadixNode {
     physical_block_id: Option<u32>,
     /// Monotonic generation counter of the allocated physical block.
     block_generation: u64,
+    /// Optional INT8 Gated DeltaNet recurrent state snapshot slot at this block boundary.
+    recurrent_snapshot_slot: Option<u32>,
     /// Child nodes keyed by the full block token sequence (`len == block_size_tokens`).
     children: HashMap<Vec<u32>, RadixNode>,
 }
@@ -328,6 +395,32 @@ impl RadixPrefixCache {
         Self {
             root: RadixNode::default(),
             block_size_tokens,
+        }
+    }
+
+    #[inline]
+    fn release_node_snapshot(
+        node: &mut RadixNode,
+        snapshot_allocator: Option<&mut RecurrentSnapshotAllocator>,
+    ) {
+        if let Some(slot) = node.recurrent_snapshot_slot.take()
+            && let Some(alloc) = snapshot_allocator
+        {
+            let _ = alloc.free_slot(slot);
+        }
+    }
+
+    fn release_subtree_snapshots(
+        node: &mut RadixNode,
+        snapshot_allocator: &mut Option<&mut RecurrentSnapshotAllocator>,
+    ) {
+        if let Some(slot) = node.recurrent_snapshot_slot.take()
+            && let Some(alloc) = snapshot_allocator.as_deref_mut()
+        {
+            let _ = alloc.free_slot(slot);
+        }
+        for child in node.children.values_mut() {
+            Self::release_subtree_snapshots(child, snapshot_allocator);
         }
     }
 
@@ -360,6 +453,83 @@ impl RadixPrefixCache {
             break;
         }
         matched_blocks
+    }
+
+    /// Traverses reusable prefix blocks strictly before the final token (`offset + blk_sz < prompt_tokens.len()`)
+    /// and returns the deepest `(matched_tokens, snapshot_slot_id)` if a recurrent snapshot exists.
+    pub fn lookup_prefix_recurrent_slot(
+        &self,
+        prompt_tokens: &[u32],
+        gpu_allocator: &BlockAllocator,
+        snapshot_allocator: &RecurrentSnapshotAllocator,
+    ) -> Option<(usize, u32)> {
+        let blk_sz = self.block_size_tokens as usize;
+        if blk_sz == 0 || snapshot_allocator.total_slots() == 0 {
+            return None;
+        }
+        let mut current = &self.root;
+        let mut offset = 0usize;
+        let mut best: Option<(usize, u32)> = None;
+
+        while offset + blk_sz < prompt_tokens.len() {
+            let chunk = &prompt_tokens[offset..offset + blk_sz];
+            let Some(child) = current.children.get(chunk) else {
+                break;
+            };
+            let Some(phys_id) = child.physical_block_id else {
+                break;
+            };
+            if !gpu_allocator.is_radix_reusable(phys_id, child.block_generation) {
+                break;
+            }
+            offset += blk_sz;
+            if let Some(slot_id) = child.recurrent_snapshot_slot
+                && snapshot_allocator.is_slot_allocated(slot_id)
+            {
+                best = Some((offset, slot_id));
+            }
+            current = child;
+        }
+        best
+    }
+
+    /// Attaches an allocated recurrent snapshot `slot_id` to the existing reusable Radix node
+    /// at the exact end of `prefix_tokens`, automatically freeing any previously attached slot.
+    pub fn attach_recurrent_snapshot_slot(
+        &mut self,
+        prefix_tokens: &[u32],
+        slot_id: u32,
+        gpu_allocator: &BlockAllocator,
+        snapshot_allocator: &mut RecurrentSnapshotAllocator,
+    ) -> Result<(), KvCacheError> {
+        let blk_sz = self.block_size_tokens as usize;
+        if blk_sz == 0 || prefix_tokens.is_empty() || prefix_tokens.len() % blk_sz != 0 {
+            return Err(KvCacheError::InvalidSnapshotSlot(slot_id));
+        }
+        if !snapshot_allocator.is_slot_allocated(slot_id) {
+            return Err(KvCacheError::InvalidSnapshotSlot(slot_id));
+        }
+        let num_blocks = prefix_tokens.len() / blk_sz;
+        let mut current = &mut self.root;
+        for blk_idx in 0..num_blocks {
+            let chunk = &prefix_tokens[blk_idx * blk_sz..(blk_idx + 1) * blk_sz];
+            let Some(child) = current.children.get_mut(chunk) else {
+                return Err(KvCacheError::InvalidSnapshotSlot(slot_id));
+            };
+            let Some(phys_id) = child.physical_block_id else {
+                return Err(KvCacheError::InvalidSnapshotSlot(slot_id));
+            };
+            if !gpu_allocator.is_radix_reusable(phys_id, child.block_generation) {
+                return Err(KvCacheError::InvalidSnapshotSlot(slot_id));
+            }
+            current = child;
+        }
+        if let Some(old_slot) = current.recurrent_snapshot_slot.replace(slot_id)
+            && old_slot != slot_id
+        {
+            let _ = snapshot_allocator.free_slot(old_slot);
+        }
+        Ok(())
     }
 
     /// Matches the longest sequence of full blocks strictly before the final token
@@ -407,6 +577,23 @@ impl RadixPrefixCache {
         physical_blocks: &[u32],
         gpu_allocator: &mut BlockAllocator,
     ) -> Vec<(u64, Vec<u32>, u32)> {
+        self.insert_prefix_returning_new_with_snapshots(
+            tokens,
+            physical_blocks,
+            gpu_allocator,
+            None,
+        )
+    }
+
+    /// Inserts GPU-computed full blocks from a sequence into the Radix Tree, freeing any stale
+    /// recurrent snapshot slots when un-reusable nodes are replaced.
+    pub fn insert_prefix_returning_new_with_snapshots(
+        &mut self,
+        tokens: &[u32],
+        physical_blocks: &[u32],
+        gpu_allocator: &mut BlockAllocator,
+        mut snapshot_allocator: Option<&mut RecurrentSnapshotAllocator>,
+    ) -> Vec<(u64, Vec<u32>, u32)> {
         let blk_sz = self.block_size_tokens as usize;
         if blk_sz == 0 {
             return Vec::new();
@@ -436,6 +623,7 @@ impl RadixPrefixCache {
                     current = child;
                     continue;
                 }
+                Self::release_node_snapshot(child, snapshot_allocator.as_deref_mut());
                 if !gpu_allocator.is_pinned(phys_id).unwrap_or(true)
                     && gpu_allocator
                         .pin_in_radix_with_hash(phys_id, prefix_hash, blk_sz as u32)
@@ -463,6 +651,7 @@ impl RadixPrefixCache {
                 RadixNode {
                     physical_block_id: Some(phys_id),
                     block_generation: blk_gen,
+                    recurrent_snapshot_slot: None,
                     children: HashMap::new(),
                 },
             );
@@ -492,6 +681,25 @@ impl RadixPrefixCache {
         phys_blk: u32,
         prefix_hash: u64,
         gpu_allocator: &mut BlockAllocator,
+    ) -> Result<(), KvCacheError> {
+        self.insert_restored_prefix_block_with_snapshots(
+            prefix_tokens,
+            phys_blk,
+            prefix_hash,
+            gpu_allocator,
+            None,
+        )
+    }
+
+    /// Registers a single SSD-restored physical block into `RadixPrefixCache`, freeing any stale
+    /// recurrent snapshot slot if an un-reusable child node is replaced.
+    pub fn insert_restored_prefix_block_with_snapshots(
+        &mut self,
+        prefix_tokens: &[u32],
+        phys_blk: u32,
+        prefix_hash: u64,
+        gpu_allocator: &mut BlockAllocator,
+        snapshot_allocator: Option<&mut RecurrentSnapshotAllocator>,
     ) -> Result<(), KvCacheError> {
         let blk_sz = self.block_size_tokens as usize;
         if blk_sz == 0 || prefix_tokens.is_empty() || prefix_tokens.len() % blk_sz != 0 {
@@ -525,6 +733,7 @@ impl RadixPrefixCache {
             {
                 return Err(KvCacheError::InvalidBlockId(phys_blk));
             }
+            Self::release_node_snapshot(child, snapshot_allocator);
             gpu_allocator.pin_in_radix_with_hash(phys_blk, prefix_hash, blk_sz as u32)?;
             child.physical_block_id = Some(phys_blk);
             child.block_generation = gpu_allocator.get_generation(phys_blk)?;
@@ -538,6 +747,7 @@ impl RadixPrefixCache {
             RadixNode {
                 physical_block_id: Some(phys_blk),
                 block_generation: blk_gen,
+                recurrent_snapshot_slot: None,
                 children: HashMap::new(),
             },
         );
@@ -547,17 +757,31 @@ impl RadixPrefixCache {
     fn prune_dead_subtrees(
         node: &mut RadixNode,
         gpu_allocator: &BlockAllocator,
+        mut snapshot_allocator: Option<&mut RecurrentSnapshotAllocator>,
         is_root: bool,
     ) -> bool {
-        node.children
-            .retain(|_, child| !Self::prune_dead_subtrees(child, gpu_allocator, false));
+        node.children.retain(|_, child| {
+            let dead = Self::prune_dead_subtrees(
+                child,
+                gpu_allocator,
+                snapshot_allocator.as_deref_mut(),
+                false,
+            );
+            if dead {
+                Self::release_subtree_snapshots(child, &mut snapshot_allocator);
+            }
+            !dead
+        });
         if is_root {
             return false;
         }
-        node.children.is_empty()
-            && !node
-                .physical_block_id
-                .is_some_and(|pid| gpu_allocator.is_radix_reusable(pid, node.block_generation))
+        let phys_reusable = node
+            .physical_block_id
+            .is_some_and(|pid| gpu_allocator.is_radix_reusable(pid, node.block_generation));
+        if !phys_reusable {
+            Self::release_node_snapshot(node, snapshot_allocator);
+        }
+        node.children.is_empty() && !phys_reusable
     }
 
     fn find_lru_leaf_target(
@@ -586,6 +810,7 @@ impl RadixPrefixCache {
         node: &mut RadixNode,
         target_phys_id: u32,
         gpu_allocator: &BlockAllocator,
+        mut snapshot_allocator: Option<&mut RecurrentSnapshotAllocator>,
         is_root: bool,
     ) -> (bool, bool) {
         let mut removed_target = false;
@@ -596,8 +821,13 @@ impl RadixPrefixCache {
                 removed_target = true;
                 break;
             }
-            let (found, child_now_dead) =
-                Self::remove_leaf_by_phys_id(child, target_phys_id, gpu_allocator, false);
+            let (found, child_now_dead) = Self::remove_leaf_by_phys_id(
+                child,
+                target_phys_id,
+                gpu_allocator,
+                snapshot_allocator.as_deref_mut(),
+                false,
+            );
             if found {
                 if child_now_dead {
                     empty_keys.push(key.clone());
@@ -607,13 +837,17 @@ impl RadixPrefixCache {
             }
         }
         for k in empty_keys {
-            node.children.remove(&k);
+            if let Some(mut removed_child) = node.children.remove(&k) {
+                Self::release_subtree_snapshots(&mut removed_child, &mut snapshot_allocator);
+            }
         }
-        let self_dead = !is_root
-            && node.children.is_empty()
-            && !node
-                .physical_block_id
-                .is_some_and(|pid| gpu_allocator.is_radix_reusable(pid, node.block_generation));
+        let phys_reusable = node
+            .physical_block_id
+            .is_some_and(|pid| gpu_allocator.is_radix_reusable(pid, node.block_generation));
+        if !is_root && !phys_reusable {
+            Self::release_node_snapshot(node, snapshot_allocator);
+        }
+        let self_dead = !is_root && node.children.is_empty() && !phys_reusable;
         (removed_target, self_dead)
     }
 
@@ -623,7 +857,22 @@ impl RadixPrefixCache {
         &mut self,
         gpu_allocator: &mut BlockAllocator,
     ) -> Result<u32, KvCacheError> {
-        Self::prune_dead_subtrees(&mut self.root, gpu_allocator, true);
+        self.evict_lru_leaf_with_snapshots(gpu_allocator, None)
+    }
+
+    /// Evicts the least-recently-used leaf block and automatically frees any recurrent snapshot
+    /// slots attached to evicted or pruned Radix nodes back into `snapshot_allocator`.
+    pub fn evict_lru_leaf_with_snapshots(
+        &mut self,
+        gpu_allocator: &mut BlockAllocator,
+        mut snapshot_allocator: Option<&mut RecurrentSnapshotAllocator>,
+    ) -> Result<u32, KvCacheError> {
+        Self::prune_dead_subtrees(
+            &mut self.root,
+            gpu_allocator,
+            snapshot_allocator.as_deref_mut(),
+            true,
+        );
         let mut best: Option<(u64, u32)> = None;
         Self::find_lru_leaf_target(&self.root, gpu_allocator, &mut best);
         let Some((_, target_phys_id)) = best else {
@@ -633,8 +882,13 @@ impl RadixPrefixCache {
                 available: gpu_allocator.num_available_blocks(),
             });
         };
-        let (removed, _) =
-            Self::remove_leaf_by_phys_id(&mut self.root, target_phys_id, gpu_allocator, true);
+        let (removed, _) = Self::remove_leaf_by_phys_id(
+            &mut self.root,
+            target_phys_id,
+            gpu_allocator,
+            snapshot_allocator,
+            true,
+        );
         if !removed {
             return Err(KvCacheError::InvalidBlockId(target_phys_id));
         }
@@ -720,14 +974,27 @@ impl FlashInferSchedulePlan {
 pub struct PagedKvCacheManager {
     pub gpu_allocator: BlockAllocator,
     pub radix_cache: RadixPrefixCache,
+    pub recurrent_allocator: RecurrentSnapshotAllocator,
     sequences: HashMap<u64, SequenceBlockTable>,
 }
 
 impl PagedKvCacheManager {
-    pub fn new(num_gpu_blocks: u32, _num_cpu_swap_blocks: u32, block_size_tokens: u32) -> Self {
+    pub fn new(num_gpu_blocks: u32, num_cpu_swap_blocks: u32, block_size_tokens: u32) -> Self {
+        Self::new_with_recurrent_slots(num_gpu_blocks, num_cpu_swap_blocks, block_size_tokens, 0)
+    }
+
+    /// Creates a `PagedKvCacheManager` with a bounded pool of INT8 Gated DeltaNet snapshot slots
+    /// (`0` slots / `0` bytes for pure-GQA models).
+    pub fn new_with_recurrent_slots(
+        num_gpu_blocks: u32,
+        _num_cpu_swap_blocks: u32,
+        block_size_tokens: u32,
+        num_snapshot_slots: u32,
+    ) -> Self {
         Self {
             gpu_allocator: BlockAllocator::new("GPU", num_gpu_blocks, block_size_tokens),
             radix_cache: RadixPrefixCache::new(block_size_tokens),
+            recurrent_allocator: RecurrentSnapshotAllocator::new(num_snapshot_slots),
             sequences: HashMap::new(),
         }
     }
@@ -738,7 +1005,10 @@ impl PagedKvCacheManager {
         if self.gpu_allocator.num_free_blocks() == 0
             && self.gpu_allocator.num_evictable_blocks() > 0
         {
-            self.radix_cache.evict_lru_leaf(&mut self.gpu_allocator)?;
+            self.radix_cache.evict_lru_leaf_with_snapshots(
+                &mut self.gpu_allocator,
+                Some(&mut self.recurrent_allocator),
+            )?;
         }
         self.gpu_allocator.allocate_block()
     }
@@ -749,6 +1019,31 @@ impl PagedKvCacheManager {
             .matched_full_blocks(prompt_tokens, &self.gpu_allocator)
     }
 
+    /// Attaches a slot previously allocated from `self.recurrent_allocator` to the Radix node
+    /// at the exact end of `prefix_tokens`, automatically freeing any replaced snapshot slot.
+    pub fn attach_recurrent_snapshot_slot(
+        &mut self,
+        prefix_tokens: &[u32],
+        slot_id: u32,
+    ) -> Result<(), KvCacheError> {
+        self.radix_cache.attach_recurrent_snapshot_slot(
+            prefix_tokens,
+            slot_id,
+            &self.gpu_allocator,
+            &mut self.recurrent_allocator,
+        )
+    }
+
+    /// Looks up the deepest reusable Radix prefix strictly before the final token that carries
+    /// an allocated INT8 GDN snapshot slot, returning `(matched_tokens, slot_id)`.
+    pub fn lookup_prefix_recurrent_slot(&self, prompt_tokens: &[u32]) -> Option<(usize, u32)> {
+        self.radix_cache.lookup_prefix_recurrent_slot(
+            prompt_tokens,
+            &self.gpu_allocator,
+            &self.recurrent_allocator,
+        )
+    }
+
     /// Registers a newly restored SSD prefix block into `RadixPrefixCache` (`pinned_in_radix = true`).
     pub fn insert_restored_prefix_block(
         &mut self,
@@ -756,12 +1051,14 @@ impl PagedKvCacheManager {
         phys_blk: u32,
         prefix_hash: u64,
     ) -> Result<(), KvCacheError> {
-        self.radix_cache.insert_restored_prefix_block(
-            prefix_tokens,
-            phys_blk,
-            prefix_hash,
-            &mut self.gpu_allocator,
-        )
+        self.radix_cache
+            .insert_restored_prefix_block_with_snapshots(
+                prefix_tokens,
+                phys_blk,
+                prefix_hash,
+                &mut self.gpu_allocator,
+                Some(&mut self.recurrent_allocator),
+            )
     }
 
     /// Registers a new request prompt, reusing cached prefix blocks from the Radix Tree
@@ -843,10 +1140,11 @@ impl PagedKvCacheManager {
         if num_full_blocks == 0 {
             return Ok(Vec::new());
         }
-        Ok(self.radix_cache.insert_prefix_returning_new(
+        Ok(self.radix_cache.insert_prefix_returning_new_with_snapshots(
             &tokens[..num_full_blocks * blk_sz],
             &seq.logical_blocks[..num_full_blocks],
             &mut self.gpu_allocator,
+            Some(&mut self.recurrent_allocator),
         ))
     }
 
@@ -1662,5 +1960,105 @@ mod tests {
             .unwrap();
         assert!(newly.is_empty());
         mgr.free_sequence(3).unwrap();
+    }
+
+    #[test]
+    fn test_recurrent_snapshot_allocator_zero_and_bounded_pool() {
+        let mut zero_alloc = RecurrentSnapshotAllocator::new(0);
+        assert_eq!(zero_alloc.total_slots(), 0);
+        assert_eq!(zero_alloc.num_free_slots(), 0);
+        assert_eq!(zero_alloc.allocate_slot(), None);
+        assert!(!zero_alloc.free_slot(0));
+
+        let default_mgr = PagedKvCacheManager::new(8, 0, 4);
+        assert_eq!(default_mgr.recurrent_allocator.total_slots(), 0);
+        assert_eq!(default_mgr.recurrent_allocator.num_free_slots(), 0);
+        assert_eq!(
+            default_mgr.lookup_prefix_recurrent_slot(&[1, 2, 3, 4, 5]),
+            None
+        );
+
+        let mut alloc = RecurrentSnapshotAllocator::new(3);
+        assert_eq!(alloc.num_free_slots(), 3);
+        let s0 = alloc.allocate_slot().unwrap();
+        let s1 = alloc.allocate_slot().unwrap();
+        let s2 = alloc.allocate_slot().unwrap();
+        assert_eq!(alloc.allocate_slot(), None);
+        assert_eq!(alloc.num_free_slots(), 0);
+        assert_ne!(s0, s1);
+        assert_ne!(s1, s2);
+
+        assert!(alloc.free_slot(s1));
+        assert!(!alloc.free_slot(s1), "double-free must be ignored safely");
+        assert!(!alloc.free_slot(99), "out-of-range free must be ignored");
+        assert_eq!(alloc.num_free_slots(), 1);
+        assert_eq!(alloc.allocate_slot(), Some(s1));
+    }
+
+    #[test]
+    fn test_radix_recurrent_snapshot_attach_lookup_replace_and_evict_no_leaks() {
+        let mut mgr = PagedKvCacheManager::new_with_recurrent_slots(6, 0, 4, 3);
+        assert_eq!(mgr.recurrent_allocator.num_free_slots(), 3);
+
+        // Prompt A: 12 tokens -> 3 blocks ([1..=4], [5..=8], [9..=12])
+        let prompt_a: Vec<u32> = (1..=12).collect();
+        assert_eq!(mgr.allocate_sequence(1, &prompt_a).unwrap(), 0);
+        mgr.commit_computed_prefix(1, &prompt_a, prompt_a.len())
+            .unwrap();
+        mgr.free_sequence(1).unwrap();
+
+        let slot_a1 = mgr.recurrent_allocator.allocate_slot().unwrap();
+        let slot_a2 = mgr.recurrent_allocator.allocate_slot().unwrap();
+        mgr.attach_recurrent_snapshot_slot(&prompt_a[..8], slot_a1)
+            .unwrap();
+        mgr.attach_recurrent_snapshot_slot(&prompt_a, slot_a2)
+            .unwrap();
+        assert_eq!(mgr.recurrent_allocator.num_free_slots(), 1);
+
+        // Appended query (13 tokens) looks up deepest snapshot at token 12
+        let mut query_ext = prompt_a.clone();
+        query_ext.push(99);
+        assert_eq!(
+            mgr.lookup_prefix_recurrent_slot(&query_ext),
+            Some((12, slot_a2))
+        );
+
+        // Exact 12-token replay keeps final block private -> matches snapshot at token 8
+        assert_eq!(
+            mgr.lookup_prefix_recurrent_slot(&prompt_a),
+            Some((8, slot_a1))
+        );
+
+        // Replace slot on [1..=12] with newly allocated slot_a3 -> slot_a2 automatically freed!
+        let slot_a3 = mgr.recurrent_allocator.allocate_slot().unwrap();
+        assert_eq!(mgr.recurrent_allocator.num_free_slots(), 0);
+        mgr.attach_recurrent_snapshot_slot(&prompt_a, slot_a3)
+            .unwrap();
+        assert_eq!(mgr.recurrent_allocator.num_free_slots(), 1);
+        assert_eq!(
+            mgr.lookup_prefix_recurrent_slot(&query_ext),
+            Some((12, slot_a3))
+        );
+
+        // Attaching unallocated/invalid slot or unaligned prefix fails closed
+        assert!(matches!(
+            mgr.attach_recurrent_snapshot_slot(&prompt_a[..5], slot_a3),
+            Err(KvCacheError::InvalidSnapshotSlot(_))
+        ));
+        assert!(matches!(
+            mgr.attach_recurrent_snapshot_slot(&prompt_a, 99),
+            Err(KvCacheError::InvalidSnapshotSlot(99))
+        ));
+
+        // Allocate Prompt B (24 tokens = all 6 blocks): evicts A's leaf AND ancestors -> zero slot leaks!
+        let prompt_b: Vec<u32> = (101..=124).collect();
+        assert_eq!(mgr.allocate_sequence(2, &prompt_b).unwrap(), 0);
+        assert_eq!(
+            mgr.recurrent_allocator.num_free_slots(),
+            3,
+            "LRU eviction of Radix nodes must return all attached recurrent snapshot slots"
+        );
+        assert_eq!(mgr.lookup_prefix_recurrent_slot(&query_ext), None);
+        mgr.free_sequence(2).unwrap();
     }
 }
