@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      - "v*.*.*"
 
 permissions:
   contents: write
@@ -11,7 +11,7 @@ permissions:
 jobs:
   release-macos:
     name: Build & Package Apple Silicon Release
-    runs-on: macos-latest
+    runs-on: macos-14
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -19,24 +19,47 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          components: rustfmt, clippy
           targets: aarch64-apple-darwin
+
+      - name: Check code formatting
+        run: cargo fmt --all --check
+
+      - name: Run clippy on workspace
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Extract Version from Tag
         id: vars
         run: |
           RAW_TAG="${GITHUB_REF#refs/tags/}"
           VERSION="${RAW_TAG#v}"
-          echo "version=${VERSION}" >> $GITHUB_OUTPUT
+          echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Build Release Package
-        run: bash packaging/build_release_package.sh "${{ steps.vars.outputs.version }}"
+        run: bash scripts/build_release_package.sh "${{ steps.vars.outputs.version }}"
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/*.tar.gz
-            dist/*.sha256
-          draft: false
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: true
+      - name: Verify Packed Binary Budget and Version
+        run: |
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "${VERIFY_DIR}"' EXIT
+          TARBALL="dist/vyom-v${{ steps.vars.outputs.version }}-aarch64-apple-darwin.tar.gz"
+          tar -xzf "${TARBALL}" -C "${VERIFY_DIR}"
+          BIN_BYTES="$(wc -c < "${VERIFY_DIR}/vyom" | tr -d '[:space:]')"
+          test "${BIN_BYTES}" -lt 26214400
+          codesign -v --strict "${VERIFY_DIR}/vyom"
+          test "$("${VERIFY_DIR}/vyom" --version)" = "vyom ${{ steps.vars.outputs.version }}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RAW_TAG="${{ steps.vars.outputs.tag }}"
+          EXTRA_ARGS=""
+          case "${RAW_TAG}" in
+            *-*) EXTRA_ARGS="--prerelease" ;;
+          esac
+          gh release create "${RAW_TAG}" dist/*.tar.gz dist/*.sha256 \
+            --title "Vyom ${RAW_TAG}" \
+            --generate-notes \
+            ${EXTRA_ARGS}

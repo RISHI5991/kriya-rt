@@ -153,7 +153,7 @@ textarea{flex:1;resize:none;min-height:42px;max-height:180px;background:var(--bg
   <form id="chatForm" class="composer">
     <div class="controls">
       <label class="ctrl">Temp <input id="tempInput" type="number" min="0" max="2" step="0.1" value="0.2"></label>
-      <label class="ctrl">Max Tokens <input id="maxTokInput" type="number" min="1" max="8192" step="16" value="512"></label>
+      <label class="ctrl">Max Tokens <input id="maxTokInput" type="number" min="1" max="4096" step="16" value="512"></label>
       <span id="totalsText" class="pill" style="margin-left:auto">0 req · 0 in · 0 out</span>
     </div>
     <div class="input-row">
@@ -308,6 +308,7 @@ textarea{flex:1;resize:none;min-height:42px;max-height:180px;background:var(--bg
         renderLaunchers();
       }
       $("modelBadge").textContent = t.model || "unknown";
+      $("modelBadge").title = t.model || "";
       $("kvBadge").textContent = (t.kv_format || "BF16") + " KV";
       $("metaBadge").textContent = `${t.active_requests} active · ${fmtUptime(t.uptime_seconds || 0)}`;
       $("kpiDecode").textContent = t.decode_tok_s > 0 ? t.decode_tok_s.toFixed(1) : "—";
@@ -368,7 +369,7 @@ textarea{flex:1;resize:none;min-height:42px;max-height:180px;background:var(--bg
     scrollBottom();
 
     const temp = Math.max(0, Math.min(2, parseFloat($("tempInput").value) || 0));
-    const maxTokens = Math.max(1, Math.min(8192, parseInt($("maxTokInput").value, 10) || 512));
+    const maxTokens = Math.max(1, Math.min(4096, parseInt($("maxTokInput").value, 10) || 512));
 
     controller = new AbortController();
     setBusy(true);
@@ -386,9 +387,13 @@ textarea{flex:1;resize:none;min-height:42px;max-height:180px;background:var(--bg
       if (sp.body) aCard.body.appendChild(renderMarkdown(sp.body));
       if (firstTokAt !== null) {
         const ttft = firstTokAt - t0;
-        const dt = Math.max((performance.now() - firstTokAt) / 1000, 0.001);
         const count = completionTokens || chunks;
-        aCard.stats.textContent = `TTFT ${ttft.toFixed(0)} ms · ${(count / dt).toFixed(1)} tok/s`;
+        if (count > 1) {
+          const dt = Math.max((performance.now() - firstTokAt) / 1000, 0.001);
+          aCard.stats.textContent = `TTFT ${ttft.toFixed(0)} ms · ${(count / dt).toFixed(1)} tok/s`;
+        } else {
+          aCard.stats.textContent = `TTFT ${ttft.toFixed(0)} ms`;
+        }
       }
       scrollBottom();
     };

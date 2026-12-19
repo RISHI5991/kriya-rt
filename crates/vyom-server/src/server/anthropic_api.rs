@@ -9,7 +9,7 @@
 use crate::server::admission::{ActiveGuard, ServerHandle, TokenizerService};
 use crate::server::handlers::{
     SamplingParams, StreamingDetokenizer, encode_prompt_with_tools, enqueue_inference,
-    extract_text_from_parts, render_tool_call_tag, try_acquire_admission,
+    extract_text_from_parts, render_tool_call_tag, sse_response, try_acquire_admission,
 };
 use crate::server::metrics::ServerMetrics;
 use crate::server::tool_parser::{
@@ -19,10 +19,7 @@ use axum::{
     Json,
     extract::State,
     http::StatusCode,
-    response::{
-        IntoResponse, Response,
-        sse::{Event, Sse},
-    },
+    response::{IntoResponse, Response, sse::Event},
 };
 use futures_util::stream;
 use serde::Deserialize;
@@ -606,7 +603,7 @@ pub async fn anthropic_messages_handler(
                 }
             }
         });
-        Sse::new(sse_stream).into_response()
+        sse_response(sse_stream)
     } else {
         let mut generated_ids = Vec::with_capacity(max_new);
         while let Some(tok_id) = token_rx.recv().await {

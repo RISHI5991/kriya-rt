@@ -58,21 +58,22 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "vyom_train_draft 0.1.0\n\
+            "vyom-train-draft {}\n\
              Pure-Rust Native EAGLE Speculative Draft Head Trainer\n\n\
-             Usage: vyom_train_draft --model <model_dir> [--steps <num_steps>] [--lr <learning_rate>] [--out <output_path>]\n\n\
+             Usage: vyom-train-draft --model <model_dir> [--steps <num_steps>] [--lr <learning_rate>] [--out <output_path>]\n\n\
              Options:\n  \
                --model, --input   Target model directory containing config.json and weights\n  \
                --steps            Training steps (default: 200)\n  \
                --lr               Learning rate (default: 1e-3)\n  \
                --out              Output draft artifact path (default: <model_dir>/vyom_eagle_draft_v1.bin)\n  \
                --version, -V      Print version and exit\n  \
-               --help, -h         Print this help message and exit"
+               --help, -h         Print this help message and exit",
+            env!("CARGO_PKG_VERSION")
         );
         std::process::exit(0);
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("vyom_train_draft 0.1.0");
+        println!("vyom-train-draft {}", env!("CARGO_PKG_VERSION"));
         std::process::exit(0);
     }
 

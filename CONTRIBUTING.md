@@ -1,8 +1,8 @@
-# Contributing to KriyaRT
+# Contributing to Vyom
 
-Thank you for your interest in contributing to **KriyaRT**! 🚀
+Thank you for your interest in contributing to **Vyom**! 🚀
 
-KriyaRT is an open-source, ultra-high-throughput native Large Language Model (LLM) inference runtime built exclusively for **Apple Silicon (M1–M4, Pro, Max, Ultra)** in **100% pure Rust** and **Metal Shading Language (MSL 3.1)**.
+Vyom is an open-source, ultra-high-throughput native Large Language Model (LLM) inference runtime built exclusively for **Apple Silicon (M1–M4, Pro, Max, Ultra)** in **100% pure Rust** and **Metal Shading Language (MSL 3.1)**.
 
 Our mission is to build the fastest, lightest, zero-dependency inference engine on Apple Silicon. We welcome contributors from around the globe—from systems hackers and Metal kernel engineers to Rust developers and documentation writers.
 
@@ -51,37 +51,36 @@ By participating in this project, you agree to abide by our [Code of Conduct](CO
 Clone the repository and build the workspace:
 
 ```bash
-git clone https://github.com/RISHI5991/kriya-rt.git
-cd kriya-rt
+git clone https://github.com/RISHI5991/vyom-rt.git
+cd vyom-rt
 
 # Build all workspace crates in debug mode
 cargo build
 
-# Build optimized release binaries
-cargo build --release --target aarch64-apple-darwin -p kriya-server
+# Build optimized release binary
+cargo build --release --locked --target aarch64-apple-darwin -p vyom-server --bin vyom
 ```
 
-The resulting server binary will be located at `target/aarch64-apple-darwin/release/kriya-server`.
+The resulting binary will be located at `target/aarch64-apple-darwin/release/vyom`.
 
 ### Running the Test Suite
 
-We maintain a deterministic 100% test pass rate across the workspace (57 self-contained unit and GPU kernel tests run in CI; 3 physical-model checkpoint integration tests are gated with `#[ignore]` when weights are not downloaded):
+Run the full workspace unit, kernel parity, and API integration test suite (physical-model checkpoint tests are gated with `#[ignore]` when weights are not downloaded):
 
-| Category | Test Suite | Count | Verification Scope |
-| :--- | :--- | :---: | :--- |
-| **Unit Tests** | `kriya-core` | 18 | Model descriptors, Q4 quantization, safetensors parser, memory profiles |
-| **Unit Tests** | `kriya-kv` | 6 | BSR paged allocator, causal prefix plans, Radix CoW branching |
-| **Unit Tests** | `kriya-scheduler` | 4 | Continuous batching, chunked prefill SLA preemption, split-K handshakes |
-| **Unit Tests** | `kriya-speculate` | 6 | EAGLE Medusa draft trees, recursive verification, loss functions |
-| **Metal GPU Tests** | `real_world_validation` | 11 | GEMV, prefill GEMM, paged GQA, SwiGLU, RMSNorm, sub-16 boundaries |
-| **Metal GPU Tests** | `test_shader_compile` | 13 | Fail-closed checkpoint loading, MSL compiler verification, Q4 binding |
-| **API Integration** | `test_api_safety` | 8 | Production router, admission control (429), streaming SSE, cancellation |
-| **Latency Tests** | `test_model_load_latency` | 1 | Cold start checkpoint load and buffer allocation latency |
-| **Physical Weights** | `test_real_qwen` | 3 | Physical weights validation (Qwen 0.5B, Qwen 3B, Gemma 2 2B; gated with `#[ignore]`) |
+| Category | Test Suite | Verification Scope |
+| :--- | :--- | :--- |
+| **Unit Tests** | `vyom-core` | Model descriptors, Q4 quantization, safetensors/GGUF loaders, JSON Schema constraints, memory profiles |
+| **Unit Tests** | `vyom-kv` | BSR paged allocator, causal prefix plans, Radix CoW branching, persistent SSD cache |
+| **Unit Tests** | `vyom-scheduler` | Continuous batching, chunked prefill SLA preemption, split-K handshakes |
+| **Unit Tests** | `vyom-speculate` | Prompt lookup, DFlash 2, EAGLE Medusa draft trees, recursive verification |
+| **Metal GPU Tests** | `real_world_validation` | GEMV, prefill GEMM, paged GQA, SwiGLU, RMSNorm, sub-16 boundaries |
+| **Metal GPU Tests** | `test_shader_compile` | Fail-closed checkpoint loading, MSL compiler verification, Q4 binding |
+| **API Integration** | `vyom-server/tests` | OpenAI/Anthropic APIs, SSE headers, admission control, launchers, dashboard, Radix/SSD exactness |
+| **Physical Weights** | `test_real_qwen` | Physical weights validation (gated with `#[ignore]`) |
 
 ```bash
-# Run all 57 workspace unit, kernel reference, and API integration tests
-cargo test --workspace --locked
+# Run all workspace unit, kernel parity, and API integration tests (enforcing Metal GPU)
+VYOM_REQUIRE_METAL=1 cargo test --workspace --locked
 
 # Run physical-model integration tests (requires local model checkpoint)
 cargo test --workspace -- --ignored
@@ -91,21 +90,22 @@ cargo test --workspace -- --ignored
 
 ## Architecture Overview
 
-KriyaRT is organized as a clean Rust workspace:
+Vyom is organized as a clean Rust workspace:
 
 ```
-kriya-rt/
+vyom-rt/
 ├── crates/
-│   ├── kriya-core/           # Model descriptors, Safetensors loader, Q4 quantization math
-│   ├── kriya-kv/             # Paged Radix KV-Cache, BSR (Block-Sparse Row) schedules
-│   ├── kriya-backend-metal/  # Metal 4 compute pipeline, JIT compilation, GPU encoders
-│   ├── kriya-scheduler/      # ORCA iteration-level batching & request state machines
-│   ├── kriya-speculate/      # Speculative decoding (EAGLE / Medusa) tree verification
-│   └── kriya-server/         # Axum HTTP server (OpenAI /v1/chat/completions, SSE) & CLI
+│   ├── vyom-core/       # Model descriptors, Safetensors/GGUF loaders, Q4 quantization, JSON Schema
+│   ├── vyom-kv/         # Paged Radix KV-Cache, BSR schedules, persistent SSD prefix cache
+│   ├── vyom-metal/      # Native Metal compute pipelines, JIT compilation, GPU encoders
+│   ├── vyom-scheduler/  # ORCA iteration-level batching & request state machines
+│   ├── vyom-speculate/  # Prompt lookup, DFlash 2 & EAGLE speculative decoding
+│   └── vyom-server/     # Axum HTTP server (OpenAI & Anthropic APIs, dashboard, CLI launchers)
 ├── kernels/
-│   └── metal/                # Handcrafted MSL 3.1 compute shaders (.metal)
-├── benchmarks/               # Side-by-side reproduction scripts vs Apple MLX
-└── packaging/                # Homebrew formula and release packaging scripts
+│   └── metal/           # Handcrafted MSL 3.1 compute shaders (.metal)
+├── benchmarks/          # Reproducible M1 (8 GB) benchmark harness and JSON results
+├── packaging/           # Homebrew formula (packaging/homebrew/vyom.rb)
+└── scripts/             # Release packaging scripts (scripts/build_release_package.sh)
 ```
 
 ---
@@ -125,7 +125,7 @@ When authoring or optimizing MSL kernels:
 ### Adding New Model Architectures
 
 We are actively expanding beyond standard dense Llama/Qwen architectures:
-* **Fused Projections (e.g., Spark X):** Models that store combined `q_k_v_proj` rather than separated Q, K, and V tensors need a projection splitter in `crates/kriya-core/src/descriptor.rs` and `encoder.rs`.
+* **Fused Projections (e.g., Spark X):** Models that store combined `q_k_v_proj` rather than separated Q, K, and V tensors need a projection splitter in `crates/vyom-core/src/descriptor.rs` and `crates/vyom-metal/src/encoder.rs`.
 * **Multi-Head Latent Attention (MLA) (e.g., DeepSeek V2/V3):** Requires low-rank KV compression and decoupled RoPE handling.
 * **Mixture of Experts (MoE) (e.g., Mixtral, Qwen MoE):** Routing and top-k expert selection shaders.
 
@@ -133,15 +133,11 @@ If you plan to add support for a new model, please open an **RFC Issue** first u
 
 ### Benchmarking & Profiling
 
-Always benchmark changes against Apple MLX:
+Reproduce the 4-metric suite using the zero-dependency Python stdlib harness:
 
 ```bash
-# 1. Install MLX in a Python environment
-python3 -m venv .venv && source .venv/bin/activate
-pip install mlx mlx-lm
-
-# 2. Run the automated comparison runner
-python3 benchmarks/run_mlx_vs_kriya.py --model qwen3b
+# Run against your local Hugging Face / MLX checkpoint cache
+python3 benchmarks/bench_baseline.py --help
 ```
 
 Reports will be written to `benchmarks/reports/`. Submit the resulting JSON with your PR!
@@ -154,20 +150,20 @@ Reports will be written to `benchmarks/reports/`. Submit the resulting JSON with
 2. **Verify tests and formatting:**
    ```bash
    cargo fmt --all --check
-   cargo clippy --workspace --all-targets -- -D warnings
-   cargo test --workspace
+   cargo clippy --workspace --all-targets --locked -- -D warnings
+   VYOM_REQUIRE_METAL=1 cargo test --workspace --locked
    ```
 3. **Commit with clean messages:** Follow [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `perf:`, `docs:`, `chore:`).
 4. **Open a Pull Request:** Fill out the [Pull Request Template](.github/PULL_REQUEST_TEMPLATE.md).
-5. **CI Review:** Our GitHub Actions runner will verify compilation, tests, and formatting on macOS Apple Silicon runners.
+5. **CI Review:** Our GitHub Actions runner will verify formatting, clippy, workspace tests, and release packaging on macOS Apple Silicon runners.
 
 ---
 
 ## Coding Guidelines
 
-* **Zero Python Dependencies:** The core runtime must remain 100% pure Rust and Metal. Python is permitted only in `benchmarks/` for comparative MLX validation.
+* **Zero Python Dependencies:** The core runtime must remain 100% pure Rust and Metal. Python is permitted only in `benchmarks/` for reproducible external harnesses.
 * **Fail-Closed Validation:** Never degrade silently to fallback weights or dummy zeroes. Validate checkpoint shapes and byte counts strictly before execution.
 * **Zero Allocations on the Hot Path:** During autoregressive token generation, no heap allocations (`Vec::new`, `Box`, `String`) are allowed in the inner execution loop. Use pre-allocated Unified Memory buffers.
 * **Documentation:** Preserve docstrings and comment on non-trivial mathematical or GPU hardware synchronization choices.
 
-Thank you for helping make KriyaRT the gold standard for Apple Silicon inference! 🦀⚡
+Thank you for helping make Vyom the gold standard for Apple Silicon inference! 🦀⚡

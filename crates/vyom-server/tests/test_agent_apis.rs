@@ -477,6 +477,18 @@ async fn test_responses_api_streaming_monotonic_sequence() {
         .unwrap();
 
     assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        res.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache, no-transform")
+    );
     let events = read_sse_events(res).await;
     let names: Vec<String> = events
         .iter()
@@ -677,6 +689,18 @@ async fn test_anthropic_streaming_named_sse_lifecycle() {
         .unwrap();
 
     assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        res.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache, no-transform")
+    );
     let events = read_sse_events(res).await;
     let names: Vec<String> = events
         .iter()

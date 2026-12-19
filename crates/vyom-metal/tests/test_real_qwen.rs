@@ -349,22 +349,24 @@ fn test_real_qwen_memory_bandwidth_and_baseline_benchmark() {
         .unwrap()
         .parent()
         .unwrap()
-        .join("benchmarks/m1-qwen2.5-0.5b-q4.json");
+        .join("benchmarks/baseline_v0_3_0_m1_8gb.json");
     assert!(
         baseline_path.exists(),
         "Baseline JSON benchmark file must exist"
     );
     let baseline_content = std::fs::read_to_string(&baseline_path).unwrap();
     assert!(
-        baseline_content.contains("\"engine\":") || baseline_content.contains("\"engine\":"),
-        "Must have engine field in baseline JSON"
+        baseline_content.contains("\"schema_version\""),
+        "Must have schema_version field in baseline JSON"
     );
     assert!(
-        baseline_content.contains("\"model_family\": \"qwen2\"")
-            || baseline_content.contains("\"model_family\":\"qwen2\""),
-        "Must have qwen2 model family"
+        baseline_content.contains("\"hardware\""),
+        "Must have hardware field in baseline JSON"
     );
-    assert!(baseline_content.contains("\"samples\""));
+    assert!(
+        baseline_content.contains("\"models\"") && baseline_content.contains("Qwen2.5"),
+        "Must contain models list with Qwen2.5 baseline"
+    );
 
     // Execute decode to measure empirical bandwidth
     let prompt = vec![151644, 872, 198, 10838];

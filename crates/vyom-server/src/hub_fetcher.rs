@@ -44,10 +44,11 @@ pub async fn fetch_hf_model_files_with_options(
 
     // 1. Try single-file checkpoint first
     if let Ok(single_weights) = repo.get("model.safetensors").await {
-        return Ok(single_weights
+        let dir = single_weights
             .parent()
-            .unwrap_or(config_path.parent().unwrap())
-            .to_path_buf());
+            .or_else(|| config_path.parent())
+            .ok_or_else(|| HubError::Api("could not determine cached model directory".into()))?;
+        return Ok(dir.to_path_buf());
     }
 
     // 2. Multi-shard checkpoint: fetch `model.safetensors.index.json` and download every unique shard
@@ -81,5 +82,8 @@ pub async fn fetch_hf_model_files_with_options(
             .map_err(|e| HubError::Api(format!("Shard '{shard_filename}': {e}")))?;
     }
 
-    Ok(index_path.parent().unwrap().to_path_buf())
+    let dir = index_path
+        .parent()
+        .ok_or_else(|| HubError::Api("could not determine cached shard directory".into()))?;
+    Ok(dir.to_path_buf())
 }

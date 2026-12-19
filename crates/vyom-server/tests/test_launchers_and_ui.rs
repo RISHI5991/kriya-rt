@@ -335,3 +335,41 @@ fn test_help_lists_subcommands_and_serve_backward_compat() {
     assert!(serve_out.contains("--model"));
     assert!(serve_out.contains("--kv-quant"));
 }
+
+#[test]
+fn test_version_and_clean_cli_errors_without_panic() {
+    let bin = env!("CARGO_BIN_EXE_vyom");
+
+    let ver = Command::new(bin).arg("--version").output().unwrap();
+    assert!(ver.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        format!("vyom {}", env!("CARGO_PKG_VERSION"))
+    );
+
+    let missing_local = Command::new(bin)
+        .args(["--model", "/nonexistent/vyom-missing-model-dir"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_local.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&missing_local.stderr);
+    assert!(
+        stderr.starts_with("Error:") && !stderr.contains("panicked"),
+        "expected clean Error: exit without panic, got: {stderr}"
+    );
+
+    let bad_cfg_dir = tempfile::tempdir().unwrap();
+    std::fs::write(bad_cfg_dir.path().join("config.json"), "{not-valid-json").unwrap();
+    let bad_cfg = Command::new(bin)
+        .args(["--model", bad_cfg_dir.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(bad_cfg.status.code(), Some(1));
+    let bad_stderr = String::from_utf8_lossy(&bad_cfg.stderr);
+    assert!(
+        bad_stderr.starts_with("Error:")
+            && bad_stderr.contains("invalid config.json")
+            && !bad_stderr.contains("panicked"),
+        "expected clean invalid config.json error without panic, got: {bad_stderr}"
+    );
+}

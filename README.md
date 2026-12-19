@@ -3,16 +3,15 @@
 <div align="center">
 
 [![CI](https://github.com/RISHI5991/vyom-rt/actions/workflows/ci.yml/badge.svg)](https://github.com/RISHI5991/vyom-rt/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v0.3.0-emerald.svg)](https://github.com/RISHI5991/vyom-rt/releases)
+[![Release](https://img.shields.io/badge/Release-v0.4.0-emerald.svg)](https://github.com/RISHI5991/vyom-rt/releases)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Apple%20Silicon%20(M1--M4)-black.svg)](#hardware-compatibility)
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B%20(Edition%202024)-orange.svg)](https://www.rust-lang.org/)
-[![Homebrew](https://img.shields.io/badge/Homebrew-RISHI5991%2Ftap%2Fvyom-yellow.svg)](packaging/homebrew/vyom.rb)
 
 **Pure Rust + handcrafted MSL 3.1 LLM inference engine engineered for M1–M4 MacBooks (8–24 GB Unified Memory).**  
 *Single ~12 MiB static binary. Boots in `< 50 ms`. Zero Python. Zero swaps. OpenAI & Anthropic coding-agent APIs with 1-command launchers and a live embedded dashboard.*
 
-[Quick Start](#-quick-start) • [Coding-Agent Launchers](#-1-command-coding-agent-launchers) • [Benchmarks](#-empirical-benchmarks-apple-m1-8-gb) • [APIs & Flags](#-supported-apis--cli-flags) • [Roadmap](ROADMAP.md)
+[Quick Start](#-quick-start) • [Coding-Agent Launchers](#-1-command-coding-agent-launchers) • [Benchmarks](#-empirical-benchmarks-apple-m1-8-gb) • [APIs & Flags](#-supported-apis--cli-flags) • [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -32,15 +31,21 @@
 ### Install or Build
 
 ```bash
-# Homebrew (formula tracked at packaging/homebrew/vyom.rb)
-brew install RISHI5991/tap/vyom
+# 1. One-line Apple Silicon installer (SHA-256 verified, installs to /usr/local/bin or ~/.local/bin)
+curl -fsSL https://raw.githubusercontent.com/RISHI5991/vyom-rt/main/install.sh | sh
 
-# Or build from source (macOS Apple Silicon, Rust 1.85+)
+# 2. Or install via Cargo from GitHub (macOS Apple Silicon, Rust 1.85+)
+cargo install --git https://github.com/RISHI5991/vyom-rt.git --locked vyom-server
+
+# 3. Or build from source
 git clone https://github.com/RISHI5991/vyom-rt.git
 cd vyom-rt
-cargo build --release --locked --target aarch64-apple-darwin
+cargo build --release --locked --target aarch64-apple-darwin -p vyom-server --bin vyom
 ./target/aarch64-apple-darwin/release/vyom --version
 ```
+
+> A Homebrew formula is also included in [`packaging/homebrew/vyom.rb`](packaging/homebrew/vyom.rb).
+> To pin a specific release with the installer, pass `VYOM_VERSION=v0.4.0`.
 
 ### Start the Server + Live Dashboard
 
@@ -183,5 +188,5 @@ python3 benchmarks/bench_baseline.py --help
 
 ## Community & License
 
-* See [CONTRIBUTING.md](CONTRIBUTING.md), [ROADMAP.md](ROADMAP.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+* See [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 * Licensed under the **Apache License 2.0**. See [LICENSE](LICENSE).

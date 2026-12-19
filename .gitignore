@@ -21,7 +21,10 @@ Cargo.lock.orig
 /tmp/
 temp/
 dist/
+*.tmp
 *.docx
+__pycache__/
+*.pyc
 
 # Large Model Checkpoints & Virtual Environments
 models/
