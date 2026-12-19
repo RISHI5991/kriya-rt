@@ -222,6 +222,7 @@ async fn run_greedy_tokens(
             seed: Some(7),
             repetition_penalty: 1.0,
             start_pos: 0,
+            json_constraint: None,
         },
     );
     let mut out = Vec::with_capacity(max_new_tokens);

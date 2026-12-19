@@ -3,6 +3,7 @@
 //! Provides the core runtime, HTTP server routes, admission control, and Hugging Face hub integration.
 
 pub mod hub_fetcher;
+pub mod launchers;
 pub mod runtime;
 pub mod server;
 

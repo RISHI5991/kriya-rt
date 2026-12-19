@@ -8,6 +8,7 @@
 pub mod descriptor;
 pub mod gguf_loader;
 pub mod hardware;
+pub mod json_schema;
 pub mod quantizer;
 pub mod safetensors_loader;
 pub mod tensor;

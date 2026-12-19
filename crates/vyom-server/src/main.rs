@@ -72,7 +72,24 @@ fn dir_safetensors_bytes(dir: &std::path::Path) -> u64 {
 
 #[tokio::main]
 async fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+
+    if let Some(subcmd) = args.get(1).map(|s| s.as_str()) {
+        use vyom_server::launchers::{AgentKind, run_launcher};
+        let agent_kind = match subcmd {
+            "claude" => Some(AgentKind::Claude),
+            "opencode" => Some(AgentKind::Opencode),
+            "codex" => Some(AgentKind::Codex),
+            "hermes" => Some(AgentKind::Hermes),
+            _ => None,
+        };
+        if let Some(kind) = agent_kind {
+            std::process::exit(run_launcher(kind, &args[2..]));
+        }
+        if subcmd == "serve" {
+            args.remove(1);
+        }
+    }
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("vyom-server {}", env!("CARGO_PKG_VERSION"));
@@ -82,8 +99,19 @@ async fn main() {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("Vyom Server {}", env!("CARGO_PKG_VERSION"));
         println!("High-throughput native Apple Silicon LLM inference engine\n");
-        println!("Usage: vyom-server --model <local_checkpoint_dir_or_hf_repo> [options]\n");
-        println!("Options:");
+        println!("Usage:");
+        println!("  vyom serve --model <local_checkpoint_dir_or_hf_repo> [options]");
+        println!("  vyom --model <local_checkpoint_dir_or_hf_repo> [options]");
+        println!("  vyom <claude|opencode|codex|hermes> [launcher options] [-- <extra args...>]\n");
+        println!("Subcommands:");
+        println!(
+            "  serve                    Start the local HTTP/SSE inference server + dashboard"
+        );
+        println!("  claude                   Launch Claude Code pointed at a running Vyom server");
+        println!("  opencode                 Launch OpenCode pointed at a running Vyom server");
+        println!("  codex                    Launch Codex CLI pointed at a running Vyom server");
+        println!("  hermes                   Launch Hermes pointed at a running Vyom server\n");
+        println!("Server Options:");
         println!("  --model <path_or_repo>   Local model directory or Hugging Face Hub repository");
         println!("  --host <addr>            Host to bind HTTP/OpenAI server (default: 127.0.0.1)");
         println!("  --port <port>            Port to bind HTTP/OpenAI server (default: 8080)");
@@ -543,6 +571,14 @@ async fn main() {
     }
 
     let metrics = Arc::new(ServerMetrics::default());
+    metrics.set_memory_budget(
+        budget_plan.model_weight_bytes,
+        budget_plan.draft_weight_bytes,
+        budget_plan.scratch_bytes,
+        budget_plan.kv_pool_bytes,
+        budget_plan.effective_budget_bytes,
+        kv_quant_int8,
+    );
     runtime.attach_metrics(metrics.clone());
 
     let tokenizer = runtime.tokenizer.clone();

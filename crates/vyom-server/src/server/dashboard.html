@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Vyom — Local Metal Inference Dashboard</title>
+<style>
+:root{
+  --bg:#0b0e14;--surface:#121722;--surface-2:#181f2e;--border:#252f42;
+  --text:#e6edf7;--muted:#8a96ad;--accent:#4f8cff;--accent-2:#38d39f;
+  --warn:#f5a623;--violet:#a78bfa;--danger:#f87171;--code-bg:#0d111a;
+  --font-ui:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif;
+  --font-mono:"SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--text);font-family:var(--font-ui);font-size:14px;line-height:1.45}
+body{display:flex;flex-direction:column;overflow:hidden}
+button,input,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+button:focus-visible,input:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+header{background:var(--surface);border-bottom:1px solid var(--border);padding:10px 16px;display:flex;flex-direction:column;gap:8px;flex-shrink:0}
+.top-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex-shrink:0;transition:background .2s}
+.dot.ok{background:var(--accent-2);box-shadow:0 0 8px rgba(56,211,159,.6)}
+.dot.err{background:var(--danger)}
+.brand-name{font-weight:700;font-size:15px;letter-spacing:-.01em}
+.pill{font-family:var(--font-mono);font-size:11px;padding:2px 7px;border-radius:999px;background:var(--surface-2);border:1px solid var(--border);color:var(--muted);white-space:nowrap}
+.pill.model{color:var(--text);max-width:300px;overflow:hidden;text-overflow:ellipsis}
+.pill.kv{color:var(--accent-2);border-color:rgba(56,211,159,.35)}
+.top-actions{display:flex;align-items:center;gap:8px}
+.btn{background:var(--surface-2);border:1px solid var(--border);border-radius:6px;padding:5px 10px;font-size:12px;font-weight:500;transition:border-color .15s,background .15s}
+.btn:hover:not(:disabled){border-color:var(--accent);background:#1f293d}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn-primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn-primary:hover:not(:disabled){background:#3c7bf0}
+.btn-stop{background:rgba(248,113,113,.15);border-color:rgba(248,113,113,.5);color:var(--danger)}
+.kpis{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px}
+.kpi{background:var(--bg);border:1px solid var(--border);border-radius:7px;padding:6px 10px;min-width:0}
+.kpi-label{font-size:10px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+.kpi-val{font-family:var(--font-mono);font-size:15px;font-weight:600;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi-sub{font-family:var(--font-mono);font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mem-card{grid-column:span 1;display:flex;flex-direction:column;justify-content:center;gap:4px}
+.mem-head{display:flex;justify-content:space-between;align-items:baseline;gap:6px}
+.mem-bar{height:7px;width:100%;background:var(--surface-2);border-radius:99px;overflow:hidden;display:flex}
+.seg-w{background:var(--accent)}
+.seg-d{background:var(--violet)}
+.seg-k{background:var(--accent-2)}
+.seg-s{background:var(--warn)}
+.mem-legend{display:flex;gap:8px;font-family:var(--font-mono);font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden}
+.sw{display:inline-block;width:6px;height:6px;border-radius:2px;margin-right:3px;vertical-align:middle}
+.drawer{background:var(--surface-2);border-bottom:1px solid var(--border);padding:10px 16px;display:none;flex-direction:column;gap:8px;flex-shrink:0}
+.drawer.open{display:flex}
+.drawer-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px}
+.cmd-card{background:var(--code-bg);border:1px solid var(--border);border-radius:6px;padding:7px 9px;display:flex;flex-direction:column;gap:5px}
+.cmd-top{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--muted)}
+.cmd-code{font-family:var(--font-mono);font-size:11px;color:var(--text);white-space:pre-wrap;word-break:break-all;margin:0;max-height:72px;overflow:auto}
+.copy-sm{font-size:11px;padding:2px 7px;border-radius:4px;border:1px solid var(--border);background:var(--surface);color:var(--muted)}
+.copy-sm:hover{color:var(--text);border-color:var(--accent)}
+.copy-sm.copied{color:var(--accent-2);border-color:var(--accent-2)}
+main{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:14px}
+.chat-wrap{width:100%;max-width:920px;margin:0 auto;display:flex;flex-direction:column;gap:14px;flex:1}
+.empty{margin:auto;text-align:center;color:var(--muted);max-width:440px;padding:32px 16px}
+.empty h2{color:var(--text);font-size:18px;margin:0 0 6px}
+.empty p{margin:0;font-size:13px}
+.msg{display:flex;flex-direction:column;gap:6px;padding:12px 14px;border-radius:10px;border:1px solid var(--border);background:var(--surface)}
+.msg.user{background:var(--surface-2);align-self:flex-end;max-width:82%;border-color:#2f3c56}
+.msg.assistant{align-self:stretch}
+.msg-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted)}
+.msg-role{font-weight:600;text-transform:uppercase;letter-spacing:.05em}
+.msg-stats{font-family:var(--font-mono);font-size:11px;color:var(--accent-2)}
+details.think{background:var(--code-bg);border:1px solid var(--border);border-radius:6px;padding:6px 10px}
+details.think summary{cursor:pointer;font-size:12px;color:var(--muted);user-select:none}
+details.think pre{margin:6px 0 0;font-family:var(--font-mono);font-size:12px;white-space:pre-wrap;color:#b8c2d6;max-height:260px;overflow:auto}
+.msg-body{word-break:break-word;overflow-wrap:anywhere}
+.msg-body p{margin:0 0 8px}
+.msg-body p:last-child{margin-bottom:0}
+.msg-body code{font-family:var(--font-mono);font-size:12.5px;background:var(--code-bg);padding:1px 5px;border-radius:4px;border:1px solid var(--border)}
+.code-wrap{position:relative;margin:8px 0;background:var(--code-bg);border:1px solid var(--border);border-radius:7px;overflow:hidden}
+.code-bar{display:flex;justify-content:space-between;align-items:center;padding:4px 10px;background:#101624;border-bottom:1px solid var(--border);font-family:var(--font-mono);font-size:11px;color:var(--muted)}
+.code-wrap pre{margin:0;padding:10px 12px;overflow-x:auto;font-family:var(--font-mono);font-size:12.5px;line-height:1.5}
+.code-wrap pre code{background:none;border:none;padding:0}
+.err-text{color:var(--danger);font-size:12.5px;margin-top:4px}
+footer{background:var(--surface);border-top:1px solid var(--border);padding:10px 16px;flex-shrink:0}
+.composer{max-width:920px;margin:0 auto;display:flex;flex-direction:column;gap:8px}
+.controls{display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+.ctrl{display:flex;align-items:center;gap:6px}
+.ctrl input[type=number]{width:68px;background:var(--bg);border:1px solid var(--border);border-radius:5px;padding:3px 6px;font-family:var(--font-mono);font-size:12px}
+.input-row{display:flex;gap:8px;align-items:flex-end}
+textarea{flex:1;resize:none;min-height:42px;max-height:180px;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:9px 12px;font-size:14px}
+@media(max-width:980px){.kpis{grid-template-columns:repeat(3,minmax(0,1fr))}.mem-card{grid-column:span 3}}
+@media(max-width:560px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.mem-card{grid-column:span 2}}
+</style>
+</head>
+<body>
+<header>
+  <div class="top-row">
+    <div class="brand">
+      <span id="statusDot" class="dot" aria-hidden="true"></span>
+      <span class="brand-name">Vyom</span>
+      <span id="verBadge" class="pill">v—</span>
+      <span id="modelBadge" class="pill model">connecting…</span>
+      <span id="kvBadge" class="pill kv">—</span>
+      <span id="metaBadge" class="pill">0 active · 0s</span>
+    </div>
+    <div class="top-actions">
+      <button id="drawerBtn" class="btn" type="button" aria-expanded="false">Launchers &amp; cURL</button>
+      <button id="clearBtn" class="btn" type="button">Clear Chat</button>
+    </div>
+  </div>
+  <div class="kpis" role="region" aria-label="Live inference telemetry">
+    <div class="kpi"><div class="kpi-label">Decode</div><div id="kpiDecode" class="kpi-val">—</div><div class="kpi-sub">tok/s</div></div>
+    <div class="kpi"><div class="kpi-label">TTFT</div><div id="kpiTtft" class="kpi-val">—</div><div class="kpi-sub">last req</div></div>
+    <div class="kpi"><div class="kpi-label">Radix Hit</div><div id="kpiRadix" class="kpi-val">—</div><div id="kpiRadixSub" class="kpi-sub">0 tok</div></div>
+    <div class="kpi"><div class="kpi-label">SSD Blocks</div><div id="kpiSsd" class="kpi-val">0</div><div class="kpi-sub">restored</div></div>
+    <div class="kpi"><div class="kpi-label">Spec Accept</div><div id="kpiSpec" class="kpi-val">—</div><div id="kpiSpecSub" class="kpi-sub">— tok/step</div></div>
+    <div class="kpi mem-card" id="memCard" title="Apple Silicon Unified Memory budget">
+      <div class="mem-head">
+        <span class="kpi-label">Unified Mem</span>
+        <span id="memText" class="kpi-sub">—</span>
+      </div>
+      <div class="mem-bar" aria-label="Memory budget bar">
+        <div id="segW" class="seg-w" style="width:0%"></div>
+        <div id="segD" class="seg-d" style="width:0%"></div>
+        <div id="segK" class="seg-k" style="width:0%"></div>
+        <div id="segS" class="seg-s" style="width:0%"></div>
+      </div>
+      <div class="mem-legend">
+        <span><i class="sw seg-w"></i>W</span>
+        <span><i class="sw seg-d"></i>D</span>
+        <span><i class="sw seg-k"></i>KV</span>
+        <span><i class="sw seg-s"></i>S</span>
+      </div>
+    </div>
+  </div>
+</header>
+
+<section id="drawer" class="drawer" aria-label="Quick-copy coding agent launchers">
+  <div class="drawer-grid" id="launcherGrid"></div>
+</section>
+
+<main id="scroller">
+  <div id="chatWrap" class="chat-wrap">
+    <div id="emptyState" class="empty">
+      <h2>Vyom Local Console</h2>
+      <p>Native Rust &amp; Metal inference on Apple Silicon. Send a message below to stream tokens and inspect live TTFT, decode tok/s, Radix cache, and unified memory telemetry.</p>
+    </div>
+  </div>
+</main>
+
+<footer>
+  <form id="chatForm" class="composer">
+    <div class="controls">
+      <label class="ctrl">Temp <input id="tempInput" type="number" min="0" max="2" step="0.1" value="0.2"></label>
+      <label class="ctrl">Max Tokens <input id="maxTokInput" type="number" min="1" max="8192" step="16" value="512"></label>
+      <span id="totalsText" class="pill" style="margin-left:auto">0 req · 0 in · 0 out</span>
+    </div>
+    <div class="input-row">
+      <textarea id="promptInput" rows="1" placeholder="Ask Vyom anything… (Enter to send, Shift+Enter for newline)"></textarea>
+      <button id="stopBtn" class="btn btn-stop" type="button" hidden>Stop</button>
+      <button id="sendBtn" class="btn btn-primary" type="submit">Send</button>
+    </div>
+  </form>
+</footer>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const messages = [];
+  let activeModel = "local";
+  let controller = null;
+
+  const escHtml = s => s.replace(/[&<>"']/g, c => ({
+    "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+  }[c]));
+
+  const fmtGiB = b => b >= 1073741824 ? (b / 1073741824).toFixed(2) + " GiB" : (b / 1048576).toFixed(0) + " MiB";
+  const fmtUptime = s => {
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+    return h ? `${h}h ${m}m` : m ? `${m}m ${r}s` : `${r}s`;
+  };
+
+  function copyText(text, btn) {
+    const done = () => {
+      const prev = btn.textContent;
+      btn.textContent = "Copied";
+      btn.classList.add("copied");
+      setTimeout(() => { btn.textContent = prev; btn.classList.remove("copied"); }, 1200);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+    } else {
+      fallbackCopy(text, done);
+    }
+  }
+  function fallbackCopy(text, cb) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); } catch (_) {}
+    document.body.removeChild(ta);
+    cb();
+  }
+
+  function renderLaunchers() {
+    const origin = window.location.origin;
+    const hostPort = window.location.port ? ` --port ${window.location.port}` : "";
+    const curl = `curl -N ${origin}/v1/messages \\\n  -H "Content-Type: application/json" \\\n  -H "x-api-key: vyom-local" \\\n  -d '{"model":"${activeModel}","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"Hello"}]}'`;
+    const items = [
+      ["Claude Code", `vyom claude${hostPort}`],
+      ["OpenCode", `vyom opencode${hostPort}`],
+      ["Codex CLI", `vyom codex${hostPort}`],
+      ["Hermes", `vyom hermes${hostPort}`],
+      ["cURL /v1/messages", curl],
+    ];
+    const grid = $("launcherGrid");
+    grid.innerHTML = "";
+    for (const [label, cmd] of items) {
+      const card = document.createElement("div");
+      card.className = "cmd-card";
+      card.innerHTML = `<div class="cmd-top"><span>${escHtml(label)}</span><button type="button" class="copy-sm">Copy</button></div><pre class="cmd-code">${escHtml(cmd)}</pre>`;
+      card.querySelector("button").addEventListener("click", e => copyText(cmd, e.currentTarget));
+      grid.appendChild(card);
+    }
+  }
+
+  function renderInline(text) {
+    let html = escHtml(text);
+    html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    return html.replace(/\n/g, "<br>");
+  }
+
+  function renderMarkdown(raw) {
+    const frag = document.createDocumentFragment();
+    const re = /```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g;
+    let last = 0, m;
+    while ((m = re.exec(raw)) !== null) {
+      if (m.index > last) {
+        const div = document.createElement("p");
+        div.innerHTML = renderInline(raw.slice(last, m.index).trim());
+        if (div.innerHTML) frag.appendChild(div);
+      }
+      const wrap = document.createElement("div");
+      wrap.className = "code-wrap";
+      const lang = m[1] || "code";
+      const code = m[2].replace(/\n$/, "");
+      wrap.innerHTML = `<div class="code-bar"><span>${escHtml(lang)}</span><button type="button" class="copy-sm">Copy</button></div><pre><code>${escHtml(code)}</code></pre>`;
+      wrap.querySelector("button").addEventListener("click", e => copyText(code, e.currentTarget));
+      frag.appendChild(wrap);
+      last = re.lastIndex;
+    }
+    if (last < raw.length) {
+      const tail = raw.slice(last);
+      const openIdx = tail.indexOf("```");
+      if (openIdx !== -1) {
+        const before = tail.slice(0, openIdx).trim();
+        if (before) {
+          const p = document.createElement("p");
+          p.innerHTML = renderInline(before);
+          frag.appendChild(p);
+        }
+        const rest = tail.slice(openIdx + 3);
+        const nl = rest.indexOf("\n");
+        const lang = nl === -1 ? "code" : (rest.slice(0, nl).trim() || "code");
+        const code = nl === -1 ? "" : rest.slice(nl + 1);
+        const wrap = document.createElement("div");
+        wrap.className = "code-wrap";
+        wrap.innerHTML = `<div class="code-bar"><span>${escHtml(lang)}</span><button type="button" class="copy-sm">Copy</button></div><pre><code>${escHtml(code)}</code></pre>`;
+        wrap.querySelector("button").addEventListener("click", e => copyText(code, e.currentTarget));
+        frag.appendChild(wrap);
+      } else {
+        const p = document.createElement("p");
+        p.innerHTML = renderInline(tail);
+        frag.appendChild(p);
+      }
+    }
+    return frag;
+  }
+
+  function splitThinkTags(content) {
+    let think = "", body = "", i = 0;
+    while (i < content.length) {
+      const start = content.indexOf("<think>", i);
+      if (start === -1) { body += content.slice(i); break; }
+      body += content.slice(i, start);
+      const end = content.indexOf("</think>", start + 7);
+      if (end === -1) { think += content.slice(start + 7); break; }
+      think += content.slice(start + 7, end);
+      i = end + 8;
+    }
+    return { think, body };
+  }
+
+  async function pollTelemetry() {
+    try {
+      const res = await fetch("/v1/telemetry", { cache: "no-store" });
+      if (!res.ok) throw new Error("http " + res.status);
+      const t = await res.json();
+      $("statusDot").className = "dot ok";
+      $("verBadge").textContent = "v" + t.version;
+      if (t.model && t.model !== activeModel) {
+        activeModel = t.model;
+        renderLaunchers();
+      }
+      $("modelBadge").textContent = t.model || "unknown";
+      $("kvBadge").textContent = (t.kv_format || "BF16") + " KV";
+      $("metaBadge").textContent = `${t.active_requests} active · ${fmtUptime(t.uptime_seconds || 0)}`;
+      $("kpiDecode").textContent = t.decode_tok_s > 0 ? t.decode_tok_s.toFixed(1) : "—";
+      $("kpiTtft").textContent = t.ttft_ms > 0 ? t.ttft_ms.toFixed(1) + " ms" : "—";
+      $("kpiRadix").textContent = ((t.radix_cache_hit_ratio || 0) * 100).toFixed(1) + "%";
+      $("kpiRadixSub").textContent = `${t.radix_cache_hit_tokens || 0} tok`;
+      $("kpiSsd").textContent = String(t.ssd_cache_hit_blocks || 0);
+      $("kpiSpec").textContent = t.spec_acceptance_rate > 0 ? (t.spec_acceptance_rate * 100).toFixed(1) + "%" : "—";
+      $("kpiSpecSub").textContent = t.spec_mean_tokens_per_step > 0 ? t.spec_mean_tokens_per_step.toFixed(2) + " tok/step" : "— tok/step";
+      const ws = Math.max(t.memory_working_set_bytes || 0, t.memory_total_bytes || 1);
+      $("segW").style.width = ((t.memory_weights_bytes || 0) / ws * 100).toFixed(2) + "%";
+      $("segD").style.width = ((t.memory_draft_bytes || 0) / ws * 100).toFixed(2) + "%";
+      $("segK").style.width = ((t.memory_kv_bytes || 0) / ws * 100).toFixed(2) + "%";
+      $("segS").style.width = ((t.memory_scratch_bytes || 0) / ws * 100).toFixed(2) + "%";
+      $("memText").textContent = t.memory_working_set_bytes > 0
+        ? `${fmtGiB(t.memory_total_bytes || 0)} / ${fmtGiB(t.memory_working_set_bytes)}`
+        : "—";
+      $("memCard").title = `Weights: ${fmtGiB(t.memory_weights_bytes||0)} | Draft: ${fmtGiB(t.memory_draft_bytes||0)} | KV: ${fmtGiB(t.memory_kv_bytes||0)} | Scratch: ${fmtGiB(t.memory_scratch_bytes||0)}`;
+      $("totalsText").textContent = `${t.total_requests || 0} req · ${t.prompt_tokens_total || 0} in · ${t.completion_tokens_total || 0} out`;
+    } catch (_) {
+      $("statusDot").className = "dot err";
+    }
+  }
+
+  function addMessageCard(role) {
+    const empty = $("emptyState");
+    if (empty) empty.remove();
+    const card = document.createElement("article");
+    card.className = "msg " + role;
+    card.innerHTML = `<div class="msg-head"><span class="msg-role">${role}</span><span class="msg-stats"></span></div>`;
+    const think = document.createElement("details");
+    think.className = "think";
+    think.hidden = true;
+    think.innerHTML = `<summary>Reasoning</summary><pre></pre>`;
+    const body = document.createElement("div");
+    body.className = "msg-body";
+    card.appendChild(think);
+    card.appendChild(body);
+    $("chatWrap").appendChild(card);
+    return { card, stats: card.querySelector(".msg-stats"), think, thinkPre: think.querySelector("pre"), body };
+  }
+
+  function scrollBottom() {
+    const sc = $("scroller");
+    sc.scrollTop = sc.scrollHeight;
+  }
+
+  function setBusy(busy) {
+    $("sendBtn").disabled = busy;
+    $("stopBtn").hidden = !busy;
+  }
+
+  async function sendPrompt(text) {
+    messages.push({ role: "user", content: text });
+    const uCard = addMessageCard("user");
+    uCard.body.appendChild(renderMarkdown(text));
+    const aCard = addMessageCard("assistant");
+    scrollBottom();
+
+    const temp = Math.max(0, Math.min(2, parseFloat($("tempInput").value) || 0));
+    const maxTokens = Math.max(1, Math.min(8192, parseInt($("maxTokInput").value, 10) || 512));
+
+    controller = new AbortController();
+    setBusy(true);
+    const t0 = performance.now();
+    let firstTokAt = null, rawReasoning = "", rawContent = "", chunks = 0, completionTokens = 0;
+
+    const paint = () => {
+      const sp = splitThinkTags(rawContent);
+      const allThink = rawReasoning + (rawReasoning && sp.think ? "\n" : "") + sp.think;
+      if (allThink) {
+        aCard.think.hidden = false;
+        aCard.thinkPre.textContent = allThink;
+      }
+      aCard.body.innerHTML = "";
+      if (sp.body) aCard.body.appendChild(renderMarkdown(sp.body));
+      if (firstTokAt !== null) {
+        const ttft = firstTokAt - t0;
+        const dt = Math.max((performance.now() - firstTokAt) / 1000, 0.001);
+        const count = completionTokens || chunks;
+        aCard.stats.textContent = `TTFT ${ttft.toFixed(0)} ms · ${(count / dt).toFixed(1)} tok/s`;
+      }
+      scrollBottom();
+    };
+
+    try {
+      const res = await fetch("/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: activeModel,
+          messages,
+          stream: true,
+          stream_options: { include_usage: true },
+          temperature: temp,
+          max_tokens: maxTokens,
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop() || "";
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("data:")) continue;
+          const payload = trimmed.slice(5).trim();
+          if (payload === "[DONE]") continue;
+          let obj;
+          try { obj = JSON.parse(payload); } catch (_) { continue; }
+          if (obj.usage && typeof obj.usage.completion_tokens === "number") {
+            completionTokens = obj.usage.completion_tokens;
+          }
+          const delta = obj.choices && obj.choices[0] && obj.choices[0].delta;
+          if (!delta) continue;
+          if (delta.reasoning_content) {
+            if (firstTokAt === null) firstTokAt = performance.now();
+            rawReasoning += delta.reasoning_content;
+            chunks++;
+            paint();
+          }
+          if (delta.content) {
+            if (firstTokAt === null) firstTokAt = performance.now();
+            rawContent += delta.content;
+            chunks++;
+            paint();
+          }
+        }
+      }
+      paint();
+      const finalBody = splitThinkTags(rawContent).body;
+      if (finalBody) messages.push({ role: "assistant", content: finalBody });
+    } catch (err) {
+      if (err.name === "AbortError") {
+        aCard.stats.textContent = (aCard.stats.textContent ? aCard.stats.textContent + " · " : "") + "stopped";
+        const partial = splitThinkTags(rawContent).body;
+        if (partial) messages.push({ role: "assistant", content: partial });
+      } else {
+        const div = document.createElement("div");
+        div.className = "err-text";
+        div.textContent = String(err.message || err);
+        aCard.card.appendChild(div);
+      }
+    } finally {
+      controller = null;
+      setBusy(false);
+      pollTelemetry();
+    }
+  }
+
+  $("drawerBtn").addEventListener("click", () => {
+    const open = $("drawer").classList.toggle("open");
+    $("drawerBtn").setAttribute("aria-expanded", String(open));
+  });
+  $("clearBtn").addEventListener("click", () => {
+    if (controller) controller.abort();
+    messages.length = 0;
+    $("chatWrap").innerHTML = `<div id="emptyState" class="empty"><h2>Vyom Local Console</h2><p>Conversation cleared. Start a new prompt below.</p></div>`;
+  });
+  $("stopBtn").addEventListener("click", () => { if (controller) controller.abort(); });
+  $("promptInput").addEventListener("input", e => {
+    e.target.style.height = "auto";
+    e.target.style.height = Math.min(e.target.scrollHeight, 180) + "px";
+  });
+  $("promptInput").addEventListener("keydown", e => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      $("chatForm").requestSubmit();
+    }
+  });
+  $("chatForm").addEventListener("submit", e => {
+    e.preventDefault();
+    if (controller) return;
+    const text = $("promptInput").value.trim();
+    if (!text) return;
+    $("promptInput").value = "";
+    $("promptInput").style.height = "auto";
+    sendPrompt(text);
+  });
+
+  renderLaunchers();
+  pollTelemetry();
+  setInterval(pollTelemetry, 1500);
+})();
+</script>
+</body>
+</html>
