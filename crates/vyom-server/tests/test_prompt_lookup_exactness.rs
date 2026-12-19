@@ -61,14 +61,13 @@ fn build_synthetic_tokenizer(vocab_size: usize) -> Arc<VyomTokenizer> {
             "merges": []
         }
     });
-    let tmp_path = std::env::temp_dir().join(format!(
-        "vyom_exactness_tok_{vocab_size}_{}.json",
-        std::process::id()
-    ));
-    std::fs::write(&tmp_path, serde_json::to_string(&tokenizer_json).unwrap()).unwrap();
-    let tok = Arc::new(VyomTokenizer::from_file(&tmp_path).unwrap());
-    let _ = std::fs::remove_file(&tmp_path);
-    tok
+    let tmp_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        tmp_file.path(),
+        serde_json::to_string(&tokenizer_json).unwrap(),
+    )
+    .unwrap();
+    Arc::new(VyomTokenizer::from_file(tmp_file.path()).unwrap())
 }
 
 fn make_qwen_d128_descriptor(vocab_size: u32) -> ModelArchDescriptor {
