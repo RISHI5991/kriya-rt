@@ -4,6 +4,7 @@ use crate::server::metrics::ServerMetrics;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
+use vyom_core::json_schema::JsonSchemaConstraint;
 use vyom_core::tokenizer::{TokenizerError, VyomTokenizer};
 
 /// State maintained for each concurrently running request stream.
@@ -16,6 +17,7 @@ pub struct ActiveStreamState {
     pub seed: Option<u32>,
     pub repetition_penalty: f32,
     pub start_pos: usize,
+    pub json_constraint: Option<JsonSchemaConstraint>,
 }
 
 /// Command sent from non-blocking HTTP/SSE handlers to the autonomous ORCA GPU Actor.
@@ -28,6 +30,7 @@ pub struct EnqueueRequestCmd {
     pub top_k: u32,
     pub seed: Option<u32>,
     pub repetition_penalty: f32,
+    pub json_constraint: Option<JsonSchemaConstraint>,
     pub token_tx: mpsc::UnboundedSender<u32>,
 }
 
@@ -52,6 +55,9 @@ pub trait TokenizerService: Send + Sync {
     }
     fn starts_in_thinking(&self, _reasoning_effort: Option<&str>) -> bool {
         false
+    }
+    fn vocab_token_bytes(&self) -> Option<Arc<Vec<Vec<u8>>>> {
+        None
     }
     fn eos_token_id(&self) -> u32;
 }
@@ -91,6 +97,10 @@ impl TokenizerService for VyomTokenizer {
 
     fn starts_in_thinking(&self, reasoning_effort: Option<&str>) -> bool {
         VyomTokenizer::starts_in_thinking(self, reasoning_effort)
+    }
+
+    fn vocab_token_bytes(&self) -> Option<Arc<Vec<Vec<u8>>>> {
+        Some(VyomTokenizer::vocab_token_bytes(self))
     }
 
     fn eos_token_id(&self) -> u32 {

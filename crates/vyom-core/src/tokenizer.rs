@@ -5,6 +5,7 @@
 //! chat messages, and decoding token IDs back to text.
 
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 use tokenizers::Tokenizer;
 
@@ -21,6 +22,7 @@ pub enum TokenizerError {
 pub struct VyomTokenizer {
     inner: Tokenizer,
     pub eos_token_id: u32,
+    vocab_token_bytes_cache: OnceLock<Arc<Vec<Vec<u8>>>>,
 }
 
 impl VyomTokenizer {
@@ -47,6 +49,7 @@ impl VyomTokenizer {
         Ok(Self {
             inner,
             eos_token_id,
+            vocab_token_bytes_cache: OnceLock::new(),
         })
     }
 
@@ -257,6 +260,45 @@ impl VyomTokenizer {
         self.inner
             .decode(token_ids, skip_special_tokens)
             .map_err(|e| TokenizerError::DecodeError(e.to_string()))
+    }
+
+    /// Lazily decodes and caches each vocabulary token ID into its UTF-8 byte sequence.
+    ///
+    /// Special tokens (where `skip_special_tokens = true` yields an empty string),
+    /// `eos_token_id`, decode errors, and isolated partial multi-byte UTF-8 fragments
+    /// (containing `'\u{FFFD}'`) are stored as empty `Vec<u8>` so constrained decoding
+    /// never emits them inside JSON values (`eos_token_id` is explicitly unmasked only
+    /// when the constraint FSM reports `is_complete()`).
+    ///
+    /// Never allocates until called, preserving `< 50 ms` cold boot when unconstrained.
+    pub fn vocab_token_bytes(&self) -> Arc<Vec<Vec<u8>>> {
+        self.vocab_token_bytes_cache
+            .get_or_init(|| {
+                let vocab_size = self.inner.get_vocab_size(true);
+                let mut table = Vec::with_capacity(vocab_size);
+                for id in 0..vocab_size {
+                    let tok_id = id as u32;
+                    if tok_id == self.eos_token_id {
+                        table.push(Vec::new());
+                        continue;
+                    }
+                    let is_special = matches!(
+                        self.inner.decode(&[tok_id], true),
+                        Ok(s) if s.is_empty()
+                    );
+                    if is_special {
+                        table.push(Vec::new());
+                        continue;
+                    }
+                    let bytes = match self.inner.decode(&[tok_id], false) {
+                        Ok(s) if !s.contains('\u{FFFD}') => s.into_bytes(),
+                        _ => Vec::new(),
+                    };
+                    table.push(bytes);
+                }
+                Arc::new(table)
+            })
+            .clone()
     }
 }
 

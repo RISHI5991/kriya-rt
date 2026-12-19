@@ -20,6 +20,7 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
+use vyom_core::json_schema::JsonSchemaConstraint;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -335,10 +336,58 @@ pub(crate) fn encode_prompt_with_tools(
     }
 }
 
+/// Parses OpenAI `response_format` (Chat Completions) or `text.format` (Responses API)
+/// into an optional [`JsonSchemaConstraint`], failing closed on malformed or unknown formats.
+pub(crate) fn parse_json_response_format(
+    fmt: &Value,
+    allow_flat_schema: bool,
+) -> Result<Option<JsonSchemaConstraint>, String> {
+    let fmt_obj = fmt
+        .as_object()
+        .ok_or_else(|| "format specification must be a JSON object".to_string())?;
+    let fmt_type = fmt_obj
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "format specification missing string field 'type'".to_string())?;
+    match fmt_type {
+        "text" => Ok(None),
+        "json_object" => Ok(Some(JsonSchemaConstraint::any_json_object())),
+        "json_schema" => {
+            let schema = if allow_flat_schema {
+                fmt_obj.get("schema").or_else(|| {
+                    fmt_obj
+                        .get("json_schema")
+                        .and_then(Value::as_object)
+                        .and_then(|inner| inner.get("schema"))
+                })
+            } else {
+                fmt_obj
+                    .get("json_schema")
+                    .and_then(Value::as_object)
+                    .and_then(|inner| inner.get("schema"))
+            };
+            let schema = schema.ok_or_else(|| {
+                if allow_flat_schema {
+                    "json_schema format requires a 'schema' object (or nested 'json_schema.schema')"
+                        .to_string()
+                } else {
+                    "json_schema format requires a nested 'json_schema.schema' object".to_string()
+                }
+            })?;
+            let constraint = JsonSchemaConstraint::from_schema(schema)?;
+            Ok(Some(constraint))
+        }
+        other => Err(format!(
+            "unsupported response format type '{other}': expected 'text', 'json_object', or 'json_schema'"
+        )),
+    }
+}
+
 pub(crate) fn enqueue_inference(
     handle: &ServerHandle,
     prompt_tokens: Vec<u32>,
     params: SamplingParams,
+    json_constraint: Option<JsonSchemaConstraint>,
 ) -> Result<(mpsc::UnboundedReceiver<u32>, u64), ()> {
     let prompt_len = prompt_tokens.len();
     handle
@@ -363,6 +412,7 @@ pub(crate) fn enqueue_inference(
             top_k: params.top_k,
             seed: params.seed,
             repetition_penalty: params.repetition_penalty,
+            json_constraint,
             token_tx,
         })
         .map_err(|_| ())?;
@@ -638,6 +688,23 @@ pub async fn chat_completions_handler(
         );
     }
 
+    let json_constraint = match payload.response_format.as_ref() {
+        Some(fmt) => match parse_json_response_format(fmt, false) {
+            Ok(c) => c,
+            Err(msg) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    msg,
+                    "invalid_request_error",
+                    Some("invalid_response_format"),
+                    Some("response_format"),
+                );
+            }
+        },
+        None => None,
+    };
+    let json_mode = json_constraint.is_some();
+
     let guard = match try_acquire_admission(&handle) {
         Ok(g) => g,
         Err(msg) => {
@@ -659,12 +726,6 @@ pub async fn chat_completions_handler(
         seed: payload.seed,
         repetition_penalty: payload.repetition_penalty.unwrap_or(1.0).clamp(0.5, 2.0),
     };
-    let json_object_mode = payload
-        .response_format
-        .as_ref()
-        .and_then(|v| v.get("type"))
-        .and_then(Value::as_str)
-        == Some("json_object");
     let stop_sequences = payload.stop.map(StopSpec::into_vec).unwrap_or_default();
     let include_usage = payload
         .stream_options
@@ -677,7 +738,7 @@ pub async fn chat_completions_handler(
     let reasoning_effort = payload.reasoning_effort.as_deref();
 
     let mut pairs = convert_openai_messages(payload.messages);
-    if json_object_mode {
+    if json_mode {
         const JSON_HINT: &str = "You must respond strictly with a valid JSON object without markdown fences or extra commentary.";
         if let Some((_, sys)) = pairs.iter_mut().find(|(r, _)| r == "system") {
             sys.push('\n');
@@ -715,24 +776,25 @@ pub async fn chat_completions_handler(
         );
     }
 
-    let (mut token_rx, req_id) = match enqueue_inference(&handle, prompt_tokens, params) {
-        Ok(res) => res,
-        Err(()) => {
-            return api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Vyom inference worker is unavailable",
-                "server_error",
-                None,
-                None,
-            );
-        }
-    };
+    let (mut token_rx, req_id) =
+        match enqueue_inference(&handle, prompt_tokens, params, json_constraint) {
+            Ok(res) => res,
+            Err(()) => {
+                return api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Vyom inference worker is unavailable",
+                    "server_error",
+                    None,
+                    None,
+                );
+            }
+        };
 
     let tok_clone = handle.tokenizer.clone();
     let metrics_clone = handle.metrics.clone();
     let start_in_thinking = tok_clone.starts_in_thinking(reasoning_effort);
     let parser = AgentOutputParser::new(start_in_thinking, tools_enabled)
-        .with_raw_json_fallback(!json_object_mode)
+        .with_raw_json_fallback(!json_mode)
         .with_id_prefix("call", req_id);
 
     if payload.stream.unwrap_or(false) {

@@ -1055,6 +1055,9 @@ impl EngineRuntime {
         current_input_tok: u32,
     ) -> Option<bool> {
         let stream_snapshot = active_streams.get(&req_id).cloned()?;
+        if stream_snapshot.json_constraint.is_some() {
+            return None;
+        }
         let pos = stream_snapshot.start_pos;
         if pos == 0 {
             return None;
@@ -1392,7 +1395,39 @@ impl EngineRuntime {
                     )
                     .await
                 {
-                    Ok(target_tok) => {
+                    Ok(mut target_tok) => {
+                        if should_emit
+                            && active_streams
+                                .get(&req_id)
+                                .is_some_and(|s| s.json_constraint.is_some())
+                        {
+                            let eos_id = self.tokenizer.eos_token_id;
+                            let vocab_bytes = self.tokenizer.vocab_token_bytes();
+                            let history = if (rep_pen - 1.0).abs() > 1e-4 {
+                                self.scheduler.context_tokens(req_id).unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            if let Some(constraint) = active_streams
+                                .get_mut(&req_id)
+                                .and_then(|s| s.json_constraint.as_mut())
+                            {
+                                target_tok = self.executor.sample_last_prefill_logits_constrained(
+                                    &samp_cfg,
+                                    rep_pen,
+                                    &history,
+                                    eos_id,
+                                    constraint,
+                                    &vocab_bytes,
+                                );
+                                if target_tok != eos_id
+                                    && let Some(bytes) = vocab_bytes.get(target_tok as usize)
+                                    && !bytes.is_empty()
+                                {
+                                    let _ = constraint.advance(bytes);
+                                }
+                            }
+                        }
                         if should_emit && single_req_in_iteration && self.dflash_drafter.is_some() {
                             dflash_captured_node =
                                 Some((req_id, (start_pos + req_tokens.len() - 1) as u32));
@@ -1478,15 +1513,55 @@ impl EngineRuntime {
         }
 
         if let Some(pending) = pending_decode {
-            match self
-                .executor
-                .collect_forward_and_sample_batch(pending)
-                .await
-            {
+            let any_decode_constrained = decode_req_ids.iter().any(|id| {
+                active_streams
+                    .get(id)
+                    .is_some_and(|s| s.json_constraint.is_some())
+            });
+            let (decode_res, maybe_vocab_bytes) = if any_decode_constrained {
+                let eos_id = self.tokenizer.eos_token_id;
+                let vocab_bytes = self.tokenizer.vocab_token_bytes();
+                let constraints: Vec<Option<&vyom_core::json_schema::JsonSchemaConstraint>> =
+                    decode_req_ids
+                        .iter()
+                        .map(|id| {
+                            active_streams
+                                .get(id)
+                                .and_then(|s| s.json_constraint.as_ref())
+                        })
+                        .collect();
+                let res = self
+                    .executor
+                    .collect_forward_and_sample_batch_constrained(
+                        pending,
+                        &constraints,
+                        Some(&vocab_bytes),
+                        eos_id,
+                    )
+                    .await;
+                (res, Some((vocab_bytes, eos_id)))
+            } else {
+                let res = self
+                    .executor
+                    .collect_forward_and_sample_batch(pending)
+                    .await;
+                (res, None)
+            };
+            match decode_res {
                 Ok(decoded_tokens) => {
                     let h = self.descriptor.hidden_size as usize;
                     for (i, token) in decoded_tokens.iter().enumerate() {
                         let req_id = decode_req_ids[i];
+                        if let Some((ref vocab_bytes, eos_id)) = maybe_vocab_bytes
+                            && *token != eos_id
+                            && let Some(constraint) = active_streams
+                                .get_mut(&req_id)
+                                .and_then(|s| s.json_constraint.as_mut())
+                            && let Some(bytes) = vocab_bytes.get(*token as usize)
+                            && !bytes.is_empty()
+                        {
+                            let _ = constraint.advance(bytes);
+                        }
                         let out_idx = decode_req_to_output_idx[&req_id];
                         primary_outputs[out_idx] = (req_id, *token);
                         if self.draft_engine.is_some() {
@@ -1565,6 +1640,12 @@ impl EngineRuntime {
         {
             for &(req_id, primary_tok) in &primary_outputs {
                 if !self.scheduler.is_request_decoding(req_id) {
+                    continue;
+                }
+                if active_streams
+                    .get(&req_id)
+                    .is_some_and(|s| s.json_constraint.is_some())
+                {
                     continue;
                 }
 
@@ -1800,6 +1881,7 @@ impl EngineRuntime {
                         seed: Some(42),
                         repetition_penalty: 1.0,
                         start_pos: 0,
+                        json_constraint: None,
                     },
                 );
 
@@ -1966,6 +2048,7 @@ impl EngineRuntime {
                 seed: None,
                 repetition_penalty: 1.0,
                 start_pos: 0,
+                json_constraint: None,
             },
         );
 
@@ -2131,6 +2214,7 @@ pub async fn orca_batch_worker_loop(
                     seed: cmd.seed,
                     repetition_penalty: cmd.repetition_penalty,
                     start_pos: 0,
+                    json_constraint: cmd.json_constraint,
                 },
             );
         }
@@ -2153,6 +2237,7 @@ pub async fn orca_batch_worker_loop(
                     seed: cmd.seed,
                     repetition_penalty: cmd.repetition_penalty,
                     start_pos: 0,
+                    json_constraint: cmd.json_constraint,
                 },
             );
         }

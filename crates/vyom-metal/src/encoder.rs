@@ -16,6 +16,7 @@ use vyom_core::descriptor::{
     ActivationVariant, AttentionMaskVariant, AttentionOutputGateMode, ChannelMixerDescriptor,
     ModelArchDescriptor, NormVariant, PositionalEncoding, SequenceMixerDescriptor,
 };
+use vyom_core::json_schema::JsonSchemaConstraint;
 use vyom_core::safetensors_loader::ShardedCheckpointLoader;
 use vyom_core::tensor::{BlockQ4Group64, DType, TensorError};
 use vyom_kv::bsr_paged::{CtaWorkTile, FlashInferSchedulePlan};
@@ -7498,6 +7499,22 @@ impl MetalExecutor {
         &self,
         pending: PendingDecodeBatch,
     ) -> Result<Vec<u32>, MetalError> {
+        self.collect_forward_and_sample_batch_constrained(pending, &[], None, 0)
+            .await
+    }
+
+    /// Constrained variant of [`Self::collect_forward_and_sample_batch`].
+    ///
+    /// Applies JSON Schema logit masking ONLY for batch indices where
+    /// `constraints.get(i)` is `Some(Some(_))` and `vocab_bytes` is `Some(_)`,
+    /// preserving zero overhead for unconstrained requests in the same batch.
+    pub async fn collect_forward_and_sample_batch_constrained(
+        &self,
+        pending: PendingDecodeBatch,
+        constraints: &[Option<&JsonSchemaConstraint>],
+        vocab_bytes: Option<&[Vec<u8>]>,
+        eos_id: u32,
+    ) -> Result<Vec<u32>, MetalError> {
         Self::wait_for_committed_gpu(&pending.cmd_buf.0, pending.completion_rx).await?;
 
         let ptr = self.sampled_token_buf.contents() as *const u32;
@@ -7511,6 +7528,26 @@ impl MetalExecutor {
                 .copied()
                 .unwrap_or(pending.samplings[0]);
             let rep_pen = pending.repetition_penalties.get(i).copied().unwrap_or(1.0);
+            let active_constraint = constraints.get(i).copied().flatten();
+
+            if let (Some(constraint), Some(vb)) = (active_constraint, vocab_bytes) {
+                let raw_slice = unsafe {
+                    std::slice::from_raw_parts(
+                        logits_ptr.add(i * pending.vocab_size),
+                        pending.vocab_size,
+                    )
+                };
+                let history = pending
+                    .history_tokens
+                    .get(i)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                tokens.push(Self::sample_logits_host_constrained(
+                    raw_slice, &cfg, rep_pen, history, eos_id, constraint, vb,
+                ));
+                continue;
+            }
+
             let needs_host_sampling =
                 (rep_pen - 1.0).abs() > 1e-4 || (cfg.greedy == 0 && cfg.top_p < 0.9999);
 
@@ -7532,6 +7569,32 @@ impl MetalExecutor {
             }
         }
         Ok(tokens)
+    }
+
+    /// Samples the first generated token from the already-computed BF16 logits in
+    /// `self.logits_buf[0..vocab_size]` immediately after `forward_prefill_batch`,
+    /// masking out tokens disallowed by `constraint`.
+    pub fn sample_last_prefill_logits_constrained(
+        &self,
+        cfg: &SamplingConfig,
+        rep_pen: f32,
+        history: &[u32],
+        eos_id: u32,
+        constraint: &JsonSchemaConstraint,
+        vocab_bytes: &[Vec<u8>],
+    ) -> u32 {
+        let vocab_len = (cfg.vocab_size as usize).min(self.vocab_size);
+        let logits_ptr = self.logits_buf.contents() as *const u16;
+        let raw_slice = unsafe { std::slice::from_raw_parts(logits_ptr, vocab_len) };
+        Self::sample_logits_host_constrained(
+            raw_slice,
+            cfg,
+            rep_pen,
+            history,
+            eos_id,
+            constraint,
+            vocab_bytes,
+        )
     }
 
     /// Builds the normalized candidate `(token_id, probability)` distribution after
@@ -7625,17 +7688,146 @@ impl MetalExecutor {
     ) -> u32 {
         let logits: Vec<f32> = raw_bf16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
         let probs = Self::build_filtered_token_probs(&logits, cfg, repetition_penalty, history);
+        Self::draw_from_probs(&probs, cfg.rng_seed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_logits_host_constrained(
+        raw_bf16: &[u16],
+        cfg: &SamplingConfig,
+        repetition_penalty: f32,
+        history: &[u32],
+        eos_id: u32,
+        constraint: &JsonSchemaConstraint,
+        vocab_bytes: &[Vec<u8>],
+    ) -> u32 {
+        let mut logits: Vec<f32> = raw_bf16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+        if (repetition_penalty - 1.0).abs() > 1e-4 && !history.is_empty() {
+            let mut seen = history.to_vec();
+            seen.sort_unstable();
+            seen.dedup();
+            for &tok in &seen {
+                if let Some(val) = logits.get_mut(tok as usize) {
+                    if *val > 0.0 {
+                        *val /= repetition_penalty;
+                    } else {
+                        *val *= repetition_penalty;
+                    }
+                }
+            }
+        }
+
+        let allow_eos = constraint.is_complete();
+        let mask = constraint.first_byte_mask();
+        let mut allowed_candidates: Vec<(u32, f32)> = Vec::new();
+        let mut fallback_allowed_tok: Option<u32> = None;
+
+        for (tok_id, &val) in logits.iter().enumerate() {
+            let id_u32 = tok_id as u32;
+            let allowed = if id_u32 == eos_id {
+                allow_eos
+            } else {
+                match vocab_bytes.get(tok_id) {
+                    Some(bytes) if !bytes.is_empty() => {
+                        let b0 = bytes[0];
+                        let bit_set = (mask[(b0 >> 6) as usize] & (1u64 << (b0 & 63))) != 0;
+                        bit_set && constraint.allows_token_bytes(bytes)
+                    }
+                    _ => false,
+                }
+            };
+            if allowed {
+                if fallback_allowed_tok.is_none() {
+                    fallback_allowed_tok = Some(id_u32);
+                }
+                if val.is_finite() {
+                    allowed_candidates.push((id_u32, val));
+                }
+            }
+        }
+
+        // Fail-safe guard: never return NaN or panic if vocab cannot satisfy current state.
+        if allowed_candidates.is_empty() {
+            if let Some(tok) = fallback_allowed_tok {
+                return tok;
+            }
+            if allow_eos && (eos_id as usize) < logits.len() {
+                return eos_id;
+            }
+            return logits
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(idx, _)| idx as u32)
+                .unwrap_or(0);
+        }
+
+        if cfg.greedy != 0 || cfg.temperature <= 1e-5 {
+            return allowed_candidates
+                .iter()
+                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(tok, _)| *tok)
+                .unwrap_or(0);
+        }
+
+        // Pre-filter already excluded disallowed / non-finite entries before top_k / softmax.
+        let inv_temp = 1.0 / cfg.temperature.max(1e-5);
+        for (_, v) in &mut allowed_candidates {
+            *v *= inv_temp;
+        }
+        let top_k = if cfg.top_k > 0 {
+            (cfg.top_k as usize).min(allowed_candidates.len())
+        } else {
+            allowed_candidates.len()
+        };
+        if top_k < allowed_candidates.len() {
+            allowed_candidates.select_nth_unstable_by(top_k - 1, |a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            allowed_candidates.truncate(top_k);
+        }
+        allowed_candidates
+            .sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        let max_logit = allowed_candidates[0].1;
+        let mut probs: Vec<(u32, f32)> = Vec::with_capacity(allowed_candidates.len());
+        let mut sum_exp = 0.0f32;
+        for (idx, val) in allowed_candidates {
+            let p = (val - max_logit).exp();
+            sum_exp += p;
+            probs.push((idx, p));
+        }
+        let top_p = cfg.top_p.clamp(1e-4, 1.0);
+        let mut cutoff = probs.len();
+        let mut cum = 0.0f32;
+        let inv_sum = 1.0 / sum_exp.max(1e-12);
+        for (i, (_, p)) in probs.iter_mut().enumerate() {
+            *p *= inv_sum;
+            cum += *p;
+            if cum >= top_p {
+                cutoff = i + 1;
+                break;
+            }
+        }
+        probs.truncate(cutoff.max(1));
+        let norm: f32 = probs.iter().map(|(_, p)| *p).sum::<f32>().max(1e-12);
+        for (_, p) in &mut probs {
+            *p /= norm;
+        }
+        Self::draw_from_probs(&probs, cfg.rng_seed)
+    }
+
+    fn draw_from_probs(probs: &[(u32, f32)], rng_seed: u32) -> u32 {
         if probs.len() == 1 {
             return probs[0].0;
         }
-
-        let mut state = (cfg.rng_seed as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut state = (rng_seed as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
         state = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         state = (state ^ (state >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         let u = ((state ^ (state >> 31)) >> 40) as f32 / (1u64 << 24) as f32;
 
         let mut target = u;
-        for (tok, p) in &probs {
+        for (tok, p) in probs {
             target -= *p;
             if target <= 0.0 {
                 return *tok;

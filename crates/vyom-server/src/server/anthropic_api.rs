@@ -506,7 +506,7 @@ pub async fn anthropic_messages_handler(
         .filter(|s| !s.is_empty())
         .collect();
 
-    let (mut token_rx, req_id) = match enqueue_inference(&handle, prompt_tokens, params) {
+    let (mut token_rx, req_id) = match enqueue_inference(&handle, prompt_tokens, params, None) {
         Ok(res) => res,
         Err(()) => {
             return anthropic_error(

@@ -8,7 +8,8 @@
 use crate::server::admission::{ActiveGuard, ServerHandle, TokenizerService};
 use crate::server::handlers::{
     SamplingParams, StopSpec, StreamingDetokenizer, api_error, encode_prompt_with_tools,
-    enqueue_inference, extract_text_from_parts, render_tool_call_tag, try_acquire_admission,
+    enqueue_inference, extract_text_from_parts, parse_json_response_format, render_tool_call_tag,
+    try_acquire_admission,
 };
 use crate::server::metrics::{ServerMetrics, current_timestamp_us};
 use crate::server::tool_parser::{
@@ -487,6 +488,23 @@ pub async fn responses_handler(
         );
     }
 
+    let json_constraint = match payload.text.as_ref().and_then(|t| t.format.as_ref()) {
+        Some(fmt) => match parse_json_response_format(fmt, true) {
+            Ok(c) => c,
+            Err(msg) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    msg,
+                    "invalid_request_error",
+                    Some("invalid_response_format"),
+                    Some("text.format"),
+                );
+            }
+        },
+        None => None,
+    };
+    let json_mode = json_constraint.is_some();
+
     let guard = match try_acquire_admission(&handle) {
         Ok(g) => g,
         Err(msg) => {
@@ -500,14 +518,7 @@ pub async fn responses_handler(
         }
     };
 
-    let json_object_mode = payload
-        .text
-        .as_ref()
-        .and_then(|t| t.format.as_ref())
-        .and_then(|f| f.get("type"))
-        .and_then(Value::as_str)
-        == Some("json_object");
-    if json_object_mode {
+    if json_mode {
         const JSON_HINT: &str = "You must respond strictly with a valid JSON object without markdown fences or extra commentary.";
         if let Some((_, sys)) = pairs.iter_mut().find(|(r, _)| r == "system") {
             sys.push('\n');
@@ -559,25 +570,26 @@ pub async fn responses_handler(
     };
     let stop_sequences = payload.stop.map(StopSpec::into_vec).unwrap_or_default();
 
-    let (mut token_rx, req_id) = match enqueue_inference(&handle, prompt_tokens, params) {
-        Ok(res) => res,
-        Err(()) => {
-            return api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Vyom inference worker is unavailable",
-                "server_error",
-                None,
-                None,
-            );
-        }
-    };
+    let (mut token_rx, req_id) =
+        match enqueue_inference(&handle, prompt_tokens, params, json_constraint) {
+            Ok(res) => res,
+            Err(()) => {
+                return api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Vyom inference worker is unavailable",
+                    "server_error",
+                    None,
+                    None,
+                );
+            }
+        };
 
     let created_at = current_timestamp_us() / 1_000_000;
     let resp_id = format!("resp_{req_id}");
     let tok_clone = handle.tokenizer.clone();
     let start_in_thinking = tok_clone.starts_in_thinking(reasoning_effort);
     let parser = AgentOutputParser::new(start_in_thinking, tools_enabled)
-        .with_raw_json_fallback(!json_object_mode)
+        .with_raw_json_fallback(!json_mode)
         .with_id_prefix("call", req_id);
 
     if payload.stream.unwrap_or(false) {
